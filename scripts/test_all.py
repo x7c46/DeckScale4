@@ -51,6 +51,10 @@ def write_bytes(path, data):
 
 
 class TestFSR4LiteFixed(unittest.TestCase):
+    def setUp(self):
+        import sml_i18n
+        sml_i18n.set_lang("zh")
+
     def test_01_compile_all_python(self):
         for fn in os.listdir(BUILD_DIR):
             if fn.endswith(".py"):
