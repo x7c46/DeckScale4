@@ -2,6 +2,12 @@
 
 All notable changes to FSR4Lite On SteamOS, newest first.
 
+## [3.0.1] - 2026-12-29
+
+### 🔧 Improved
+- **Compatibility List `api.github.com` Fallback (`sml_assets.py`):** when `raw.githubusercontent.com` is blocked or times out (common on some mainland China networks/accelerators), `manual_update_compat()` now automatically falls back to `api.github.com` (the same host already used by OptiScaler & OptiPatcher updates) to fetch the schema v2 `compat.json` snapshot.
+- **Cleaner Component Update Summary (`main.py`):** removed the duplicate `OptiScaler: OptiScaler ...` prefix in update summaries/toasts, and included a concise error reason whenever both compatibility list endpoints fail instead of a bare `(skipped)` label.
+
 ## [3.0.0] - 2026-12-29
 
 ### ✨ Major Milestone — Structured Compatibility Engine & On-Demand Compat Sync

@@ -10,6 +10,7 @@
   network access when a Capcom RE Engine game needs it.
 - OptiPatcher: downloaded on demand (or on explicit manual update) from optiscaler/OptiPatcher (or pinned fallback
   OPTIPATCHER), verified by size and SHA-256. Never polled in the background."""
+import base64
 import hashlib
 import json
 import os
@@ -34,6 +35,7 @@ OPTI_API = "https://api.github.com/repos/optiscaler/OptiScaler-nightly/releases?
 OPTI_DOWNLOADS = "https://github.com/optiscaler/OptiScaler-nightly/releases/download/"
 OP_API = "https://api.github.com/repos/optiscaler/OptiPatcher/releases?per_page=10"
 OP_DOWNLOADS = "https://github.com/optiscaler/OptiPatcher/releases/download/"
+COMPAT_API_FALLBACK = "https://api.github.com/repos/x7c46/FSR4Lite-On-SteamOS/contents/FSR4Lite/compat.json?ref=main"
 MAX_ASI = 16 << 20
 MAX_ARCHIVE = 256 << 20
 LITE_KEYS = ("Fsr4GpuSupport", "Fsr4Model")  # without them OptiScaler can't be told to run the Lite model
@@ -611,22 +613,51 @@ def cleanup_compat_cache(data):
     return freed, removed
 
 
+def _fetch_compat_fallback(cancelled=None):
+    """Fallback compat.json via api.github.com (same host as OptiScaler/OptiPatcher) when raw.githubusercontent.com
+    is unreachable or blocked."""
+    obj = _api(COMPAT_API_FALLBACK, cancelled)
+    if not isinstance(obj, dict) or obj.get("encoding") != "base64" or not isinstance(obj.get("content"), str):
+        raise RuntimeError("Invalid GitHub Contents API response for compat.json")
+    try:
+        decoded = base64.b64decode(obj["content"]).decode("utf-8")
+        data = json.loads(decoded)
+    except (ValueError, TypeError) as e:
+        raise RuntimeError("Fallback compat.json payload could not be decoded") from e
+    if (not isinstance(data, dict) or not isinstance(data.get("games"), list)
+            or len(data["games"]) < sml_compat.MIN_GAMES
+            or int(data.get("schema", 1) or 1) < sml_compat.SCHEMA_VERSION):
+        raise RuntimeError("Fallback compat.json failed schema validation")
+    return data
+
+
 def manual_update_compat(data, bundled_compat_path, cancelled=None):
-    """Manually fetch OptiScaler's Compatibility-List.md from GitHub Wiki, parse into schema v2 compat.json,
-    and persist to data/compat.json only when the parsed game/rule list actually changed.
-    Returns {updated, count, date, rules_count, added, path, freed_bytes, cleaned}."""
+    """Manually fetch OptiScaler's Compatibility-List.md from GitHub Wiki (falling back to api.github.com mirror
+    when raw.githubusercontent.com is blocked/unreachable), parse into schema v2 compat.json, and persist to
+    data/compat.json only when the parsed game/rule list actually changed.
+    Returns {updated, count, date, rules_count, added, path, source, freed_bytes, cleaned}."""
     os.makedirs(data, exist_ok=True)
-    raw = dk_net.get(
-        sml_compat.WIKI_RAW_URL,
-        sml_compat.MAX_WIKI_BYTES,
-        hosts=sml_compat.WIKI_HOSTS,
-        redirects=False,
-        headers={"User-Agent": API_HEADERS["User-Agent"]},
-        deadline=30,
-        cancel=cancelled,
-    )
-    md_text = raw.decode("utf-8", errors="replace")
-    new_data = sml_compat.parse_wiki_markdown(md_text)
+    source = "wiki"
+    try:
+        raw = dk_net.get(
+            sml_compat.WIKI_RAW_URL,
+            sml_compat.MAX_WIKI_BYTES,
+            hosts=sml_compat.WIKI_HOSTS,
+            redirects=False,
+            headers={"User-Agent": API_HEADERS["User-Agent"]},
+            deadline=20,
+            cancel=cancelled,
+        )
+        md_text = raw.decode("utf-8", errors="replace")
+        new_data = sml_compat.parse_wiki_markdown(md_text)
+    except (dk_net.NetError, ValueError, RuntimeError) as primary_err:
+        if cancelled and cancelled():
+            raise
+        try:
+            new_data = _fetch_compat_fallback(cancelled)
+            source = "api_fallback"
+        except (dk_net.NetError, ValueError, RuntimeError):
+            raise primary_err
     new_hash = sml_compat.canonical_games_sha256(new_data["games"])
 
     cur_path = sml_compat.pick_best_compat_path(bundled_compat_path, data)
@@ -647,7 +678,7 @@ def manual_update_compat(data, bundled_compat_path, cancelled=None):
         _write(user_path, payload)
         updated = True
         active_path = user_path
-        date_out = new_data["date"]
+        date_out = str(new_data.get("date") or date_out)
         added = len(new_names - old_names)
     freed, cleaned = cleanup_compat_cache(data)
     return {
@@ -657,6 +688,7 @@ def manual_update_compat(data, bundled_compat_path, cancelled=None):
         "rules_count": rules_count,
         "added": added,
         "path": active_path,
+        "source": source,
         "freed_bytes": freed,
         "cleaned": cleaned,
     }

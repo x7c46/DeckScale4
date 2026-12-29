@@ -1644,15 +1644,17 @@ class Plugin:
             freed_mb = total_freed / (1024 * 1024)
             freed_txt = (f"{freed_mb:.1f} MB" if freed_mb >= 0.1 else f"{total_freed // 1024} KB") if total_freed else ""
             added_n = int(compat_res.get("added") or 0)
+            opti_lbl = opti_res["label"] or "OptiScaler"
+            short_compat_err = (compat_err.strip().splitlines()[0][:60] if compat_err else "")
             if sml_i18n.is_en():
                 added_en = f", +{added_n} new" if added_n else ""
+                compat_skip_en = f" (skipped: {short_compat_err})" if short_compat_err else " (up to date)"
                 compat_note = (
                     f"Compat list: {compat_res['count']} games ({compat_res['date']})"
-                    + (f" (updated{added_en})" if compat_res["updated"]
-                       else (" (skipped)" if compat_err else " (up to date)"))
+                    + (f" (updated{added_en})" if compat_res["updated"] else compat_skip_en)
                 )
                 parts = [
-                    f"OptiScaler: {opti_res['label']}" + (" (updated)" if opti_res["updated"] else " (up to date)"),
+                    opti_lbl + (" (updated)" if opti_res["updated"] else " (up to date)"),
                     f"OptiPatcher: {op_res['current'] or 'N/A'}" + (" (updated)" if op_res["updated"] else (" (skipped)" if op_err else " (up to date)")),
                     compat_note,
                 ]
@@ -1665,13 +1667,13 @@ class Plugin:
                 summary = "; ".join(parts) + "."
             else:
                 added_zh = f"，新增 {added_n} 款" if added_n else ""
+                compat_skip_zh = f"（跳过：{short_compat_err}）" if short_compat_err else "（已是最新）"
                 compat_note = (
                     f"兼容库：{compat_res['count']} 款（{compat_res['date']}）"
-                    + (f"（已更新{added_zh}）" if compat_res["updated"]
-                       else ("（跳过）" if compat_err else "（已是最新）"))
+                    + (f"（已更新{added_zh}）" if compat_res["updated"] else compat_skip_zh)
                 )
                 parts = [
-                    f"OptiScaler：{opti_res['label']}" + ("（已更新）" if opti_res["updated"] else "（已是最新）"),
+                    opti_lbl + ("（已更新）" if opti_res["updated"] else "（已是最新）"),
                     f"OptiPatcher：{op_res['current'] or '未缓存'}" + ("（已更新）" if op_res["updated"] else ("（跳过）" if op_err else "（已是最新）")),
                     compat_note,
                 ]

@@ -1675,11 +1675,12 @@ class TestFSR4LiteFixed(unittest.TestCase):
         import sml_i18n
         import sml_opti
 
-        # 0. Version baseline 3.0.0 & semver ordering over 2.2.63
+        # 0. Version baseline 3.0.1 & semver ordering over 3.0.0 and 2.2.63
         pmeta = json.loads(read_text(os.path.join(BUILD_DIR, "plugin.json")))
         pkg = json.loads(read_text(os.path.join(BUILD_DIR, "package.json")))
-        self.assertEqual(pmeta["version"], "3.0.0")
-        self.assertEqual(pkg["version"], "3.0.0")
+        self.assertEqual(pmeta["version"], "3.0.1")
+        self.assertEqual(pkg["version"], "3.0.1")
+        self.assertGreater(dk_update.version_tuple("3.0.1"), dk_update.version_tuple("3.0.0"))
         self.assertGreater(dk_update.version_tuple("3.0.0"), dk_update.version_tuple("2.2.63"))
 
         # 1. Bundled schema v2 compat.json structured rules accuracy
@@ -1839,6 +1840,33 @@ class TestFSR4LiteFixed(unittest.TestCase):
             write_bytes(bundled, json.dumps(upgraded_obj).encode("utf-8"))
             self.assertEqual(sml_compat.pick_best_compat_path(bundled, data_dir), bundled)
 
+            # Fallback to api.github.com Contents API when raw.githubusercontent.com fails
+            import base64 as _b64
+            import dk_net as _dk_net
+            fallback_md = build_synthetic_wiki([
+                "| Custom Test RPG | ✅ | DLSS, FSR3.1 | ✨ | set Dxgi=false in OptiScaler.ini |  |",
+                "| Brand New Capcom Title | ✅ | DLSS |  | Requires REFramework |  |",
+                "| Fallback Mirror Game | ✅ | DLSS |  |  |  |",
+            ])
+            fallback_obj = sml_compat.parse_wiki_markdown(fallback_md, date_str="2027-01-20")
+            contents_payload = json.dumps({
+                "encoding": "base64",
+                "content": _b64.b64encode(json.dumps(fallback_obj).encode("utf-8")).decode("ascii"),
+            }).encode("utf-8")
+
+            def fake_get(url, *a, **kw):
+                if "raw.githubusercontent.com" in url:
+                    raise _dk_net.NetError("connection reset")
+                if "api.github.com" in url:
+                    return contents_payload
+                raise AssertionError(f"unexpected url: {url}")
+
+            with mock.patch("dk_net.get", side_effect=fake_get):
+                r_fb = sml_assets.manual_update_compat(data_dir, bundled)
+            self.assertTrue(r_fb["updated"])
+            self.assertEqual(r_fb["source"], "api_fallback")
+            self.assertEqual(r_fb["count"], 423)
+
         # 4. End-to-end Plugin.update_components updates compat.json and syncs new INI + OptiPatcher to idle game
         with tempfile.TemporaryDirectory() as tmp:
             fake_decky = make_fake_decky(tmp)
@@ -1904,12 +1932,25 @@ class TestFSR4LiteFixed(unittest.TestCase):
                 self.assertTrue(res["compat"]["updated"])
                 self.assertEqual(res["synced"], 1)
                 self.assertIn("兼容库", res["summary"])
+                self.assertNotIn("OptiScaler：OptiScaler", res["summary"])
+                self.assertNotIn("OptiScaler: OptiScaler", res["summary"])
                 self.assertEqual(res["state"]["compat_count"], 421)
                 # Newly discovered Dxgi=false + OptiPatcher synced to the idle game!
                 ini_after = read_text(os.path.join(game_dir, "OptiScaler.ini"))
                 self.assertIn("Dxgi=false", ini_after)
                 self.assertIn("LoadAsiPlugins=true", ini_after)
                 self.assertTrue(os.path.isfile(os.path.join(game_dir, sml_opti.OPTIPATCHER_REL)))
+                # When both compat sources fail, summary includes the concise failure reason
+                import dk_net as _dk_net
+                with mock.patch("sml_assets.manual_update_optiscaler", return_value={
+                    "updated": False, "previous": "OptiScaler_v10_test", "current": "OptiScaler_v10_test",
+                    "label": "OptiScaler v10_test", "freed_bytes": 0, "cleaned": 0,
+                }), mock.patch("sml_assets.manual_update_optipatcher", return_value={
+                    "updated": False, "previous": "v0.45", "current": "v0.45", "freed_bytes": 0, "cleaned": 0,
+                }), mock.patch("dk_net.get", side_effect=_dk_net.NetError("timed out")):
+                    res_err = await p.update_components()
+                self.assertTrue(res_err["ok"])
+                self.assertIn("跳过：timed out", res_err["summary"])
                 await p._unload()
 
             try:
