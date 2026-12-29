@@ -12,6 +12,21 @@
 
 ---
 
+## Key Differences from Upstream (`drew1522/fsr4-lite-steamos`)
+
+Built on top of Steam Machine Life's upstream plugin with targeted improvements for Steam Deck / SteamOS and native Linux recompilation games (if you prefer automatic periodic background updates, check out the upstream [drew1522/fsr4-lite-steamos](https://github.com/drew1522/fsr4-lite-steamos) repository):
+
+| Area | Upstream (`drew1522/fsr4-lite-steamos`) | This Fork (`FSR4Lite On SteamOS`) |
+| --- | --- | --- |
+| **Native Linux Vulkan Games** | Proton Windows `.exe` games only | **Full edition** bundles `fsr4up-vk` for native Linux Vulkan recompilation games (*BotW Savage Wind*, *OoT Longshot*, experimental *TotK totk-pc-recomp*) across Steam Deck & AMD RDNA 2/3/4; **Lite edition** also offered |
+| **Real-Time Status & Resolution** | Green badge stays on once triggered; no live resolution readout | Handle-aware chronological tracker (~3 s refresh): switches to amber **Upscaler Off** when disabled mid-game, and shows live input, render → display resolution, and quality mode (including Native AA) |
+| **UI Language & Typography** | English-only UI (embedded Barlow font) | **Bilingual UI & backend** (`Auto / 简体中文 / English`) with SteamOS-native `Motiva Sans` + `Noto Sans CJK SC` typography |
+| **Network & Update Policy** | Periodic background checks (1h plugin, 6h OptiScaler, 24h components) | **Zero background polling**; strictly on-demand manual checks under *More* (edition-locked Full/Lite self-updater + manual OptiScaler/OptiPatcher update with **automatic historical cache & orphaned file cleanup**) |
+| **AMD File Source** | GitLab + upstream's Cloudflare R2 fallback | Public GitLab repository (`db1261/fsr4-files`) only, verified by exact size & SHA-256 |
+| **Steam Deck Tuning & Fixes** | 2160p default HUD sizing, 256 MB log cap, freeze watcher enabled by default | 800p default HUD sizing, 32 MB log cap, freeze watcher opt-in; adds GTA V Enhanced Story Mode support, RDR2 Vulkan check & pinned proxy protection, quoted multi-entry `WINEDLLOVERRIDES` fix, `lite_ran()` & `sml_watch.py` fixes, and 6 I/O & polling optimizations |
+
+---
+
 ## Highlights
 
 1. **Bilingual UI & Backend (`Auto / 简体中文 / English`):** switch language live from Settings; SteamOS-tuned typography (`Motiva Sans` + `Noto Sans CJK SC`, `font-synthesis: none`).

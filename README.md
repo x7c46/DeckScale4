@@ -12,6 +12,21 @@
 
 ---
 
+## 与上游原版（`drew1522/fsr4-lite-steamos`）的主要区别
+
+本衍生版在保留原版核心易用性的基础上，针对 Steam Deck / SteamOS 与原生 Linux 重编译生态做了以下扩展与调整（如需自动后台更新体验，也欢迎使用原作者的 [drew1522/fsr4-lite-steamos](https://github.com/drew1522/fsr4-lite-steamos)）：
+
+| 维度 | 上游原版（`drew1522/fsr4-lite-steamos`） | 本衍生版（`FSR4Lite On SteamOS`） |
+| --- | --- | --- |
+| **Linux 原生 Vulkan 游戏** | 仅支持 Proton Windows `.exe` | **Full 版**内置 `fsr4up-vk` 共享库，支持旷野之息 Savage Wind、时之笛 Longshot、王国之泪 totk-pc-recomp（实验性）等原生重编译项目，兼容 Steam Deck 与 AMD RDNA 2/3/4；另提供 **Lite 轻量版** |
+| **实时状态与分辨率监控** | 开局激活后保持绿灯，不展示实时分辨率 | 句柄级时间线状态机（约 3 秒刷新）：中途关闭超分切琥珀色 **`已关闭超分`**，实时显示当前输入、渲染 → 输出分辨率与档位（含原生抗锯齿识别） |
+| **界面语言与字体** | 纯英文 UI（内嵌 Barlow 字体） | **中英双语切换**（跟随系统 / 简体中文 / English），SteamOS 原生中英字体（`Motiva Sans` + `Noto Sans CJK SC`） |
+| **联网与更新策略** | 后台定时检查插件与组件更新（1h / 6h / 24h） | **零后台定时联网**；改为「更多」页**纯手动触发**（Full/Lite 同规格自更新 + 手动更新 OptiScaler/OptiPatcher 并**自动清理历史缓存与旧版孤立文件**） |
+| **AMD 文件源** | GitLab + 原作者 Cloudflare R2 备选源 | 仅使用公开 GitLab 源（`db1261/fsr4-files`），全程大小与 SHA-256 校验 |
+| **Steam Deck 专项优化与修复** | 默认 2160p 浮层字号、256 MB 日志上限、默认开启卡死轮询 | 默认 800p 掌机浮层、32 MB 日志上限、卡死捕获默认关闭；新增 GTA 5 增强版故事模式支持、RDR2 Vulkan 诊断与代理锁定、双 DLL `WINEDLLOVERRIDES` 引号修复、`lite_ran()` 与 `sml_watch.py` 缓冲修复，以及 6 项扫描/轮询性能优化 |
+
+---
+
 ## 核心特性
 
 1. **中英双语界面（跟随系统 / 简体中文 / English）**：设置页支持随时切换，前后端状态与诊断说明同步切换；针对 SteamOS 800p 屏幕优化字体（`Motiva Sans` + `Noto Sans CJK SC`，禁用伪粗体）。
