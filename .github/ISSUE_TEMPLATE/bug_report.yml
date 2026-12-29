@@ -1,0 +1,52 @@
+name: Bug Report / 问题反馈
+description: Report a crash, failed activation, or UI issue on SteamOS / Steam Deck.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前建议先在插件内打开该游戏的 **「检查配置 → 导出诊断报告到 Downloads」**（`Check setup → Save diagnostic report to Downloads`），把 `~/Downloads/fsr4lite-report-<appid>.txt` 的内容粘贴到下方，方便快速定位。
+  - type: dropdown
+    id: edition
+    attributes:
+      label: 插件版本 / Plugin Edition
+      options:
+        - Full (完整版，含 Linux 原生 Vulkan)
+        - Lite (轻量版，仅 Proton)
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 插件版本号 / Plugin Version
+      placeholder: "例如 v3.0.3"
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: 游戏名称与运行方式 / Game & Mode
+      placeholder: "例如：怪物猎人：荒野 (Proton Experimental) / Savage Wind (Linux 原生)"
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: 设备与系统 / Device & SteamOS Version
+      placeholder: "例如：Steam Deck OLED · SteamOS 3.9.8 · Proton Experimental"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 现象描述与复现步骤 / What happened & Steps to reproduce
+      placeholder: 请描述遇到的现象（如未激活、闪退、闪屏、状态灯异常等）及复现步骤。
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: 诊断报告 / Diagnostic Report (fsr4lite-report-*.txt)
+      description: 可直接粘贴 ~/Downloads/fsr4lite-report-<appid>.txt 内容（或拖拽上传文件）
+      render: text

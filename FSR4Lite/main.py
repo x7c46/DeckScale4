@@ -217,6 +217,8 @@ class Plugin:
             # str(appid) -> the sharpness the player set for that game (0 to 1). Kept apart from the registry, whose
             # entries are rebuilt at every install, so a game keeps its sharpness through a reinstall.
             self.sharpness_path = os.path.join(settings_dir, "sharpness.json")
+            # str(appid) -> bool for per-game FSR 4 Non-Linear Color Space anti-flicker toggle.
+            self.nonlinear_path = os.path.join(settings_dir, "nonlinear.json")
             self.exes, self._watchers = {}, {}
             self.launchers = {}  # str(appid) -> exes OptiScaler showed never draw, never picked again
             self.seen = {}  # appid -> the game's processes the last watch saw, for the support report
@@ -233,6 +235,7 @@ class Plugin:
             self.registry = {}  # str(appid) -> {exe_dir, proxy, tried, launch_original, launch_applied, installed_at}
             self.loaders = {}
             self.sharpness = {}
+            self.nonlinear = {}
             self.games, self.scanned, self._scan_task = [], False, None
             self.linux = []  # app ids of games installed as their Linux version (scan_library)
             self.download = {"state": "idle", "done": 0, "total": sml_assets.TOTAL, "error": ""}
@@ -287,6 +290,8 @@ class Plugin:
             sharp = await asyncio.to_thread(_read, self.sharpness_path, {})
             self.sharpness = {k: sml_opti.clean_sharpness(v) for k, v in sharp.items()
                               if k.isdigit() and sml_opti.clean_sharpness(v) is not None}
+            nl_saved = await asyncio.to_thread(_read, self.nonlinear_path, {})
+            self.nonlinear = {k: bool(v) for k, v in nl_saved.items() if k.isdigit() and isinstance(v, bool)}
             exes = await asyncio.to_thread(_read, self.exes_path, {})
 
             def _rel_ok(v):
@@ -300,10 +305,9 @@ class Plugin:
             except OSError:
                 pass
             self.assets_ok = await asyncio.to_thread(sml_assets.ready, _data_dir())
-            await asyncio.to_thread(self._refresh_settings)
             await asyncio.to_thread(self._sync_native_so)
             self.legacy = await asyncio.to_thread(self._legacy_entries)
-            self._scan_task = asyncio.create_task(self.scan_games())
+            self._scan_task = asyncio.create_task(self._initial_scan())
             self._repair_task = asyncio.create_task(self._repair_loop())
             self._log_guard = asyncio.create_task(self._background())
         finally:
@@ -400,12 +404,13 @@ class Plugin:
             view["anticheat"] = ""
         view["installed"] = _is_opti_entry(entry)
         view["sharpness"] = self.sharpness.get(str(g["appid"]))
+        view["non_linear"] = bool(self.nonlinear.get(str(g["appid"]), False))
         lang = sml_i18n.get_lang()
         cache_key = (lang, g["name"], g["exe_name"], tuple(g["upscalers"]), g["anticheat"],
                      g.get("ubisoft", False), g.get("hdr", ""), g.get("bits32", False), story_mode)
         cached = g.get("_view_static")
         if cached and cached[0] == cache_key:
-            view["broken"], view["tip"], view["compat"] = cached[1]
+            view["broken"], view["tip"], view["compat"], view["fsr4_nl"] = cached[1]
         else:
             broken = sml_opti.not_working(g["exe_name"]) or (sml_opti.bits32_text() if g.get("bits32") else "")
             blocked = broken or (g["anticheat"] and not story_mode)
@@ -413,8 +418,9 @@ class Plugin:
                 _gta_story_tip() if story_mode else "" if blocked else sml_opti.tested_text(g["name"], g["exe_name"]),
                 sml_opti.tips(g["exe_name"], g["upscalers"], g["name"], g.get("ubisoft", False), g.get("hdr", ""))]))
             compat = sml_opti.compat_text(g["name"], g["exe_name"])
-            g["_view_static"] = (cache_key, (broken, tip, compat))
-            view["broken"], view["tip"], view["compat"] = broken, tip, compat
+            fsr4_nl = sml_opti.compat_meta(g["name"], g["exe_name"]).get("fsr4_nl", "")
+            g["_view_static"] = (cache_key, (broken, tip, compat, fsr4_nl))
+            view["broken"], view["tip"], view["compat"], view["fsr4_nl"] = broken, tip, compat, fsr4_nl
         view["verdict"], view["detail"] = ("", "")
         view["turned_off"] = (entry or {}).get("turned_off", "")
         if view["installed"]:
@@ -600,11 +606,19 @@ class Plugin:
             return False
         if not fixed:
             return False
-        name = game.get("name", "A game")
+        name = game.get("name", _tr("此游戏", "A game"))
         decky.logger.info(f"{appid}: put back {fixed}")
-        await decky.emit("game_repaired", f"已为《{name}》重新恢复 FSR 4.1 Lite",
-                         "游戏更新或文件校验移除了 OptiScaler，插件已自动补回，请重启游戏生效。"
-                         if running else "游戏更新或文件校验移除了 OptiScaler，插件已自动补回，下次启动生效。")
+        await decky.emit(
+            "game_repaired",
+            _tr(f"已为《{name}》重新恢复 FSR 4.1 Lite", f"Restored FSR 4.1 Lite for {name}"),
+            _tr(
+                "游戏更新或文件校验移除了 OptiScaler，插件已自动补回，请重启游戏生效。",
+                "A game update or file check removed OptiScaler; the plugin restored it. Restart the game to apply.",
+            ) if running else _tr(
+                "游戏更新或文件校验移除了 OptiScaler，插件已自动补回，下次启动生效。",
+                "A game update or file check removed OptiScaler; the plugin restored it for your next launch.",
+            ),
+        )
         return True
 
     async def _repair_games(self):
@@ -634,6 +648,13 @@ class Plugin:
             self._apply_lang(client_locale)
         return dk_rpc.ok(await self._state())
 
+    async def _initial_scan(self):
+        """Run the initial library scan first, then refresh OptiScaler.ini so pre-v3.0.0 installs also resolve their
+        game_name and receive compat.json INI rules on startup."""
+        await self.scan_games()
+        async with self.lock:
+            await asyncio.to_thread(self._refresh_settings)
+
     @rpc
     async def scan_games(self) -> dict:
         linux = []
@@ -658,7 +679,10 @@ class Plugin:
             await asyncio.to_thread(sml_assets.fetch, _data_dir(), SEVENZIP, progress, lambda: self._cancel)
             self.download["state"] = "done"
         except Exception as e:  # noqa: BLE001 - every failure is shown in the panel
-            self.download.update(state="error", error="已取消下载。" if self._cancel else str(e) or type(e).__name__)
+            self.download.update(
+                state="error",
+                error=_tr("已取消下载。", "Download cancelled.") if self._cancel else str(e) or type(e).__name__,
+            )
             decky.logger.warning(f"download: {e!r}")
         self.assets_ok = await asyncio.to_thread(sml_assets.ready, _data_dir())
         if self.download["state"] == "error":
@@ -785,7 +809,10 @@ class Plugin:
         await self._add_optipatcher(game, game["exe_dir"])
         story_mode = entry.get("story_mode", False)
         new = _with_overrides(restored, manifest, story_mode)
-        detail = f"已自动迁移至游戏实际主程序 {game['exe_name']} 同目录，请再次启动游戏。"
+        detail = _tr(
+            f"已自动迁移至游戏实际主程序 {game['exe_name']} 同目录，请再次启动游戏。",
+            f"Moved setup next to the real game executable ({game['exe_name']}). Launch the game once more.",
+        )
         self.registry[key] = {"exe_dir": game["exe_dir"], "proxy": manifest["proxy"], "tried": [manifest["proxy"]],
                               "launch_original": entry.get("launch_original"), "launch_applied": new,
                               "reframework": bool(manifest.get("reframework")), "story_mode": story_mode,
@@ -809,24 +836,49 @@ class Plugin:
             decky.logger.warning(f"OptiPatcher not added in {exe_dir} ({e})")
             return False
 
+    def _non_linear_for(self, appid):
+        """(mode, enabled) tuple for ini_settings when the player configured the Non-Linear toggle for appid, else None."""
+        if appid is None:
+            return None
+        key = str(appid)
+        if key not in self.nonlinear:
+            return None
+        aid = int(appid) if str(appid).isdigit() else None
+        game = self._game(aid) if aid is not None else None
+        mode = sml_opti.compat_meta(game["name"], game["exe_name"]).get("fsr4_nl", "") if game else ""
+        return (mode or "auto", bool(self.nonlinear[key]))
+
     def _settings_for_ini(self, height=None, appid=None):
-        """The OptiScaler.ini settings for one game: the panel's settings plus that game's sharpness (appid)."""
+        """The OptiScaler.ini settings for one game: the panel's settings plus that game's sharpness & non-linear mode."""
         return {"watermark": self.settings["watermark"], "overlay": self.settings["overlay"],
                 "overlay_size": self.settings["overlay_size"], "overlay_pos": self.settings["overlay_pos"],
-                "height": height, "sharpness": self.sharpness.get(str(appid)) if appid is not None else None}
+                "height": height, "sharpness": self.sharpness.get(str(appid)) if appid is not None else None,
+                "non_linear": self._non_linear_for(appid)}
 
     @rpc
     async def enable_game(self, appid: int, launch_options: str) -> dict:
         # Pre-check and fetch optional network dependencies (REFramework / OptiPatcher) outside self.lock so a slow
         # download never blocks unrelated RPC calls or game session callbacks.
         game = self._game(appid)
+        not_found_err = _tr(
+            "游戏库扫描中未找到此游戏，请先在「更多」中重新扫描游戏库。",
+            "Game not found in the library scan. Use Rescan library under More first.",
+        )
+        need_assets_err = _tr(
+            "请先下载 OptiScaler 与 AMD FSR 4 组件文件。",
+            "Download OptiScaler and AMD FSR 4 files first.",
+        )
+        manual_err = _tr(
+            "此游戏目录中已存在其他来源安装的 OptiScaler，请先将其移除。",
+            "Another OptiScaler installation exists in this game folder; move it out first.",
+        )
         if not game:
-            return dk_rpc.fail("游戏库扫描中未找到此游戏，请先在「更多」中重新扫描游戏库。", await self._state())
+            return dk_rpc.fail(not_found_err, await self._state())
         if game.get("mode") == "native_vk":
             async with self.lock:
                 game = self._game(appid)
                 if not game:
-                    return dk_rpc.fail("游戏库扫描中未找到此游戏，请先在「更多」中重新扫描游戏库。", await self._state())
+                    return dk_rpc.fail(not_found_err, await self._state())
                 if game.get("broken"):
                     return dk_rpc.fail(game["broken"], await self._state())
                 key = str(appid)
@@ -841,23 +893,25 @@ class Plugin:
                 self._event(f"enabled native_vk {appid} ({entry['native_profile']}, {entry['native_deploy']})")
                 return dk_rpc.ok(await self._state(), launch_options=new_opts)
         if not self.assets_ok:
-            return dk_rpc.fail("请先下载 OptiScaler 与 AMD FSR 4 组件文件。", await self._state())
+            return dk_rpc.fail(need_assets_err, await self._state())
         if game["anticheat"] and not _gta_story(appid, game):
             return dk_rpc.fail(sml_opti.blocked_message(game["anticheat"]), await self._state())
         if sml_opti.not_working(game["exe_name"]):
             return dk_rpc.fail(sml_opti.not_working(game["exe_name"]), await self._state())
         if game.get("bits32"):
-            return dk_rpc.fail(sml_opti.BITS32, await self._state())
+            return dk_rpc.fail(sml_opti.bits32_text(), await self._state())
         if game["manual_optiscaler"]:
-            return dk_rpc.fail("此游戏目录中已存在其他来源安装的 OptiScaler，请先将其移除。", await self._state())
+            return dk_rpc.fail(manual_err, await self._state())
         data = _data_dir()
         reframework = None
         if sml_opti.needs_reframework(game["name"], game["exe_name"]):
             try:
                 reframework = await asyncio.to_thread(sml_assets.fetch_reframework, data, None, REFRAMEWORK_ARCHIVE)
             except (dk_net.NetError, OSError, RuntimeError) as e:
-                return dk_rpc.fail(f"无法获取此游戏所需的 REFramework（{e}），请重试。",
-                                   await self._state())
+                return dk_rpc.fail(_tr(
+                    f"无法获取此游戏所需的 REFramework（{e}），请重试。",
+                    f"Couldn't obtain REFramework, which this game needs ({e}). Try again.",
+                ), await self._state())
         optipatcher_asi = optipatcher_tag = None
         if sml_opti.needs_optipatcher(game["name"], game["exe_name"]):
             try:
@@ -869,17 +923,17 @@ class Plugin:
         async with self.lock:
             game = self._game(appid)
             if not game:
-                return dk_rpc.fail("游戏库扫描中未找到此游戏，请先在「更多」中重新扫描游戏库。", await self._state())
+                return dk_rpc.fail(not_found_err, await self._state())
             if not self.assets_ok:
-                return dk_rpc.fail("请先下载 OptiScaler 与 AMD FSR 4 组件文件。", await self._state())
+                return dk_rpc.fail(need_assets_err, await self._state())
             if game["anticheat"] and not _gta_story(appid, game):
                 return dk_rpc.fail(sml_opti.blocked_message(game["anticheat"]), await self._state())
             if sml_opti.not_working(game["exe_name"]):
                 return dk_rpc.fail(sml_opti.not_working(game["exe_name"]), await self._state())
             if game.get("bits32"):
-                return dk_rpc.fail(sml_opti.BITS32, await self._state())
+                return dk_rpc.fail(sml_opti.bits32_text(), await self._state())
             if game["manual_optiscaler"]:
-                return dk_rpc.fail("此游戏目录中已存在其他来源安装的 OptiScaler，请先将其移除。", await self._state())
+                return dk_rpc.fail(manual_err, await self._state())
             key = str(appid)
             entry = self.registry.get(key, {})
             if appid in self.sessions and not game["nonsteam"]:
@@ -898,13 +952,18 @@ class Plugin:
                 elif path and starting:
                     # only something small draws yet (a launcher, a loading screen): the one case worth waiting for.
                     # Nothing seen drawing at all (graphics can't be read): the folder guess, never a refusal.
-                    return dk_rpc.fail("游戏仍在启动中，请等待进入主菜单后再点「安装」。", await self._state())
+                    return dk_rpc.fail(_tr(
+                        "游戏仍在启动中，请等待进入主菜单后再点「安装」。",
+                        "The game is still starting. Wait until it reaches the main menu before clicking Install.",
+                    ), await self._state())
             if sml_opti.needs_reframework(game["name"], game["exe_name"]) and not reframework:
                 try:
                     reframework = await asyncio.to_thread(sml_assets.fetch_reframework, data, None, REFRAMEWORK_ARCHIVE)
                 except (dk_net.NetError, OSError, RuntimeError) as e:
-                    return dk_rpc.fail(f"Couldn't download REFramework, which this game needs ({e}). Try again.",
-                                       await self._state())
+                    return dk_rpc.fail(_tr(
+                        f"无法获取此游戏所需的 REFramework（{e}），请重试。",
+                        f"Couldn't obtain REFramework, which this game needs ({e}). Try again.",
+                    ), await self._state())
             try:
                 manifest = await asyncio.to_thread(
                     sml_opti.install, game["exe_dir"], game["exe_name"], sml_assets.package_dir(data),
@@ -967,10 +1026,15 @@ class Plugin:
         async with self.lock:
             game = self._game(appid)
             if not game:
-                return dk_rpc.fail("游戏库扫描中未找到此游戏，请先重新扫描游戏库。", await self._state())
+                return dk_rpc.fail(_tr(
+                    "游戏库扫描中未找到此游戏，请先重新扫描游戏库。",
+                    "Game not found in the library scan. Rescan library first.",
+                ), await self._state())
             if (self.registry.get(str(appid)) or {}).get("proxy"):
-                return dk_rpc.fail("此游戏已由本插件安装 FSR 4.1 Lite，请直接点击卸载。",
-                                   await self._state())
+                return dk_rpc.fail(_tr(
+                    "此游戏已由本插件安装 FSR 4.1 Lite，请直接点击卸载。",
+                    "This game was set up by this plugin—use Uninstall instead.",
+                ), await self._state())
             stamp = time.strftime("%Y%m%d-%H%M%S")
             backup = os.path.join(_data_dir(), "old-optiscaler", f"{appid}-{stamp}")
             try:
@@ -1018,13 +1082,16 @@ class Plugin:
         """One game's sharpness: a number from 0 to 1, or None for the game's own. Written into its OptiScaler.ini
         right away; OptiScaler reads it when the game starts."""
         if value is not None and sml_opti.clean_sharpness(value) is None:
-            return dk_rpc.fail("无效的锐化值。", await self._state())
+            return dk_rpc.fail(_tr("无效的锐化值。", "Invalid sharpness value."), await self._state())
         async with self.lock:
             key = str(appid)
             game = self._game(appid)
             entry = self.registry.get(key, {})
             if (game and game.get("mode") == "native_vk") or _is_native_entry(entry):
-                return dk_rpc.fail("原生 Linux Vulkan 游戏不使用 OptiScaler 锐化配置。", await self._state())
+                return dk_rpc.fail(_tr(
+                    "原生 Linux Vulkan 游戏不使用 OptiScaler 锐化配置。",
+                    "Native Linux Vulkan games do not use OptiScaler sharpness settings.",
+                ), await self._state())
             if value is None:
                 self.sharpness.pop(key, None)
             else:
@@ -1036,8 +1103,38 @@ class Plugin:
                                             self._settings_for_ini(entry.get("height"), key),
                                             (game or {}).get("name", "") or None)
                 except OSError as e:
-                    return dk_rpc.fail(f"无法修改游戏设置（{dk_fs.shown(e)}）。",
-                                       await self._state())
+                    return dk_rpc.fail(_tr(
+                        f"无法修改游戏设置（{dk_fs.shown(e)}）。",
+                        f"Could not update game settings ({dk_fs.shown(e)}).",
+                    ), await self._state())
+        return dk_rpc.ok(await self._state())
+
+    @rpc
+    async def set_non_linear(self, appid: int, enabled: bool) -> dict:
+        """Toggle per-game FSR 4 Non-Linear Color Space anti-flicker setting (sRGB / PQ / ColorSpace) in OptiScaler.ini."""
+        if not isinstance(enabled, bool):
+            return dk_rpc.fail(_tr("无效的开关值。", "Invalid toggle value."), await self._state())
+        async with self.lock:
+            key = str(appid)
+            game = self._game(appid)
+            entry = self.registry.get(key, {})
+            if (game and game.get("mode") == "native_vk") or _is_native_entry(entry):
+                return dk_rpc.fail(_tr(
+                    "原生 Linux Vulkan 游戏不使用 OptiScaler 色彩空间配置。",
+                    "Native Linux Vulkan games do not use OptiScaler color space settings.",
+                ), await self._state())
+            self.nonlinear[key] = enabled
+            await asyncio.to_thread(dk_fs.write_json, self.nonlinear_path, self.nonlinear)
+            if _is_opti_entry(entry):
+                try:
+                    await asyncio.to_thread(sml_opti.apply_settings, entry["exe_dir"],
+                                            self._settings_for_ini(entry.get("height"), key),
+                                            (game or {}).get("name", "") or None)
+                except OSError as e:
+                    return dk_rpc.fail(_tr(
+                        f"无法修改游戏设置（{dk_fs.shown(e)}）。",
+                        f"Could not update game settings ({dk_fs.shown(e)}).",
+                    ), await self._state())
         return dk_rpc.ok(await self._state())
 
     # ---- sessions ----
@@ -1198,7 +1295,10 @@ class Plugin:
             if _is_native_entry(entry):
                 off = self.native_offsets.pop(appid, entry.get("log_offset", 0))
                 if started and entry.get("installed_at", 0) > started:
-                    return dk_rpc.ok(managed=True, verdict="unplayed", detail="已于本次运行期间安装，下次启动生效。")
+                    return dk_rpc.ok(managed=True, verdict="unplayed", detail=_tr(
+                        "已于本次运行期间安装，下次启动生效。",
+                        "Installed during this session; takes effect on next launch.",
+                    ))
                 res = await asyncio.to_thread(
                     sml_native_vk.evaluate_session, entry, _home(), off,
                     started or entry.get("installed_at", 0),
@@ -1216,7 +1316,10 @@ class Plugin:
                     return dk_rpc.ok(**moved)
             if started and entry.get("installed_at", 0) > started:
                 # set up during this session: OptiScaler couldn't load yet, so nothing is judged
-                return dk_rpc.ok(managed=True, verdict="unplayed", detail="已于本次运行期间安装，下次启动生效。")
+                return dk_rpc.ok(managed=True, verdict="unplayed", detail=_tr(
+                    "已于本次运行期间安装，下次启动生效。",
+                    "Installed during this session; takes effect on next launch.",
+                ))
             exe_dir = entry["exe_dir"]
             fresh = sml_opti.log_time(exe_dir) >= (started or entry.get("installed_at", 0)) - 2
             log = await asyncio.to_thread(sml_opti.read_log, exe_dir) if fresh else ""
@@ -1265,7 +1368,10 @@ class Plugin:
                 if target and os.path.normpath(target) != os.path.normpath(exe_dir) and await asyncio.to_thread(
                         sml_opti.add_fsr4_copy, exe_dir, target, sml_assets.fsr4_paths(_data_dir())):
                     where = os.path.relpath(target, game["install_dir"]).replace(os.sep, "/")
-                    detail = f"已同步将 AMD FSR 4 文件补放到 {where}，请再次启动游戏。"
+                    detail = _tr(
+                        f"已同步将 AMD FSR 4 文件补放到 {where}，请再次启动游戏。",
+                        f"Copied AMD FSR 4 files into {where} as well. Launch the game once more.",
+                    )
                     entry["verdict"], entry["detail"] = "unplayed", detail
                     result.update(verdict="unplayed", detail=detail, retry=entry["proxy"],
                                   **({"launch_options": opts} if options_ok else {}))
@@ -1296,9 +1402,15 @@ class Plugin:
                                           "reframework": bool(manifest.get("reframework")), "story_mode": story_mode,
                                           "launch_original": entry.get("launch_original"), "launch_applied": new,
                                           "installed_at": time.time(), "verdict": "unplayed",
-                                          "detail": f"已改用 {manifest['proxy']}，请再次启动游戏。"}
+                                          "detail": _tr(
+                                              f"已改用 {manifest['proxy']}，请再次启动游戏。",
+                                              f"Switched loader to {manifest['proxy']}. Launch the game once more.",
+                                          )}
                     result.update(retry=manifest["proxy"], launch_options=new,
-                                  detail=f"使用 {entry['proxy']} 未能加载，已自动切换为 {manifest['proxy']}，请再进一次游戏。")
+                                  detail=_tr(
+                                      f"使用 {entry['proxy']} 未能加载，已自动切换为 {manifest['proxy']}，请再进一次游戏。",
+                                      f"OptiScaler did not load as {entry['proxy']}; switched to {manifest['proxy']}. Launch once more.",
+                                  ))
             await asyncio.to_thread(self._save_registry)
             return dk_rpc.ok(**result)
 
@@ -1314,8 +1426,11 @@ class Plugin:
         entry["quick_exits"] = entry.get("quick_exits", 0) + 1
         if entry["quick_exits"] < QUICK_EXITS_OFF:
             return None
-        name = (game or {}).get("name", "此游戏")
-        why = f"《{name}》开启 FSR 4.1 Lite 后连续 {QUICK_EXITS_OFF} 次启动即退出，已自动为您关闭保护。排除问题后可重新开启。"
+        name = (game or {}).get("name", _tr("此游戏", "This game"))
+        why = _tr(
+            f"《{name}》开启 FSR 4.1 Lite 后连续 {QUICK_EXITS_OFF} 次启动即退出，已自动为您关闭保护。排除问题后可重新开启。",
+            f"{name} exited right after launch {QUICK_EXITS_OFF} times in a row with FSR 4.1 Lite, so it was disabled automatically. You can re-enable it anytime.",
+        )
         restored = await self._disable(appid, launch_options, keep_retry=True)
         self.registry[str(appid)]["turned_off"] = why
         decky.logger.info(f"{appid}: closed at launch {QUICK_EXITS_OFF} times with OptiScaler loaded, turned off")
@@ -1389,12 +1504,15 @@ class Plugin:
         manifest = sml_opti.load_manifest(exe_dir) if exe_dir else None
         missing = [r for r in (manifest or {}).get("created", []) if not os.path.exists(os.path.join(exe_dir, r))]
         log = sml_opti.read_log(exe_dir) if exe_dir else ""
+        cmeta = sml_opti.compat_meta(game.get("name", ""), game.get("exe_name", "")) if game else {}
         return {
             "name": game.get("name", f"App {appid}"), "installed": _is_opti_entry(entry),
             "exe_dir": exe_dir, "exe_name": game.get("exe_name", ""), "proxy": entry.get("proxy", ""),
             "files_ok": bool(manifest) and not missing, "missing": missing[:5],
             "upscalers": game.get("upscalers", []), "anticheat": game.get("anticheat", ""),
             "proton": self._proton(game) if game else "", "rdr2_vulkan": self._rdr2_vulkan(game),
+            "compat_dx12": cmeta.get("dx12", ""), "compat_fsr4_nl": cmeta.get("fsr4_nl", ""),
+            "non_linear": bool(self.nonlinear.get(str(appid), False)),
             "verdict": entry.get("verdict", ""), "detail": entry.get("detail", ""),
             "opti_build": sml_assets.label((manifest or {}).get("opti_build", "")),
             "opti_current": sml_assets.label(sml_assets.current(_data_dir())),
@@ -1486,7 +1604,10 @@ class Plugin:
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(text + "\n")
             except OSError as e:
-                return dk_rpc.fail(f"无法保存到 Downloads 目录（{dk_fs.shown(e)}）。")
+                return dk_rpc.fail(_tr(
+                    f"无法保存到 Downloads 目录（{dk_fs.shown(e)}）。",
+                    f"Could not save report to Downloads ({dk_fs.shown(e)}).",
+                ))
             return dk_rpc.ok(saved=path)
         exe_dir = d["exe_dir"]
         log = sml_opti.read_log(exe_dir, 256 * 1024) if exe_dir else ""
@@ -1521,7 +1642,10 @@ class Plugin:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text + "\n")
         except OSError as e:
-            return dk_rpc.fail(f"无法保存到 Downloads 目录（{dk_fs.shown(e)}）。")
+            return dk_rpc.fail(_tr(
+                f"无法保存到 Downloads 目录（{dk_fs.shown(e)}）。",
+                f"Could not save report to Downloads ({dk_fs.shown(e)}).",
+            ))
         return dk_rpc.ok(saved=path)
 
     # ---- the previous version (1.x) ----

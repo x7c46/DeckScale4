@@ -106,7 +106,7 @@ No binary data extracted from AMD's DLL is committed to the Git source tree. To 
 
 ## License & Credits
 
-- Plugin code: **BSD-3-Clause** ([LICENSE](FSR4Lite/LICENSE), [NOTICE](FSR4Lite/NOTICE)).
+- Plugin code: **BSD-3-Clause** ([LICENSE](LICENSE), [NOTICE](NOTICE)).
 - Maintainer & Contributors:
   - Maintainer & Product Direction: [x7c46](https://github.com/x7c46)
   - Development Assistance: Antigravity (AI coding assistant — assisted with architecture refactoring, native Linux Vulkan integration, real-time status monitoring, automated tests, and bilingual docs)

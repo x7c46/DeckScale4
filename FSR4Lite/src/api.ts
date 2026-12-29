@@ -48,6 +48,7 @@ export const cleanupLegacy = rpc<[number, string], RpcBase & { launch_options?: 
 export const removeManual = rpc<[number], RpcBase & { moved?: string[]; backup?: string }>("remove_manual");
 export const setSetting = rpc<[string, unknown], RpcBase>("set_setting");
 export const setSharpness = rpc<[number, number | null], RpcBase>("set_sharpness");
+export const setNonLinear = rpc<[number, boolean], RpcBase>("set_non_linear");
 export const note = rpc<[string], RpcBase>("note");
 export const resolveRunning = rpc<[number], RpcBase & { appid?: number }>("resolve_running");
 export const diagnose = rpc<[number], RpcBase & { report?: DiagReport }>("diagnose");

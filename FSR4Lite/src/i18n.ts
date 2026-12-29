@@ -111,6 +111,9 @@ export interface Strings {
   sharpnessOffDesc: string;
   sharpnessOnDesc: string;
   sharpnessLevel: string;
+  nonLinearLabel: (mode: string) => string;
+  nonLinearOffDesc: string;
+  nonLinearOnDesc: (key: string) => string;
   // How to use
   howToUse: string;
   step1: string;
@@ -155,7 +158,7 @@ export interface Strings {
   pluginUpdateFoundTitle: (ver: string, v: PluginVariant) => string;
   downloadPluginUpdateBtn: (ver: string, sizeMb: string) => string;
   downloadingPluginUpdateBtn: string;
-  pluginDownloadedNote: (path: string, reused: boolean) => string;
+  pluginDownloadedNote: (path: string, reused: boolean, cleanedOld?: number) => string;
   releaseNotesMore: (n: number) => string;
   releaseNotesLess: string;
   rescanLabel: string;
@@ -226,6 +229,12 @@ export interface Strings {
   chkThirdPartyLayerDesc: string;
   chkRdr2VulkanTitle: string;
   chkRdr2VulkanDesc: string;
+  chkCompatDx12ReqTitle: string;
+  chkCompatDx12ReqDesc: string;
+  chkCompatDx12RecTitle: (arg: string) => string;
+  chkCompatDx12RecDesc: (arg: string) => string;
+  chkCompatDx12OkTitle: (arg: string) => string;
+  chkCompatDx12OkDesc: string;
   chkProtonNever: string;
   chkProtonNeverDesc: string;
   chkProtonSupported: string;
@@ -353,6 +362,9 @@ const ZH: Strings = {
   sharpnessOffDesc: "关闭时使用游戏默认锐化；开启后可自定义强度（对无锐化滑块的 DLSS 游戏同样生效）。",
   sharpnessOnDesc: "0% 为完全不锐化，修改后需重启游戏生效。",
   sharpnessLevel: "锐化强度",
+  nonLinearLabel: (mode) => `FSR 4 防闪屏（Non-Linear ${mode}）`,
+  nonLinearOffDesc: "如过场或画面出现闪屏、黑屏或异常鬼影，可开启此项（修改后需重启游戏生效）。",
+  nonLinearOnDesc: (key) => `已启用 ${key}=true（需重启游戏生效）。若感觉额外鬼影增加可随时关闭。`,
   howToUse: "使用步骤",
   step1: "1. 先启动游戏并等待进入主菜单。",
   step2: "2. 打开本插件面板，点击「安装 FSR 4.1 Lite」。",
@@ -394,7 +406,8 @@ const ZH: Strings = {
   pluginUpdateFoundTitle: (ver, v) => `发现新版本 v${ver}（${v === "full" ? "完整版 Full" : "轻量版 Lite"}）`,
   downloadPluginUpdateBtn: (ver, sizeMb) => `下载 v${ver} 安装包到 Downloads（${sizeMb}）`,
   downloadingPluginUpdateBtn: "正在下载并校验 SHA-256…",
-  pluginDownloadedNote: (p, reused) => `${reused ? "已复用本地已校验安装包" : "已下载并校验完成"}：${p}。请前往 Decky → 开发者 → 从 ZIP 安装插件覆盖安装（已配置的游戏会完整保留）。`,
+  pluginDownloadedNote: (p, reused, cleanedOld) =>
+    `${reused ? "已复用本地已校验安装包" : "已下载并校验完成"}：${p}${cleanedOld ? `（已自动清理 ${cleanedOld} 个旧版安装包）` : ""}。请前往 Decky → 开发者 → 从 ZIP 安装插件覆盖安装（已配置的游戏会完整保留）。`,
   releaseNotesMore: (n) => `展开其余 ${n} 项更新 ▾`,
   releaseNotesLess: "收起更新说明 ▴",
   rescanLabel: "重新扫描游戏库",
@@ -463,6 +476,12 @@ const ZH: Strings = {
   chkThirdPartyLayerDesc: "当前启动选项包含 mako-run / lsfg 等外部渲染层，与 OptiScaler 同时启用容易引发启动崩溃（尤其是 R 星游戏）。如遇闪退请先在游戏属性中暂时移除测试。",
   chkRdr2VulkanTitle: "《荒野大镖客 2》为 Vulkan 模式",
   chkRdr2VulkanDesc: "检测到 system.xml 仍设为 Vulkan（加载插件会闪退）。请先关闭插件进游戏（或编辑 system.xml）把图形 API 改为 DirectX 12，再开启插件并选择 FSR 2。",
+  chkCompatDx12ReqTitle: "缺少 SteamOS 必需的 -dx12 启动参数",
+  chkCompatDx12ReqDesc: "社区兼容库注明此游戏在 Linux / SteamOS 下必须加 -dx12 启动参数，否则开场画面易闪退。请在 Steam 游戏属性 → 启动选项末尾追加 -dx12。",
+  chkCompatDx12RecTitle: (arg) => `建议添加 ${arg} 启动参数`,
+  chkCompatDx12RecDesc: (arg) => `未检测到 ${arg}。SteamOS RADV 下 DX11 互操作易掉帧或闪烁，建议在 Steam 启动选项的 %command% 后添加 ${arg}。`,
+  chkCompatDx12OkTitle: (arg) => `已配置 DX12 启动参数（${arg}）`,
+  chkCompatDx12OkDesc: "游戏将优先以原生 DirectX 12 运行 FSR 4.1 Lite。",
   chkProtonNever: "Proton：尚未启动过",
   chkProtonNeverDesc: "请先启动一次游戏，让 Steam 初始化 Proton 环境。",
   chkProtonSupported: "已支持。",
@@ -589,6 +608,9 @@ const EN: Strings = {
   sharpnessOffDesc: "Off uses the game's own sharpening; On forces RCAS strength across FSR, DLSS, and XeSS.",
   sharpnessOnDesc: "0% disables sharpening. Restart the game to apply changes.",
   sharpnessLevel: "Sharpness",
+  nonLinearLabel: (mode) => `FSR 4 anti-flicker (Non-Linear ${mode})`,
+  nonLinearOffDesc: "Enable if cutscenes or gameplay flicker/flash with FSR 4 (restart game to apply).",
+  nonLinearOnDesc: (key) => `${key}=true enabled (restart game to apply). Disable if ghosting increases.`,
   howToUse: "How to use",
   step1: "1. Launch a game and wait for its main menu.",
   step2: "2. Open this panel and click Install FSR 4.1 Lite.",
@@ -630,7 +652,8 @@ const EN: Strings = {
   pluginUpdateFoundTitle: (ver, v) => `Update available: v${ver} (${v === "full" ? "Full" : "Lite"})`,
   downloadPluginUpdateBtn: (ver, sizeMb) => `Download v${ver} ZIP to Downloads (${sizeMb})`,
   downloadingPluginUpdateBtn: "Downloading & verifying SHA-256…",
-  pluginDownloadedNote: (p, reused) => `${reused ? "Reused verified ZIP" : "Saved verified ZIP"}: ${p}. Install via Decky → Developer → Install Plugin from ZIP (your game setups stay intact).`,
+  pluginDownloadedNote: (p, reused, cleanedOld) =>
+    `${reused ? "Reused verified ZIP" : "Saved verified ZIP"}: ${p}${cleanedOld ? ` (auto-removed ${cleanedOld} older ZIP(s))` : ""}. Install via Decky → Developer → Install Plugin from ZIP (your game setups stay intact).`,
   releaseNotesMore: (n) => `Show ${n} more change(s) ▾`,
   releaseNotesLess: "Show less ▴",
   rescanLabel: "Rescan library",
@@ -699,6 +722,12 @@ const EN: Strings = {
   chkThirdPartyLayerDesc: "mako-run / lsfg in launch options can conflict with OptiScaler and crash at launch (especially Rockstar games). Try removing it if crashing.",
   chkRdr2VulkanTitle: "Red Dead Redemption 2 is set to Vulkan",
   chkRdr2VulkanDesc: "system.xml uses Vulkan, which crashes with OptiScaler. Switch Graphics API to DirectX 12 first, then enable FSR 2.",
+  chkCompatDx12ReqTitle: "Missing required -dx12 launch option on SteamOS",
+  chkCompatDx12ReqDesc: "The compatibility list notes this game requires -dx12 on Linux/SteamOS to avoid intro-screen crashes. Append -dx12 after %command% in Steam Properties → Launch Options.",
+  chkCompatDx12RecTitle: (arg) => `Recommended launch option: ${arg}`,
+  chkCompatDx12RecDesc: (arg) => `${arg} not found in launch options. DX11 interop can stutter or shimmer on SteamOS RADV; consider appending ${arg} after %command%.`,
+  chkCompatDx12OkTitle: (arg) => `DX12 launch option configured (${arg})`,
+  chkCompatDx12OkDesc: "The game will run native DirectX 12 for best FSR 4.1 Lite performance.",
   chkProtonNever: "Proton: not launched yet",
   chkProtonNeverDesc: "Launch the game once so Steam initializes its Proton prefix.",
   chkProtonSupported: "Supported.",

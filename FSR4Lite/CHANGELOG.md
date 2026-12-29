@@ -2,6 +2,16 @@
 
 All notable changes to FSR4Lite On SteamOS, newest first.
 
+## [3.0.3] - 2026-12-29
+
+### ✨ Added & Improved
+- **Per-Game FSR 4 Anti-Flicker Toggle (`sml_opti.py`, `main.py`, `src/`):** for the ~42 games in `compat.json` that note `Non-Linear sRGB / PQ / Color Space` fixes, an on-demand **FSR 4 anti-flicker** toggle now appears directly below custom sharpness on the Now Playing card (zero clutter for other games), writing `[FSR] FsrNonLinearSRGB / FsrNonLinearPQ / FsrNonLinearColorSpace` to `OptiScaler.ini` and persisting across reinstalls in `nonlinear.json`.
+- **Check Setup DX12 Launch Option Diagnostics (`main.py`, `src/CheckPage.tsx`):** Check Setup now cross-checks Steam launch options against `compat.json` DX12 rules, flagging missing required `-dx12` (e.g. *Palworld* on SteamOS) or recommended `-dx12` / `-force-d3d12` flags to avoid RADV DX11 interop stutter and shimmer.
+- **Startup Refresh Ordering Fix (`main.py`, `sml_opti.py`):** `_refresh_settings()` now runs after the initial library scan completes so games installed before `v3.0.0` resolve their `game_name`, persist it into `.fsr4lite/manifest.json`, and automatically receive `compat.json` INI rules on boot.
+- **Complete Backend Bilingual Coverage (`main.py`, `sml_opti.py`, `sml_native_vk.py`, `sml_assets.py`):** converted all remaining single-language backend errors, repair notifications, and install/uninstall exceptions to bilingual `sml_i18n.tr()`.
+- **Auto-Clean Old Update ZIPs in `~/Downloads` (`dk_update.py`):** after downloading and verifying a new plugin update ZIP, older `FSR4Lite-On-SteamOS-*-full/lite.zip` archives in `~/Downloads` are automatically removed while leaving all unrelated user files untouched.
+- **Repository & CI Polish (`.github/`, `FSR4Lite/README*.md`):** added bilingual Bug Report and Native Linux Vulkan Game Request Issue Forms, fixed subdirectory `LICENSE` / `NOTICE` relative links inside `FSR4Lite/README*.md`, and upgraded GitHub Actions workflow steps to `v7` (eliminating Node 20 deprecation warnings).
+
 ## [3.0.2] - 2026-12-29
 
 ### ✨ Improved

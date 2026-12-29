@@ -105,10 +105,29 @@ def sharpness_ini(sharpness=None):
             ("Sharpness", "Sharpness", f"{clean_sharpness(sharpness):.2f}")]
 
 
+def non_linear_ini(mode, enabled):
+    """Per-game FSR 4 Non-Linear Color Space setting for games that flicker or flash without it.
+    Always resets the other two keys to auto so switching or disabling leaves no stale override."""
+    if not enabled:
+        return [
+            ("FSR", "FsrNonLinearColorSpace", "auto"),
+            ("FSR", "FsrNonLinearSRGB", "auto"),
+            ("FSR", "FsrNonLinearPQ", "auto"),
+        ]
+    m = (mode or "auto").lower()
+    return [
+        ("FSR", "FsrNonLinearColorSpace", "true" if m == "auto" else "auto"),
+        ("FSR", "FsrNonLinearSRGB", "true" if m == "srgb" else "auto"),
+        ("FSR", "FsrNonLinearPQ", "true" if m == "pq" else "auto"),
+    ]
+
+
 def ini_settings(watermark=False, overlay=False, overlay_size="large", overlay_pos="topleft", height=None,
-                 font_known=True, sharpness=None):
+                 font_known=True, sharpness=None, non_linear=None):
     values = list(INI_BASE) + [("FSR", "Fsr4EnableWatermark", "true" if watermark else "false")]
     values += sharpness_ini(sharpness)
+    if isinstance(non_linear, (tuple, list)) and len(non_linear) == 2:
+        values += non_linear_ini(non_linear[0], bool(non_linear[1]))
     # OptiScaler's FPS overlay, "Simple" layout: FPS with the upscaler ("FSR3 -> FSR 4.1.2") and render -> output
     font, scale = overlay_look(overlay_size, height, font_known)
     values += [
@@ -637,15 +656,21 @@ def remove_manual(exe_dir, backup_dir):
     came from). Returns the moved names; raises InstallError for our own setup or when nothing is found."""
     found = manual_files(exe_dir)
     if not found:
-        raise InstallError("No OptiScaler from another install was found in this game's folder.")
+        raise InstallError(sml_i18n.tr(
+            "此游戏目录中未找到其他来源安装的 OptiScaler。",
+            "No OptiScaler from another install was found in this game's folder.",
+        ))
     os.makedirs(backup_dir, exist_ok=True)
     moved = []
     for name in found:
         try:
             shutil.move(os.path.join(exe_dir, name), os.path.join(backup_dir, name))
         except OSError as e:
-            raise InstallError(f"Couldn't move {name} out of the game's folder ({e.strerror or e}). "
-                               f"{len(moved)} other file(s) are already in {backup_dir}.") from e
+            err = e.strerror or e
+            raise InstallError(sml_i18n.tr(
+                f"无法从游戏目录移出 {name}（{err}）。此前已有 {len(moved)} 个文件移至 {backup_dir}。",
+                f"Couldn't move {name} out of the game's folder ({err}). {len(moved)} other file(s) are already in {backup_dir}.",
+            )) from e
         moved.append(name)
     with open(os.path.join(backup_dir, "MOVED-FROM.txt"), "w", encoding="utf-8") as f:
         f.write("FSR 4.1 Lite moved these files out of\n" + exe_dir + "\nTo put them back, move them there again.\n\n"
@@ -1042,13 +1067,19 @@ def install(exe_dir, exe_name, package_dir, fsr4_files, settings, proxy=None, up
     reshade = bool(tool and tool[0] == "reshade")
     reshade_from = tool[1] if reshade and tool[1].lower() != RESHADE_DLL.lower() else None
     if reshade_from and os.path.lexists(os.path.join(exe_dir, RESHADE_DLL)):
-        raise InstallError(f"ReShade is in this game twice ({reshade_from} and {RESHADE_DLL}). Keep one and try again.")
+        raise InstallError(sml_i18n.tr(
+            f"此游戏目录存在两份 ReShade（{reshade_from} 与 {RESHADE_DLL}），请保留其中一份后重试。",
+            f"ReShade is in this game twice ({reshade_from} and {RESHADE_DLL}). Keep one and try again.",
+        ))
     if not proxy and reshade_from and reshade_from.lower() in PROXY_NAMES \
             and not LOADER_RULES.get((exe_name or "").lower()):
         proxy = reshade_from.lower()  # the name the launch options already load
     proxy = proxy or pick_proxy(exe_dir, exe_name, remembered=remembered, game_name=game_name)
     if not proxy:
-        raise InstallError("Every name OptiScaler can load under is already taken in this game's folder.")
+        raise InstallError(sml_i18n.tr(
+            "此游戏目录中所有可用的代理 DLL 文件名均已被占用。",
+            "Every name OptiScaler can load under is already taken in this game's folder.",
+        ))
     meta = os.path.join(exe_dir, META)
     manifest = {"proxy": proxy, "created": [], "backups": [], "exe_name": exe_name, "opti_build": build,
                 "reshade": reshade}
@@ -1102,7 +1133,10 @@ def install(exe_dir, exe_name, package_dir, fsr4_files, settings, proxy=None, up
             uninstall(exe_dir, manifest)
         except OSError:
             pass
-        raise InstallError(f"Couldn't copy OptiScaler into the game folder ({e.strerror or e}).") from e
+        raise InstallError(sml_i18n.tr(
+            f"无法将 OptiScaler 复制到游戏目录（{e.strerror or e}）。",
+            f"Couldn't copy OptiScaler into the game folder ({e.strerror or e}).",
+        )) from e
     return manifest
 
 
@@ -1401,8 +1435,11 @@ def load_manifest(exe_dir):
 
 
 def _cleanup_error(e):
-    return InstallError(f"Couldn't remove all installed files ({e.strerror or e}). The setup record and remaining "
-                        "backups were kept. Fix the file access problem and try again.")
+    err = e.strerror or e
+    return InstallError(sml_i18n.tr(
+        f"未能移除全部已安装文件（{err}）。安装记录和剩余备份已保留，请修复文件权限后重试。",
+        f"Couldn't remove all installed files ({err}). The setup record and remaining backups were kept. Fix the file access problem and try again.",
+    ))
 
 
 def uninstall(exe_dir, manifest=None):
@@ -1411,13 +1448,17 @@ def uninstall(exe_dir, manifest=None):
     if manifest is None:
         manifest = load_manifest(exe_dir)
         if manifest is None:
-            raise InstallError("The setup record is missing or damaged. Installed files and backups were left in "
-                               "place. Use Check setup before trying again.")
+            raise InstallError(sml_i18n.tr(
+                "安装记录丢失或已损坏，已保留游戏文件与备份。请先打开「检查配置」确认后再试。",
+                "The setup record is missing or damaged. Installed files and backups were left in place. Use Check setup before trying again.",
+            ))
     meta = os.path.join(exe_dir, META)
     for rel in manifest.get("backups", []):
         if not os.path.lexists(os.path.join(meta, "backup", rel)):
-            raise InstallError(f"A backup of {rel} is missing. Installed files and the setup record were left in "
-                               "place. Restore the backup before trying again.")
+            raise InstallError(sml_i18n.tr(
+                f"缺少 {rel} 的原始备份文件，已保留当前文件与安装记录。请先恢复备份后再试。",
+                f"A backup of {rel} is missing. Installed files and the setup record were left in place. Restore the backup before trying again.",
+            ))
     if manifest.get("reframework"):
         # what REFramework made while it ran (its folder, config, logs), unless the game had it before
         keep = set(manifest.get("reframework_preexisting", []))
@@ -1481,6 +1522,14 @@ def uninstall(exe_dir, manifest=None):
 
 def apply_settings(exe_dir, settings, game_name=None):
     ini = os.path.join(exe_dir, "OptiScaler.ini")
+    if game_name:
+        manifest = load_manifest(exe_dir)
+        if manifest and manifest.get("game_name") != game_name:
+            manifest["game_name"] = game_name
+            try:
+                _save(os.path.join(exe_dir, META), manifest)
+            except OSError:
+                pass
     if os.path.isfile(ini):
         set_ini(ini, ini_settings(**settings, font_known=overlay_font_known(exe_dir)) +
                 game_values(exe_dir, game_name=game_name))

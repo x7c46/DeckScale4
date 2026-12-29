@@ -106,7 +106,7 @@ python scripts/package_zip.py --variant full   # 需先放入编译好的 FSR4Li
 
 ## 开源协议与致谢
 
-- 插件源码采用 **BSD-3-Clause** 协议（见 [LICENSE](FSR4Lite/LICENSE) 与 [NOTICE](FSR4Lite/NOTICE)）。
+- 插件源码采用 **BSD-3-Clause** 协议（见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)）。
 - 维护与开发：
   - 项目维护与需求设计：[x7c46](https://github.com/x7c46)
   - 开发协助：Antigravity（AI 编程助手，协助完成架构重构、Linux 原生 Vulkan 适配、实时状态监控、自动化测试与双语文档编写）

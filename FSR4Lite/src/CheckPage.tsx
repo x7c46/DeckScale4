@@ -93,6 +93,23 @@ function buildChecks(d: DiagReport, options: string, L: Strings): CheckItem[] {
   if (d.rdr2_vulkan) {
     out.push({ tone: "bad", title: L.chkRdr2VulkanTitle, detail: L.chkRdr2VulkanDesc });
   }
+  if (d.compat_dx12 === "linux_required") {
+    const hasDx12 = /(?:^|\s)-dx12(?:\s|$)/i.test(options || "");
+    out.push(
+      hasDx12
+        ? { tone: "good", title: L.chkCompatDx12OkTitle("-dx12"), detail: L.chkCompatDx12OkDesc }
+        : { tone: "bad", title: L.chkCompatDx12ReqTitle, detail: L.chkCompatDx12ReqDesc },
+    );
+  } else if (d.compat_dx12 === "-dx12" || d.compat_dx12 === "-force-d3d12") {
+    const arg = d.compat_dx12;
+    const escaped = arg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const hasArg = new RegExp(`(?:^|\\s)${escaped}(?:\\s|$)`, "i").test(options || "");
+    out.push(
+      hasArg
+        ? { tone: "good", title: L.chkCompatDx12OkTitle(arg), detail: L.chkCompatDx12OkDesc }
+        : { tone: "warn", title: L.chkCompatDx12RecTitle(arg), detail: L.chkCompatDx12RecDesc(arg) },
+    );
+  }
   out.push(protonCheck(d.proton, L));
   if (d.upscalers.length) {
     out.push({

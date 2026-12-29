@@ -23,6 +23,7 @@ from datetime import datetime
 
 import dk_net
 import sml_compat
+import sml_i18n
 
 HOSTS = frozenset({"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"})
 REDIRECTS = HOSTS - {"github.com"}
@@ -115,7 +116,7 @@ def _api(url, cancelled=None):
         return json.loads(dk_net.get(url, 4 << 20, hosts=API_HOSTS, headers=API_HEADERS, deadline=15,
                                      cancel=cancelled))
     except ValueError as e:
-        raise RuntimeError("GitHub 返回了无效的 JSON 数据") from e
+        raise RuntimeError(sml_i18n.tr("GitHub 返回了无效的 JSON 数据。", "GitHub returned invalid JSON data.")) from e
 
 
 def _digest(asset):
@@ -220,16 +221,21 @@ def _unpack_optiscaler(data, sevenzip, spec, progress=None, cancelled=None, base
         dk_net.download(spec["url"], archive, spec["size"], spec.get("sha256"), hosts=HOSTS, redirects=REDIRECTS,
                         deadline=1800, cancel=cancelled, progress=step)
         if os.path.getsize(archive) != spec["size"]:
-            raise RuntimeError("OptiScaler's download is incomplete")
+            raise RuntimeError(sml_i18n.tr("OptiScaler 下载文件不完整。", "OptiScaler's download is incomplete."))
         out = os.path.join(tmp, "x")
         try:
             r = subprocess.run([sevenzip, "x", "-y", "-bd", f"-o{out}", archive], capture_output=True, timeout=600)
         except (OSError, subprocess.TimeoutExpired) as e:
-            raise RuntimeError(f"Couldn't unpack OptiScaler ({e})") from e
+            raise RuntimeError(sml_i18n.tr(f"无法解压 OptiScaler（{e}）。", f"Couldn't unpack OptiScaler ({e}).")) from e
         if r.returncode != 0 or not os.path.isfile(os.path.join(out, "OptiScaler.dll")):
-            raise RuntimeError("Couldn't unpack OptiScaler: " + r.stderr.decode("utf-8", "replace")[-200:].strip())
+            err_tail = r.stderr.decode("utf-8", "replace")[-200:].strip()
+            raise RuntimeError(sml_i18n.tr(f"无法解压 OptiScaler：{err_tail}", f"Couldn't unpack OptiScaler: {err_tail}"))
         if not has_lite_settings(out):
-            raise RuntimeError(f"{label(spec['name'])} has no setting for FSR 4's Lite model, so it isn't used")
+            lbl = label(spec["name"])
+            raise RuntimeError(sml_i18n.tr(
+                f"{lbl} 缺少 FSR 4 Lite 模型配置项，已跳过使用。",
+                f"{lbl} has no setting for FSR 4's Lite model, so it isn't used.",
+            ))
         target = os.path.join(root, spec["name"])
         shutil.rmtree(target, ignore_errors=True)
         os.replace(out, target)
@@ -263,11 +269,12 @@ def _extract_reframework(archive, out):
             found = sorted((i for i in z.infolist() if i.filename.replace("\\", "/").split("/")[-1].lower() ==
                             "dinput8.dll" and not i.is_dir()), key=lambda i: i.filename.count("/"))
             if not found or found[0].flag_bits & 1 or found[0].file_size > 64 << 20:
-                raise RuntimeError("REFramework's archive has no usable dinput8.dll")
+                raise RuntimeError(sml_i18n.tr("REFramework 压缩包中未找到可用的 dinput8.dll。",
+                                               "REFramework's archive has no usable dinput8.dll."))
             with z.open(found[0]) as src, open(out, "wb") as dst:
                 shutil.copyfileobj(src, dst)
     except zipfile.BadZipFile as e:
-        raise RuntimeError(f"Couldn't unpack REFramework ({e})") from e
+        raise RuntimeError(sml_i18n.tr(f"无法解压 REFramework（{e}）。", f"Couldn't unpack REFramework ({e}).")) from e
 
 
 def _finish_reframework(data, tag):
@@ -305,9 +312,11 @@ def bootstrap_reframework(data, archive):
             for chunk in iter(lambda: f.read(1 << 20), b""):
                 digest.update(chunk)
     except OSError as e:
-        raise RuntimeError("The bundled REFramework archive could not be read") from e
+        raise RuntimeError(sml_i18n.tr("无法读取内置 REFramework 压缩包。",
+                                       "The bundled REFramework archive could not be read.")) from e
     if size != REFRAMEWORK["size"] or digest.hexdigest() != REFRAMEWORK["sha256"]:
-        raise RuntimeError("The bundled REFramework archive failed its integrity check")
+        raise RuntimeError(sml_i18n.tr("内置 REFramework 压缩包完整性校验失败。",
+                                       "The bundled REFramework archive failed its integrity check."))
     folder = _ref_root(data)
     os.makedirs(folder, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
@@ -385,7 +394,8 @@ def _unpack_optipatcher(data, spec, cancelled=None):
                         deadline=300, cancel=cancelled)
         with open(out, "rb") as f:
             if f.read(2) != b"MZ":
-                raise RuntimeError("OptiPatcher's download isn't a Windows plugin")
+                raise RuntimeError(sml_i18n.tr("下载的 OptiPatcher 不是有效的 Windows 插件文件。",
+                                               "OptiPatcher's download isn't a Windows plugin."))
         os.replace(out, optipatcher_path(data))
     _write(os.path.join(folder, "latest.txt"), spec["tag"])
     return spec["tag"]
@@ -400,7 +410,8 @@ def fetch_optipatcher(data, cancelled=None):
     try:
         spec = newest_optipatcher(_api(OP_API, cancelled))
         if not spec:
-            raise RuntimeError("No OptiPatcher in OptiPatcher's releases")
+            raise RuntimeError(sml_i18n.tr("未在 OptiPatcher 发布列表中找到可用版本。",
+                                           "No OptiPatcher in OptiPatcher's releases."))
     except (dk_net.NetError, RuntimeError):
         if cancelled and cancelled():
             raise
@@ -465,7 +476,8 @@ def fetch(data, sevenzip, progress=None, cancelled=None):
         try:
             spec = newest_nightly(_api(OPTI_API, cancelled))
             if spec is None:
-                raise RuntimeError("No OptiScaler build in the recent nightly releases")
+                raise RuntimeError(sml_i18n.tr("近期 nightly 发布中未找到可用的 OptiScaler 版本。",
+                                               "No OptiScaler build in the recent nightly releases."))
         except (dk_net.NetError, RuntimeError):
             if cancelled and cancelled():
                 raise
@@ -560,7 +572,8 @@ def manual_update_optiscaler(data, sevenzip, cancelled=None):
     prev = current(data)
     spec = newest_nightly(_api(OPTI_API, cancelled))
     if spec is None:
-        raise RuntimeError("No OptiScaler build in the recent nightly releases")
+        raise RuntimeError(sml_i18n.tr("近期 nightly 发布中未找到可用的 OptiScaler 版本。",
+                                       "No OptiScaler build in the recent nightly releases."))
     updated = False
     cur = prev
     if spec["name"] != prev:
@@ -583,7 +596,7 @@ def manual_update_optipatcher(data, cancelled=None):
     prev = optipatcher_build(data)
     spec = newest_optipatcher(_api(OP_API, cancelled))
     if spec is None:
-        raise RuntimeError("No OptiPatcher release found")
+        raise RuntimeError(sml_i18n.tr("未找到可用的 OptiPatcher 发布版本。", "No OptiPatcher release found."))
     updated = False
     cur = prev
     if spec["tag"] != prev or not os.path.isfile(optipatcher_path(data)):
@@ -618,16 +631,19 @@ def _fetch_compat_fallback(cancelled=None):
     is unreachable or blocked."""
     obj = _api(COMPAT_API_FALLBACK, cancelled)
     if not isinstance(obj, dict) or obj.get("encoding") != "base64" or not isinstance(obj.get("content"), str):
-        raise RuntimeError("Invalid GitHub Contents API response for compat.json")
+        raise RuntimeError(sml_i18n.tr("GitHub Contents API 返回的 compat.json 格式无效。",
+                                       "Invalid GitHub Contents API response for compat.json."))
     try:
         decoded = base64.b64decode(obj["content"]).decode("utf-8")
         data = json.loads(decoded)
     except (ValueError, TypeError) as e:
-        raise RuntimeError("Fallback compat.json payload could not be decoded") from e
+        raise RuntimeError(sml_i18n.tr("备选兼容库 compat.json 解码失败。",
+                                       "Fallback compat.json payload could not be decoded.")) from e
     if (not isinstance(data, dict) or not isinstance(data.get("games"), list)
             or len(data["games"]) < sml_compat.MIN_GAMES
             or int(data.get("schema", 1) or 1) < sml_compat.SCHEMA_VERSION):
-        raise RuntimeError("Fallback compat.json failed schema validation")
+        raise RuntimeError(sml_i18n.tr("备选兼容库 compat.json 结构校验失败。",
+                                       "Fallback compat.json failed schema validation."))
     return data
 
 

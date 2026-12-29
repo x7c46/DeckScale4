@@ -1675,11 +1675,12 @@ class TestFSR4LiteFixed(unittest.TestCase):
         import sml_i18n
         import sml_opti
 
-        # 0. Version baseline 3.0.2 & semver ordering over 3.0.1, 3.0.0 and 2.2.63
+        # 0. Version baseline 3.0.3 & semver ordering over 3.0.2, 3.0.1, 3.0.0 and 2.2.63
         pmeta = json.loads(read_text(os.path.join(BUILD_DIR, "plugin.json")))
         pkg = json.loads(read_text(os.path.join(BUILD_DIR, "package.json")))
-        self.assertEqual(pmeta["version"], "3.0.2")
-        self.assertEqual(pkg["version"], "3.0.2")
+        self.assertEqual(pmeta["version"], "3.0.3")
+        self.assertEqual(pkg["version"], "3.0.3")
+        self.assertGreater(dk_update.version_tuple("3.0.3"), dk_update.version_tuple("3.0.2"))
         self.assertGreater(dk_update.version_tuple("3.0.2"), dk_update.version_tuple("3.0.1"))
         self.assertGreater(dk_update.version_tuple("3.0.1"), dk_update.version_tuple("3.0.0"))
         self.assertGreater(dk_update.version_tuple("3.0.0"), dk_update.version_tuple("2.2.63"))
@@ -1963,6 +1964,159 @@ class TestFSR4LiteFixed(unittest.TestCase):
                 asyncio.run(run_comp_update())
             finally:
                 sml_opti.set_compat_path(None)
+
+    def test_22_v303_i18n_nonlinear_startup_and_cleanup(self):
+        import re
+        import dk_update
+        import sml_i18n
+        import sml_native_vk
+        import sml_opti
+
+        # 1. Complete backend bilingual error messages (zh vs en)
+        with tempfile.TemporaryDirectory() as tmp:
+            sml_i18n.set_lang("zh")
+            with self.assertRaises(sml_opti.InstallError) as cm_zh:
+                sml_opti.remove_manual(tmp, os.path.join(tmp, "bk"))
+            self.assertRegex(str(cm_zh.exception), r"[\u4e00-\u9fff]")
+
+            with self.assertRaises(sml_native_vk.NativeInstallError) as ncm_zh:
+                sml_native_vk.install({"appid": 1, "exe_dir": tmp, "exe_name": "x", "native_profile": "savagewind"},
+                                      os.path.join(tmp, "missing.so"), tmp, "")
+            self.assertRegex(str(ncm_zh.exception), r"[\u4e00-\u9fff]")
+
+            sml_i18n.set_lang("en")
+            with self.assertRaises(sml_opti.InstallError) as cm_en:
+                sml_opti.remove_manual(tmp, os.path.join(tmp, "bk"))
+            self.assertNotRegex(str(cm_en.exception), r"[\u4e00-\u9fff]")
+
+            with self.assertRaises(sml_native_vk.NativeInstallError) as ncm_en:
+                sml_native_vk.install({"appid": 1, "exe_dir": tmp, "exe_name": "x", "native_profile": "savagewind"},
+                                      os.path.join(tmp, "missing.so"), tmp, "")
+            self.assertNotRegex(str(ncm_en.exception), r"[\u4e00-\u9fff]")
+            sml_i18n.set_lang("zh")
+
+        # 2. non_linear_ini writes exact official OptiScaler.ini keys & resets others to auto
+        self.assertIn(("FSR", "FsrNonLinearSRGB", "true"), sml_opti.non_linear_ini("srgb", True))
+        self.assertIn(("FSR", "FsrNonLinearPQ", "auto"), sml_opti.non_linear_ini("srgb", True))
+        self.assertIn(("FSR", "FsrNonLinearPQ", "true"), sml_opti.non_linear_ini("pq", True))
+        self.assertIn(("FSR", "FsrNonLinearColorSpace", "true"), sml_opti.non_linear_ini("auto", True))
+        off_vals = sml_opti.non_linear_ini("srgb", False)
+        self.assertTrue(all(v == "auto" for _, _, v in off_vals))
+
+        # 3. Auto-clean older plugin ZIPs in ~/Downloads without touching unrelated files
+        with tempfile.TemporaryDirectory() as tmp:
+            dl = os.path.join(tmp, "Downloads")
+            os.makedirs(dl)
+            old1 = os.path.join(dl, "FSR4Lite-On-SteamOS-3.0.1-full.zip")
+            old2 = os.path.join(dl, "FSR4Lite-On-SteamOS-3.0.2-lite.zip")
+            keep = os.path.join(dl, "FSR4Lite-On-SteamOS-3.0.3-full.zip")
+            other = os.path.join(dl, "unrelated-archive.zip")
+            for p in (old1, old2, keep, other):
+                write_bytes(p, b"ZIP")
+            up = dk_update.Updates(
+                repo="x7c46/FSR4Lite-On-SteamOS", folder="FSR4Lite", asset_prefix="FSR4Lite-On-SteamOS",
+                variant="full", plugin_name="FSR4Lite On SteamOS", package_name="fsr4-lite",
+                current="3.0.2", home=tmp, required=dk_update.REQUIRED, flags=[],
+            )
+            removed = up._cleanup_old_zips("FSR4Lite-On-SteamOS-3.0.3-full.zip")
+            self.assertEqual(set(removed), {"FSR4Lite-On-SteamOS-3.0.1-full.zip", "FSR4Lite-On-SteamOS-3.0.2-lite.zip"})
+            self.assertFalse(os.path.exists(old1))
+            self.assertFalse(os.path.exists(old2))
+            self.assertTrue(os.path.isfile(keep))
+            self.assertTrue(os.path.isfile(other))
+
+        # 4. End-to-end startup _initial_scan() refresh + set_non_linear RPC + CheckPage compat_dx12 diagnostics
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_decky = make_fake_decky(tmp)
+            sys.modules["decky"] = fake_decky
+            sys.modules.pop("main", None)
+            import main
+
+            # Build a fake Steam library containing Avowed (pre-v3.0.0 install lacking game_name in manifest)
+            # + Clair Obscur: Expedition 33 (fsr4_nl=srgb) + Palworld (dx12=linux_required)
+            steam_apps = os.path.join(fake_decky.DECKY_USER_HOME, ".local", "share", "Steam", "steamapps")
+            av_dir = os.path.join(steam_apps, "common", "Avowed")
+            e33_dir = os.path.join(steam_apps, "common", "Expedition33")
+            pw_dir = os.path.join(steam_apps, "common", "Palworld")
+            for d, exe in ((av_dir, "Alabama-Win64-Shipping.exe"), (e33_dir, "Sandfall-Win64-Shipping.exe"),
+                           (pw_dir, "Palworld-Win64-Shipping.exe")):
+                write_bytes(os.path.join(d, exe), b"MZ")
+                write_bytes(os.path.join(d, "nvngx_dlss.dll"), b"MZ")
+            write_bytes(os.path.join(steam_apps, "appmanifest_2457220.acf"),
+                        b'"AppState" { "appid" "2457220" "name" "Avowed" "installdir" "Avowed" }')
+            write_bytes(os.path.join(steam_apps, "appmanifest_1903340.acf"),
+                        b'"AppState" { "appid" "1903340" "name" "Clair Obscur: Expedition 33" "installdir" "Expedition33" }')
+            write_bytes(os.path.join(steam_apps, "appmanifest_1623730.acf"),
+                        b'"AppState" { "appid" "1623730" "name" "Palworld" "installdir" "Palworld" }')
+
+            # Pre-v3.0.0 manifest for Avowed (no game_name field, AutoExposure=auto)
+            write_bytes(os.path.join(av_dir, "OptiScaler.ini"),
+                        b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n"
+                        b"[InitFlags]\r\nAutoExposure=auto\r\n")
+            write_bytes(os.path.join(av_dir, sml_opti.META, "manifest.json"),
+                        json.dumps({"proxy": "dxgi.dll", "created": ["dxgi.dll", "OptiScaler.ini"],
+                                    "backups": [], "exe_name": "Alabama-Win64-Shipping.exe"}).encode("utf-8"))
+            write_bytes(os.path.join(e33_dir, "OptiScaler.ini"),
+                        b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n"
+                        b"FsrNonLinearColorSpace=auto\r\nFsrNonLinearSRGB=auto\r\nFsrNonLinearPQ=auto\r\n")
+            write_bytes(os.path.join(e33_dir, sml_opti.META, "manifest.json"),
+                        json.dumps({"proxy": "dxgi.dll", "created": ["dxgi.dll", "OptiScaler.ini"],
+                                    "backups": [], "exe_name": "Sandfall-Win64-Shipping.exe",
+                                    "game_name": "Clair Obscur: Expedition 33"}).encode("utf-8"))
+            write_bytes(os.path.join(fake_decky.DECKY_PLUGIN_SETTINGS_DIR, "games.json"),
+                        json.dumps({
+                            "2457220": {"exe_dir": av_dir, "proxy": "dxgi.dll", "tried": ["dxgi.dll"]},
+                            "1903340": {"exe_dir": e33_dir, "proxy": "dxgi.dll", "tried": ["dxgi.dll"]},
+                            "1623730": {"exe_dir": pw_dir, "proxy": "dxgi.dll", "tried": ["dxgi.dll"]},
+                        }).encode("utf-8"))
+
+            async def run_v303():
+                p = main.Plugin()
+                await p._main()
+                await p._scan_task  # _initial_scan runs scan_games THEN _refresh_settings
+
+                # Startup refresh resolved Avowed's game_name & applied AutoExposure=true!
+                self.assertIn("AutoExposure=true", read_text(os.path.join(av_dir, "OptiScaler.ini")))
+                av_man = sml_opti.load_manifest(av_dir)
+                self.assertEqual(av_man.get("game_name"), "Avowed")
+
+                # _view exposes fsr4_nl="srgb" for Expedition 33 and "" for Avowed
+                st = (await p.get_state())["state"]
+                by_id = {g["appid"]: g for g in st["games"]}
+                self.assertEqual(by_id[1903340]["fsr4_nl"], "srgb")
+                self.assertFalse(by_id[1903340]["non_linear"])
+                self.assertEqual(by_id[2457220]["fsr4_nl"], "")
+
+                # set_non_linear toggles FsrNonLinearSRGB=true then resets back to auto
+                r_on = await p.set_non_linear(1903340, True)
+                self.assertTrue(r_on["ok"])
+                self.assertIn("FsrNonLinearSRGB=true", read_text(os.path.join(e33_dir, "OptiScaler.ini")))
+                r_off = await p.set_non_linear(1903340, False)
+                self.assertTrue(r_off["ok"])
+                self.assertIn("FsrNonLinearSRGB=auto", read_text(os.path.join(e33_dir, "OptiScaler.ini")))
+
+                # _diagnose exposes compat_dx12 for Palworld and compat_fsr4_nl for Expedition 33
+                d_pw = (await p.diagnose(1623730))["report"]
+                self.assertEqual(d_pw["compat_dx12"], "linux_required")
+                d_e33 = (await p.diagnose(1903340))["report"]
+                self.assertEqual(d_e33["compat_fsr4_nl"], "srgb")
+
+                # English backend RPC error check (zero Chinese chars in en mode)
+                await p.set_setting("language", "en")
+                r_miss = await p.enable_game(9999999, "")
+                self.assertFalse(r_miss["ok"])
+                self.assertFalse(re.search(r"[\u4e00-\u9fff]", r_miss["error"]))
+                await p.set_setting("language", "auto")
+                await p._unload()
+
+            asyncio.run(run_v303())
+
+        # 5. Subdirectory README links & Issue templates present
+        repo_root = os.path.abspath(os.path.join(BUILD_DIR, ".."))
+        self.assertIn("[LICENSE](LICENSE)", read_text(os.path.join(BUILD_DIR, "README.md")))
+        self.assertIn("[LICENSE](FSR4Lite/LICENSE)", read_text(os.path.join(repo_root, "README.md")))
+        for tpl in ("bug_report.yml", "native_game_request.yml", "config.yml"):
+            self.assertTrue(os.path.isfile(os.path.join(repo_root, ".github", "ISSUE_TEMPLATE", tpl)))
 
 
 if __name__ == "__main__":

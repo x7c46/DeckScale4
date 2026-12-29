@@ -1,0 +1,40 @@
+name: Native Linux Vulkan Game Request / 原生 Linux 重编译游戏适配申请
+description: Request a new native Linux Vulkan recompilation game profile for fsr4up-vk.
+title: "[Native VK] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        仅适用于**原生支持外部 `amd_fidelityfx_upscaler_vk.so` 加载的 Linux Vulkan 游戏/重编译项目**（不含模拟器或仅静态内置 FSR 1/3 的项目）。
+  - type: input
+    id: project
+    attributes:
+      label: 游戏与上游项目地址 / Game & Upstream Repo URL
+      placeholder: "例如：https://github.com/..."
+    validations:
+      required: true
+  - type: input
+    id: binary
+    attributes:
+      label: 可执行文件或 AppImage 命名规律 / Binary or AppImage Filename Pattern
+      placeholder: "例如：GameName-*-x86_64.AppImage 或 bin/game + bin/game_vk.so"
+    validations:
+      required: true
+  - type: dropdown
+    id: deploy_mode
+    attributes:
+      label: 加载 amd_fidelityfx_upscaler_vk.so 的方式 / Loading Method
+      options:
+        - 环境变量指定路径 (env var)
+        - 放置在主程序同级目录 (drop_in)
+        - 还不确定 / Not sure yet
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: 环境变量名、日志路径与实测说明 / Env Var, Log Path & Notes
+      placeholder: 若支持环境变量或自带日志路径，请补充说明。
+    validations:
+      required: true

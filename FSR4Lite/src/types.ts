@@ -32,6 +32,8 @@ export interface GameView {
   manual_optiscaler: boolean;
   installed: boolean;
   sharpness: number | null;
+  fsr4_nl?: string;
+  non_linear?: boolean;
   broken: string;
   tip: string;
   install_tip?: string;
@@ -91,6 +93,9 @@ export interface DiagReport {
   opti_build: string;
   opti_current: string;
   rdr2_vulkan?: boolean;
+  compat_dx12?: string;
+  compat_fsr4_nl?: string;
+  non_linear?: boolean;
   native_vk?: boolean;
   native_profile?: string;
   native_deploy?: string;
@@ -124,6 +129,7 @@ export interface PluginDownloadResult {
   variant?: PluginVariant;
   reused?: boolean;
   sha256?: string;
+  cleaned_old?: string[];
   error?: string;
 }
 

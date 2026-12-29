@@ -28,6 +28,7 @@ import {
   sessionCheck,
   sessionEnded,
   sessionStarted,
+  setNonLinear,
   setSetting,
   setSharpness,
   updateComponents,
@@ -613,6 +614,10 @@ const Content: React.FC = () => {
   const sharpnessRows = (g: GameView) => {
     const moving = sharpMoving?.appid === g.appid ? sharpMoving.value : undefined;
     const value = moving ?? g.sharpness ?? null;
+    const showNl = Boolean(g.fsr4_nl || g.non_linear);
+    const nlMode = g.fsr4_nl || "auto";
+    const nlModeLabel = nlMode === "srgb" ? "sRGB" : nlMode === "pq" ? "PQ" : "Color Space";
+    const nlKey = nlMode === "srgb" ? "FsrNonLinearSRGB" : nlMode === "pq" ? "FsrNonLinearPQ" : "FsrNonLinearColorSpace";
     return (
       <DFL.PanelSection>
         <DFL.PanelSectionRow key="sharp-toggle">
@@ -634,6 +639,16 @@ const Content: React.FC = () => {
               showValue
               valueSuffix="%"
               onChange={(v) => sharpen(g, v / 100, 400)}
+            />
+          </DFL.PanelSectionRow>
+        )}
+        {showNl && (
+          <DFL.PanelSectionRow key="nl-toggle">
+            <DFL.ToggleField
+              label={L.nonLinearLabel(nlModeLabel)}
+              checked={!!g.non_linear}
+              description={g.non_linear ? L.nonLinearOnDesc(nlKey) : L.nonLinearOffDesc}
+              onChange={async (on) => take(await setNonLinear(g.appid, on), g.appid)}
             />
           </DFL.PanelSectionRow>
         )}
@@ -909,7 +924,11 @@ const Content: React.FC = () => {
           {pluginSaved && (
             <div className={`sml-note ${pluginSaved.ok ? "good" : "bad"}`}>
               {pluginSaved.ok && pluginSaved.path
-                ? L.pluginDownloadedNote(pluginSaved.path.replace(/^\/home\/[^/]+/, "~"), !!pluginSaved.reused)
+                ? L.pluginDownloadedNote(
+                    pluginSaved.path.replace(/^\/home\/[^/]+/, "~"),
+                    !!pluginSaved.reused,
+                    pluginSaved.cleaned_old?.length || 0,
+                  )
                 : pluginSaved.error || L.unknownError}
             </div>
           )}

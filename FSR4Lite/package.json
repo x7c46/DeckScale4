@@ -1,6 +1,6 @@
 {
   "name": "fsr4-lite",
-  "version": "3.0.2",
+  "version": "3.0.3",
   "description": "FSR4Lite On SteamOS: AMD FSR 4.1.2 Lite Decky plugin for Steam Deck & SteamOS via OptiScaler and fsr4up-vk (fork of Steam Machine Life)",
   "license": "BSD-3-Clause",
   "type": "module",

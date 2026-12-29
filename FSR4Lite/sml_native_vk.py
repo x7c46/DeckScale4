@@ -511,9 +511,15 @@ def install(game, so_src, data_dir, launch_options, existing_entry=None):
     Returns (registry_entry, new_launch_options)."""
     profile = get_profile(game.get("native_profile"))
     if not profile or not profile["supported"]:
-        raise NativeInstallError(game.get("broken") or "此原生 Linux 游戏暂不支持 FSR 4。")
+        raise NativeInstallError(game.get("broken") or sml_i18n.tr(
+            "此原生 Linux 游戏暂不支持 FSR 4。",
+            "This native Linux game does not support external FSR 4 yet.",
+        ))
     if not source_ready(so_src):
-        raise NativeInstallError(f"插件内缺少原生库文件 assets/{SO_NAME}，请重新安装完整插件包。")
+        raise NativeInstallError(sml_i18n.tr(
+            f"插件内缺少原生库文件 assets/{SO_NAME}，请重新安装完整版（Full）插件包。",
+            f"Missing native library assets/{SO_NAME}. Install the Full edition ZIP to enable native Linux games.",
+        ))
 
     appid = game["appid"]
     exe_dir = game["exe_dir"]
@@ -556,9 +562,15 @@ def install(game, so_src, data_dir, launch_options, existing_entry=None):
             so_hash = _copy_so_atomic(so_src, target_so, src_hash=src_hash, dst_hash=cur_hash)
             env_map[LOG_ENV] = log_file
         else:
-            raise NativeInstallError(f"未知的原生部署模式：{profile['deploy']}")
+            raise NativeInstallError(sml_i18n.tr(
+                f"未知的原生部署模式：{profile['deploy']}",
+                f"Unknown native deployment mode: {profile['deploy']}",
+            ))
     except OSError as e:
-        raise NativeInstallError(f"无法部署 {SO_NAME}（{dk_fs.shown(e)}）。") from e
+        raise NativeInstallError(sml_i18n.tr(
+            f"无法部署 {SO_NAME}（{dk_fs.shown(e)}）。",
+            f"Could not deploy {SO_NAME} ({dk_fs.shown(e)}).",
+        )) from e
 
     new_opts = with_env_vars(launch_options, env_map)
     entry = {
@@ -598,14 +610,20 @@ def uninstall(entry, launch_options):
             try:
                 cur_hash = dk_fs.sha256_file(target_so) if os.path.isfile(target_so) else ""
             except OSError as e:
-                raise NativeInstallError(f"无法校验 {SO_NAME}（{dk_fs.shown(e)}）。") from e
+                raise NativeInstallError(sml_i18n.tr(
+                    f"无法校验 {SO_NAME}（{dk_fs.shown(e)}）。",
+                    f"Could not verify {SO_NAME} ({dk_fs.shown(e)}).",
+                )) from e
             # Only delete if it still matches what we installed; never delete a user-replaced file!
             if not expected_hash or cur_hash == expected_hash:
                 try:
                     os.remove(target_so)
                     removed_ours = True
                 except OSError as e:
-                    raise NativeInstallError(f"无法移除 {SO_NAME}（{dk_fs.shown(e)}）。") from e
+                    raise NativeInstallError(sml_i18n.tr(
+                        f"无法移除 {SO_NAME}（{dk_fs.shown(e)}）。",
+                        f"Could not remove {SO_NAME} ({dk_fs.shown(e)}).",
+                    )) from e
         else:
             removed_ours = True
 
@@ -618,7 +636,10 @@ def uninstall(entry, launch_options):
                 except OSError:
                     pass
             except OSError as e:
-                raise NativeInstallError(f"无法恢复原 {SO_NAME} 备份（{dk_fs.shown(e)}）。") from e
+                raise NativeInstallError(sml_i18n.tr(
+                    f"无法恢复原 {SO_NAME} 备份（{dk_fs.shown(e)}）。",
+                    f"Could not restore original {SO_NAME} backup ({dk_fs.shown(e)}).",
+                )) from e
 
     # Clean up the plugin's per-game fsr4up log.
     log_file = entry.get("log_path", "")

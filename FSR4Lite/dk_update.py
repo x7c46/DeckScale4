@@ -386,6 +386,28 @@ class Updates:
         self.validate(data, release["version"])
         return True
 
+    def _cleanup_old_zips(self, keep_name):
+        """Remove older downloaded ZIP packages of this plugin from ~/Downloads while leaving keep_name and all other
+        files untouched."""
+        pat = re.compile(rf"^{re.escape(self.asset_prefix)}-[0-9]+(?:\.[0-9]+)+-(?:full|lite)\.zip$", re.I)
+        folder = downloads_dir(self.home)
+        removed = []
+        try:
+            names = os.listdir(folder)
+        except OSError:
+            return removed
+        for name in names:
+            if name == keep_name or not pat.match(name):
+                continue
+            p = os.path.join(folder, name)
+            try:
+                if os.path.isfile(p) and not os.path.islink(p):
+                    os.remove(p)
+                    removed.append(name)
+            except OSError:
+                pass
+        return removed
+
     def _save(self, release, fetch):
         name = release["name"]
         path = os.path.join(downloads_dir(self.home), name)
@@ -445,6 +467,9 @@ class Updates:
                     f"无法保存到 Downloads 目录（{e.strerror or type(e).__name__}）。",
                     f"Could not save the release ZIP to Downloads ({e.strerror or type(e).__name__}).",
                 )) from e
+            cleaned_old = self._cleanup_old_zips(release["name"])
+            if cleaned_old:
+                self._log(f"cleaned old release ZIP(s) in Downloads: {', '.join(cleaned_old)}")
             self._log(f"{release['version']} ({self.variant}) saved to Downloads ({release['size']} bytes)")
             return {
                 "ok": True,
@@ -454,6 +479,7 @@ class Updates:
                 "variant": self.variant,
                 "reused": self.reused,
                 "sha256": release["sha256"],
+                "cleaned_old": cleaned_old,
             }
         except UpdateError as e:
             self._log(str(e), warning=True)

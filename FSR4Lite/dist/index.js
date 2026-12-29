@@ -68,6 +68,7 @@ const cleanupLegacy = rpc("cleanup_legacy");
 const removeManual = rpc("remove_manual");
 const setSetting = rpc("set_setting");
 const setSharpness = rpc("set_sharpness");
+const setNonLinear = rpc("set_non_linear");
 const note = rpc("note");
 const resolveRunning = rpc("resolve_running");
 const diagnose = rpc("diagnose");
@@ -241,6 +242,20 @@ function buildChecks(d, options, L) {
     }
     if (d.rdr2_vulkan) {
         out.push({ tone: "bad", title: L.chkRdr2VulkanTitle, detail: L.chkRdr2VulkanDesc });
+    }
+    if (d.compat_dx12 === "linux_required") {
+        const hasDx12 = /(?:^|\s)-dx12(?:\s|$)/i.test(options || "");
+        out.push(hasDx12
+            ? { tone: "good", title: L.chkCompatDx12OkTitle("-dx12"), detail: L.chkCompatDx12OkDesc }
+            : { tone: "bad", title: L.chkCompatDx12ReqTitle, detail: L.chkCompatDx12ReqDesc });
+    }
+    else if (d.compat_dx12 === "-dx12" || d.compat_dx12 === "-force-d3d12") {
+        const arg = d.compat_dx12;
+        const escaped = arg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const hasArg = new RegExp(`(?:^|\\s)${escaped}(?:\\s|$)`, "i").test(options || "");
+        out.push(hasArg
+            ? { tone: "good", title: L.chkCompatDx12OkTitle(arg), detail: L.chkCompatDx12OkDesc }
+            : { tone: "warn", title: L.chkCompatDx12RecTitle(arg), detail: L.chkCompatDx12RecDesc(arg) });
     }
     out.push(protonCheck(d.proton, L));
     if (d.upscalers.length) {
@@ -566,6 +581,9 @@ const ZH = {
     sharpnessOffDesc: "关闭时使用游戏默认锐化；开启后可自定义强度（对无锐化滑块的 DLSS 游戏同样生效）。",
     sharpnessOnDesc: "0% 为完全不锐化，修改后需重启游戏生效。",
     sharpnessLevel: "锐化强度",
+    nonLinearLabel: (mode) => `FSR 4 防闪屏（Non-Linear ${mode}）`,
+    nonLinearOffDesc: "如过场或画面出现闪屏、黑屏或异常鬼影，可开启此项（修改后需重启游戏生效）。",
+    nonLinearOnDesc: (key) => `已启用 ${key}=true（需重启游戏生效）。若感觉额外鬼影增加可随时关闭。`,
     howToUse: "使用步骤",
     step1: "1. 先启动游戏并等待进入主菜单。",
     step2: "2. 打开本插件面板，点击「安装 FSR 4.1 Lite」。",
@@ -606,7 +624,7 @@ const ZH = {
     pluginUpdateFoundTitle: (ver, v) => `发现新版本 v${ver}（${v === "full" ? "完整版 Full" : "轻量版 Lite"}）`,
     downloadPluginUpdateBtn: (ver, sizeMb) => `下载 v${ver} 安装包到 Downloads（${sizeMb}）`,
     downloadingPluginUpdateBtn: "正在下载并校验 SHA-256…",
-    pluginDownloadedNote: (p, reused) => `${reused ? "已复用本地已校验安装包" : "已下载并校验完成"}：${p}。请前往 Decky → 开发者 → 从 ZIP 安装插件覆盖安装（已配置的游戏会完整保留）。`,
+    pluginDownloadedNote: (p, reused, cleanedOld) => `${reused ? "已复用本地已校验安装包" : "已下载并校验完成"}：${p}${cleanedOld ? `（已自动清理 ${cleanedOld} 个旧版安装包）` : ""}。请前往 Decky → 开发者 → 从 ZIP 安装插件覆盖安装（已配置的游戏会完整保留）。`,
     releaseNotesMore: (n) => `展开其余 ${n} 项更新 ▾`,
     releaseNotesLess: "收起更新说明 ▴",
     rescanLabel: "重新扫描游戏库",
@@ -675,6 +693,12 @@ const ZH = {
     chkThirdPartyLayerDesc: "当前启动选项包含 mako-run / lsfg 等外部渲染层，与 OptiScaler 同时启用容易引发启动崩溃（尤其是 R 星游戏）。如遇闪退请先在游戏属性中暂时移除测试。",
     chkRdr2VulkanTitle: "《荒野大镖客 2》为 Vulkan 模式",
     chkRdr2VulkanDesc: "检测到 system.xml 仍设为 Vulkan（加载插件会闪退）。请先关闭插件进游戏（或编辑 system.xml）把图形 API 改为 DirectX 12，再开启插件并选择 FSR 2。",
+    chkCompatDx12ReqTitle: "缺少 SteamOS 必需的 -dx12 启动参数",
+    chkCompatDx12ReqDesc: "社区兼容库注明此游戏在 Linux / SteamOS 下必须加 -dx12 启动参数，否则开场画面易闪退。请在 Steam 游戏属性 → 启动选项末尾追加 -dx12。",
+    chkCompatDx12RecTitle: (arg) => `建议添加 ${arg} 启动参数`,
+    chkCompatDx12RecDesc: (arg) => `未检测到 ${arg}。SteamOS RADV 下 DX11 互操作易掉帧或闪烁，建议在 Steam 启动选项的 %command% 后添加 ${arg}。`,
+    chkCompatDx12OkTitle: (arg) => `已配置 DX12 启动参数（${arg}）`,
+    chkCompatDx12OkDesc: "游戏将优先以原生 DirectX 12 运行 FSR 4.1 Lite。",
     chkProtonNever: "Proton：尚未启动过",
     chkProtonNeverDesc: "请先启动一次游戏，让 Steam 初始化 Proton 环境。",
     chkProtonSupported: "已支持。",
@@ -799,6 +823,9 @@ const EN = {
     sharpnessOffDesc: "Off uses the game's own sharpening; On forces RCAS strength across FSR, DLSS, and XeSS.",
     sharpnessOnDesc: "0% disables sharpening. Restart the game to apply changes.",
     sharpnessLevel: "Sharpness",
+    nonLinearLabel: (mode) => `FSR 4 anti-flicker (Non-Linear ${mode})`,
+    nonLinearOffDesc: "Enable if cutscenes or gameplay flicker/flash with FSR 4 (restart game to apply).",
+    nonLinearOnDesc: (key) => `${key}=true enabled (restart game to apply). Disable if ghosting increases.`,
     howToUse: "How to use",
     step1: "1. Launch a game and wait for its main menu.",
     step2: "2. Open this panel and click Install FSR 4.1 Lite.",
@@ -839,7 +866,7 @@ const EN = {
     pluginUpdateFoundTitle: (ver, v) => `Update available: v${ver} (${v === "full" ? "Full" : "Lite"})`,
     downloadPluginUpdateBtn: (ver, sizeMb) => `Download v${ver} ZIP to Downloads (${sizeMb})`,
     downloadingPluginUpdateBtn: "Downloading & verifying SHA-256…",
-    pluginDownloadedNote: (p, reused) => `${reused ? "Reused verified ZIP" : "Saved verified ZIP"}: ${p}. Install via Decky → Developer → Install Plugin from ZIP (your game setups stay intact).`,
+    pluginDownloadedNote: (p, reused, cleanedOld) => `${reused ? "Reused verified ZIP" : "Saved verified ZIP"}: ${p}${cleanedOld ? ` (auto-removed ${cleanedOld} older ZIP(s))` : ""}. Install via Decky → Developer → Install Plugin from ZIP (your game setups stay intact).`,
     releaseNotesMore: (n) => `Show ${n} more change(s) ▾`,
     releaseNotesLess: "Show less ▴",
     rescanLabel: "Rescan library",
@@ -908,6 +935,12 @@ const EN = {
     chkThirdPartyLayerDesc: "mako-run / lsfg in launch options can conflict with OptiScaler and crash at launch (especially Rockstar games). Try removing it if crashing.",
     chkRdr2VulkanTitle: "Red Dead Redemption 2 is set to Vulkan",
     chkRdr2VulkanDesc: "system.xml uses Vulkan, which crashes with OptiScaler. Switch Graphics API to DirectX 12 first, then enable FSR 2.",
+    chkCompatDx12ReqTitle: "Missing required -dx12 launch option on SteamOS",
+    chkCompatDx12ReqDesc: "The compatibility list notes this game requires -dx12 on Linux/SteamOS to avoid intro-screen crashes. Append -dx12 after %command% in Steam Properties → Launch Options.",
+    chkCompatDx12RecTitle: (arg) => `Recommended launch option: ${arg}`,
+    chkCompatDx12RecDesc: (arg) => `${arg} not found in launch options. DX11 interop can stutter or shimmer on SteamOS RADV; consider appending ${arg} after %command%.`,
+    chkCompatDx12OkTitle: (arg) => `DX12 launch option configured (${arg})`,
+    chkCompatDx12OkDesc: "The game will run native DirectX 12 for best FSR 4.1 Lite performance.",
     chkProtonNever: "Proton: not launched yet",
     chkProtonNeverDesc: "Launch the game once so Steam initializes its Proton prefix.",
     chkProtonSupported: "Supported.",
@@ -1545,7 +1578,11 @@ const Content = () => {
     const sharpnessRows = (g) => {
         const moving = sharpMoving?.appid === g.appid ? sharpMoving.value : undefined;
         const value = moving ?? g.sharpness ?? null;
-        return (SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.customSharpness, checked: value !== null, description: value === null ? L.sharpnessOffDesc : L.sharpnessOnDesc, onChange: (on) => sharpen(g, on ? SHARPNESS_START : null) }) }, "sharp-toggle"), value !== null && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.SliderField, { label: L.sharpnessLevel, value: Math.round(value * 100), min: 0, max: 100, step: 5, showValue: true, valueSuffix: "%", onChange: (v) => sharpen(g, v / 100, 400) }) }, "sharp-slider"))] }));
+        const showNl = Boolean(g.fsr4_nl || g.non_linear);
+        const nlMode = g.fsr4_nl || "auto";
+        const nlModeLabel = nlMode === "srgb" ? "sRGB" : nlMode === "pq" ? "PQ" : "Color Space";
+        const nlKey = nlMode === "srgb" ? "FsrNonLinearSRGB" : nlMode === "pq" ? "FsrNonLinearPQ" : "FsrNonLinearColorSpace";
+        return (SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.customSharpness, checked: value !== null, description: value === null ? L.sharpnessOffDesc : L.sharpnessOnDesc, onChange: (on) => sharpen(g, on ? SHARPNESS_START : null) }) }, "sharp-toggle"), value !== null && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.SliderField, { label: L.sharpnessLevel, value: Math.round(value * 100), min: 0, max: 100, step: 5, showValue: true, valueSuffix: "%", onChange: (v) => sharpen(g, v / 100, 400) }) }, "sharp-slider")), showNl && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.nonLinearLabel(nlModeLabel), checked: !!g.non_linear, description: g.non_linear ? L.nonLinearOnDesc(nlKey) : L.nonLinearOffDesc, onChange: async (on) => take(await setNonLinear(g.appid, on), g.appid) }) }, "nl-toggle"))] }));
     };
     const gameCard = () => {
         const head = (title, pill, dim = false) => (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsxs("div", { className: "sml-nowtop", children: [SP_JSX.jsx("span", { className: "sml-eyebrow", children: L.nowPlaying }), pill && SP_JSX.jsx(StatusPill, { tone: pill[0], label: pill[1], isRestart: pill[1] === L.pillRestart })] }), SP_JSX.jsx("div", { className: `sml-nowtitle${dim ? " dim" : ""}`, children: title })] }));
@@ -1644,7 +1681,7 @@ const Content = () => {
         return (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { className: "sml-card", children: [SP_JSX.jsx("div", { className: "sml-cardlabel", children: L.pluginUpdateFoundTitle(ver, state.variant) }), pluginUpdate.release_notes && (SP_JSX.jsx(ReleaseNotesBox, { raw: pluginUpdate.release_notes, lang: lang, L: L, onFocus: keepInView })), pluginUpdate.download_available ? (SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "sml-primary", disabled: downloadingPlugin, onClick: () => runDownloadPluginUpdate(ver), children: downloadingPlugin
                             ? L.downloadingPluginUpdateBtn
                             : L.downloadPluginUpdateBtn(ver, MB(pluginUpdate.size || 0)) })) : (SP_JSX.jsx("div", { className: "sml-note", children: pluginUpdate.message })), pluginSaved && (SP_JSX.jsx("div", { className: `sml-note ${pluginSaved.ok ? "good" : "bad"}`, children: pluginSaved.ok && pluginSaved.path
-                            ? L.pluginDownloadedNote(pluginSaved.path.replace(/^\/home\/[^/]+/, "~"), !!pluginSaved.reused)
+                            ? L.pluginDownloadedNote(pluginSaved.path.replace(/^\/home\/[^/]+/, "~"), !!pluginSaved.reused, pluginSaved.cleaned_old?.length || 0)
                             : pluginSaved.error || L.unknownError }))] }) }, "pu-new"));
     };
     return wrap(SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsxs("div", { className: "sml-status", children: [SP_JSX.jsx("span", { className: `sml-dot ${state.assets_ready ? "good" : "warn"}` }), SP_JSX.jsx("span", { children: state.assets_ready ? L.ready : L.needsSetup }), activeCount > 0 && SP_JSX.jsx("span", { className: "sml-statusn", children: L.activeCountSuffix(activeCount) }), SP_JSX.jsx("span", { className: "sml-ver", children: `v${state.version} · ${L.editionBadge(state.variant)}` })] }), state.legacy.length > 0 && (SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { className: "sml-card", children: [SP_JSX.jsx("div", { className: "sml-cardlabel", children: L.beforeStart }), SP_JSX.jsx("div", { className: "sml-game", children: L.cleanLegacyTitle }), SP_JSX.jsx("div", { className: "sml-note", style: { marginBottom: 10 }, children: L.cleanLegacyDesc(state.legacy.length) }), SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "sml-primary", onClick: cleanLegacy, children: busy === -1 ? L.cleaning : L.cleanNow })] }) }) })), !state.assets_ready && (SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { className: "sml-card", children: [SP_JSX.jsx("div", { className: "sml-cardlabel", children: L.firstSetup }), SP_JSX.jsx("div", { className: "sml-game", children: dl.state === "running" ? L.downloadingTitle(MB(dl.done), MB(dl.total)) : L.downloadTitle }), SP_JSX.jsx("div", { className: "sml-note", style: { marginBottom: 10 }, children: L.downloadDesc(MB(dl.total)) }), dl.state === "running" ? (SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "sml-primary quiet", onClick: async () => take(await cancelDownload()), children: L.cancelDownload })) : (SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "sml-primary", onClick: async () => take(await downloadAssets(), "download"), children: L.acceptAndDownload })), dl.state === "error" && SP_JSX.jsx("div", { className: "sml-note bad", children: L.lastDownloadFailed(dl.error) })] }) }) })), SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: gameCard() }) }), current?.installed && !current.native_vk && sharpnessRows(current), state.assets_ready && installed.length === 0 && (SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { className: "sml-card sml-howto", children: [SP_JSX.jsx("div", { className: "sml-cardlabel", children: L.howToUse }), SP_JSX.jsx("div", { className: "sml-note", children: L.step1 }), SP_JSX.jsx("div", { className: "sml-note", children: L.step2 }), SP_JSX.jsx("div", { className: "sml-note", children: L.step3 })] }) }) })), SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { focusable: true, highlightOnFocus: true, onActivate: toggleGames, className: "sml-hdrrow", label: SP_JSX.jsxs("span", { className: "sml-hdr inrow", children: [SP_JSX.jsx("span", { children: L.yourGames }), SP_JSX.jsx("span", { className: `sml-count ${activeCount ? "good" : ""}`, children: L.installedCount(installed.length, activeCount) })] }), description: !state.scanned || scanning
