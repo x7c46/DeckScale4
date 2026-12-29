@@ -142,7 +142,7 @@ class Updates:
             raise UpdateError(_t("Release 地址不属于当前仓库。", "The release URL does not belong to this repository."))
 
         available = latest_t > cur_t
-        notes = (data.get("body") or "").strip()[:1200]
+        notes = (data.get("body") or "").strip()[:2400]
         view = {
             "ok": True,
             "current_version": current,

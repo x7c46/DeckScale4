@@ -306,6 +306,160 @@ const CheckPage = ({ appid, onFix, L }) => {
 
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 x7c46
+
+
+const STOP_SECTION_RE = /^(?:downloads?|checksums?|sha-?256|bundled|下载|内置|组件版本)/i;
+const UPGRADE_BOILERPLATE_RE = /手动检查插件更新|Check for plugin update/i;
+function cleanHeading(raw, lang) {
+    // Strip leading markdown hashes and leading emoji/symbols
+    let s = raw.replace(/^#+\s*/, "").replace(/^[\p{Extended_Pictographic}\uFE0F\u200D\s]+/gu, "").trim();
+    // Bilingual "改进内容 / Improvements" -> pick active UI language
+    const slash = s.split(/\s+\/\s+/);
+    if (slash.length === 2) {
+        const hasCjk = (t) => /[\u4e00-\u9fff]/.test(t);
+        if (lang === "zh" && hasCjk(slash[0]) && !hasCjk(slash[1]))
+            s = slash[0].trim();
+        else if (lang === "en" && hasCjk(slash[0]) && !hasCjk(slash[1]))
+            s = slash[1].trim();
+    }
+    return s;
+}
+function parseReleaseNotes(raw, lang) {
+    const blocks = [];
+    const lines = raw.replace(/\r\n/g, "\n").split("\n");
+    for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed || /^---+$/.test(trimmed))
+            continue;
+        // Stop before download/SHA-256 tables, bundled component footers, or credit blockquotes
+        if (trimmed.startsWith("|") || trimmed.startsWith(">")) {
+            if (blocks.some((b) => b.kind === "item"))
+                break;
+            continue;
+        }
+        const h = trimmed.match(/^(#{1,4})\s+(.+)$/);
+        if (h) {
+            const level = h[1].length;
+            const title = cleanHeading(h[2], lang);
+            if (level <= 2 && /FSR4Lite/i.test(title))
+                continue; // Card title already shows version
+            if (STOP_SECTION_RE.test(title))
+                break;
+            if (title)
+                blocks.push({ kind: "heading", text: title });
+            continue;
+        }
+        const bullet = line.match(/^\s*(?:[-*•]|\d+[.)])\s+(.+)$/);
+        if (bullet) {
+            const text = bullet[1].trim();
+            if (text)
+                blocks.push({ kind: "item", text });
+            continue;
+        }
+        blocks.push({ kind: "para", text: trimmed });
+    }
+    // Drop redundant upgrade boilerplate paragraphs when concrete bullet items are present
+    const hasItems = blocks.some((b) => b.kind === "item");
+    const filtered = hasItems
+        ? blocks.filter((b) => !(b.kind === "para" && UPGRADE_BOILERPLATE_RE.test(b.text)))
+        : blocks;
+    // Drop trailing orphan heading if nothing follows it
+    while (filtered.length && filtered[filtered.length - 1].kind === "heading") {
+        filtered.pop();
+    }
+    return filtered;
+}
+function renderInline(text) {
+    // Replace markdown links [label](url) with label first
+    const normalized = text.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+    const out = [];
+    // Tokenize **bold** and `code` (including `code` inside **bold**)
+    const re = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+    let last = 0;
+    let m;
+    let k = 0;
+    while ((m = re.exec(normalized)) !== null) {
+        if (m.index > last)
+            out.push(normalized.slice(last, m.index));
+        const tok = m[0];
+        if (tok.startsWith("**") && tok.endsWith("**")) {
+            const inner = tok.slice(2, -2).trim();
+            out.push(SP_JSX.jsx("strong", { className: "sml-relb", children: renderCodeOnly(inner) }, `b${k++}`));
+        }
+        else if (tok.startsWith("`") && tok.endsWith("`")) {
+            out.push(SP_JSX.jsx("code", { className: "sml-relcode", children: tok.slice(1, -1) }, `c${k++}`));
+        }
+        last = re.lastIndex;
+    }
+    if (last < normalized.length)
+        out.push(normalized.slice(last));
+    return out;
+}
+function renderCodeOnly(text) {
+    const out = [];
+    const re = /`([^`]+)`/g;
+    let last = 0;
+    let m;
+    let k = 0;
+    while ((m = re.exec(text)) !== null) {
+        if (m.index > last)
+            out.push(text.slice(last, m.index));
+        out.push(SP_JSX.jsx("code", { className: "sml-relcode", children: m[1] }, `ic${k++}`));
+        last = re.lastIndex;
+    }
+    if (last < text.length)
+        out.push(text.slice(last));
+    return out;
+}
+const DEFAULT_VISIBLE_ITEMS = 4;
+const ReleaseNotesBox = ({ raw, lang, L, onFocus }) => {
+    const [expanded, setExpanded] = SP_REACT.useState(false);
+    const blocks = SP_REACT.useMemo(() => parseReleaseNotes(raw, lang), [raw, lang]);
+    if (!blocks.length)
+        return null;
+    const totalItems = blocks.filter((b) => b.kind === "item").length;
+    const hiddenCount = !expanded && totalItems > DEFAULT_VISIBLE_ITEMS ? totalItems - DEFAULT_VISIBLE_ITEMS : 0;
+    let seenItems = 0;
+    const visible = [];
+    for (const b of blocks) {
+        if (b.kind === "item") {
+            seenItems += 1;
+            if (!expanded && seenItems > DEFAULT_VISIBLE_ITEMS)
+                continue;
+        }
+        visible.push(b);
+    }
+    while (visible.length && visible[visible.length - 1].kind === "heading") {
+        visible.pop();
+    }
+    // Group consecutive list items into <ul> elements
+    const rendered = [];
+    let pendingItems = [];
+    const flushItems = (keyPrefix) => {
+        if (!pendingItems.length)
+            return;
+        rendered.push(SP_JSX.jsx("ul", { className: "sml-rellist", children: pendingItems.map((it, idx) => (SP_JSX.jsx("li", { className: "sml-relitem", children: renderInline(it) }, idx))) }, `ul${keyPrefix}`));
+        pendingItems = [];
+    };
+    visible.forEach((b, i) => {
+        if (b.kind === "item") {
+            pendingItems.push(b.text);
+            return;
+        }
+        flushItems(i);
+        if (b.kind === "heading") {
+            rendered.push(SP_JSX.jsx("div", { className: "sml-relhdr", children: b.text }, `h${i}`));
+        }
+        else {
+            rendered.push(SP_JSX.jsx("p", { className: "sml-relp", children: renderInline(b.text) }, `p${i}`));
+        }
+    });
+    flushItems(visible.length);
+    return (SP_JSX.jsxs("div", { className: "sml-relnotes", children: [rendered, (hiddenCount > 0 || (expanded && totalItems > DEFAULT_VISIBLE_ITEMS)) && (SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: onFocus, className: "sml-textbtn sml-reltoggle", onClick: () => setExpanded((v) => !v), children: expanded ? L.releaseNotesLess : L.releaseNotesMore(hiddenCount) }))] }));
+};
+
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 x7c46
 const PLUGIN_DISPLAY_NAME = "FSR4Lite On SteamOS";
 function detectClientLocale() {
     try {
@@ -453,6 +607,8 @@ const ZH = {
     downloadPluginUpdateBtn: (ver, sizeMb) => `下载 v${ver} 安装包到 Downloads（${sizeMb}）`,
     downloadingPluginUpdateBtn: "正在下载并校验 SHA-256…",
     pluginDownloadedNote: (p, reused) => `${reused ? "已复用本地已校验安装包" : "已下载并校验完成"}：${p}。请前往 Decky → 开发者 → 从 ZIP 安装插件覆盖安装（已配置的游戏会完整保留）。`,
+    releaseNotesMore: (n) => `展开其余 ${n} 项更新 ▾`,
+    releaseNotesLess: "收起更新说明 ▴",
     rescanLabel: "重新扫描游戏库",
     rescanningLabel: "扫描中…",
     uninstallAllLabel: "从全部游戏中卸载",
@@ -684,6 +840,8 @@ const EN = {
     downloadPluginUpdateBtn: (ver, sizeMb) => `Download v${ver} ZIP to Downloads (${sizeMb})`,
     downloadingPluginUpdateBtn: "Downloading & verifying SHA-256…",
     pluginDownloadedNote: (p, reused) => `${reused ? "Reused verified ZIP" : "Saved verified ZIP"}: ${p}. Install via Decky → Developer → Install Plugin from ZIP (your game setups stay intact).`,
+    releaseNotesMore: (n) => `Show ${n} more change(s) ▾`,
+    releaseNotesLess: "Show less ▴",
     rescanLabel: "Rescan library",
     rescanningLabel: "Scanning…",
     uninstallAllLabel: "Uninstall from all games",
@@ -891,6 +1049,23 @@ const CSS = `
 .sml-linklabel.danger { color: var(--bad); }
 .sml-logbox { font-family: monospace; font-size: 11px; font-weight: 400; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere;
   padding: 8px 10px; border-radius: 6px; background: rgba(0,0,0,.28); border: 1px solid var(--line); color: var(--text); }
+.sml-relnotes { margin: 6px 0 10px; padding: 8px 10px; border-radius: 8px;
+  background: rgba(0,0,0,.22); border: 1px solid var(--line); }
+.sml-relhdr { font-family: var(--font); font-size: 12px; font-weight: 500; color: var(--text);
+  letter-spacing: .02em; margin: 0 0 5px; }
+.sml-relhdr:not(:first-child) { margin-top: 8px; }
+.sml-relp { font-family: var(--font); font-size: 12.5px; font-weight: 400; color: var(--soft);
+  line-height: 1.48; margin: 0 0 5px; }
+.sml-relp:last-child { margin-bottom: 0; }
+.sml-rellist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.sml-relitem { position: relative; padding-left: 11px; font-family: var(--font); font-size: 12.5px;
+  font-weight: 400; color: #b6c5d8; line-height: 1.48; }
+.sml-relitem::before { content: ""; position: absolute; left: 0; top: 7px; width: 4px; height: 4px;
+  border-radius: 50%; background: var(--accent); opacity: .85; }
+.sml-relb { font-weight: 500; color: var(--text); }
+.sml-relcode { font-family: monospace; font-size: 11.5px; color: #d6e6f7;
+  background: rgba(255,255,255,.07); padding: 0 4px; border-radius: 4px; }
+.sml-root .sml-reltoggle { margin-top: 6px !important; font-size: 12.5px !important; }
 .sml-root .sml-live, .sml-root .sml-state { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex-shrink: 0;
   border-radius: 99px; font-family: var(--font); font-weight: 500; letter-spacing: .01em; line-height: 1; color: #d6e2f0;
   background: linear-gradient(180deg, rgba(255,255,255,.10), rgba(255,255,255,.035)); border: 1px solid rgba(255,255,255,.13);
@@ -1466,7 +1641,7 @@ const Content = () => {
             return (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx("div", { className: "sml-note good", style: { padding: "0 14px 6px" }, children: pluginUpdate.message || L.pluginUpToDate(state.variant, state.version) }) }, "pu-same"));
         }
         const ver = pluginUpdate.latest_version || "";
-        return (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { className: "sml-card", children: [SP_JSX.jsx("div", { className: "sml-cardlabel", children: L.pluginUpdateFoundTitle(ver, state.variant) }), pluginUpdate.release_notes && (SP_JSX.jsx("div", { className: "sml-note soft", style: { marginBottom: 8, whiteSpace: "pre-line" }, children: pluginUpdate.release_notes.slice(0, 260) })), pluginUpdate.download_available ? (SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "sml-primary", disabled: downloadingPlugin, onClick: () => runDownloadPluginUpdate(ver), children: downloadingPlugin
+        return (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { className: "sml-card", children: [SP_JSX.jsx("div", { className: "sml-cardlabel", children: L.pluginUpdateFoundTitle(ver, state.variant) }), pluginUpdate.release_notes && (SP_JSX.jsx(ReleaseNotesBox, { raw: pluginUpdate.release_notes, lang: lang, L: L, onFocus: keepInView })), pluginUpdate.download_available ? (SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "sml-primary", disabled: downloadingPlugin, onClick: () => runDownloadPluginUpdate(ver), children: downloadingPlugin
                             ? L.downloadingPluginUpdateBtn
                             : L.downloadPluginUpdateBtn(ver, MB(pluginUpdate.size || 0)) })) : (SP_JSX.jsx("div", { className: "sml-note", children: pluginUpdate.message })), pluginSaved && (SP_JSX.jsx("div", { className: `sml-note ${pluginSaved.ok ? "good" : "bad"}`, children: pluginSaved.ok && pluginSaved.path
                             ? L.pluginDownloadedNote(pluginSaved.path.replace(/^\/home\/[^/]+/, "~"), !!pluginSaved.reused)

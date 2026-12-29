@@ -156,6 +156,8 @@ export interface Strings {
   downloadPluginUpdateBtn: (ver: string, sizeMb: string) => string;
   downloadingPluginUpdateBtn: string;
   pluginDownloadedNote: (path: string, reused: boolean) => string;
+  releaseNotesMore: (n: number) => string;
+  releaseNotesLess: string;
   rescanLabel: string;
   rescanningLabel: string;
   uninstallAllLabel: string;
@@ -393,6 +395,8 @@ const ZH: Strings = {
   downloadPluginUpdateBtn: (ver, sizeMb) => `下载 v${ver} 安装包到 Downloads（${sizeMb}）`,
   downloadingPluginUpdateBtn: "正在下载并校验 SHA-256…",
   pluginDownloadedNote: (p, reused) => `${reused ? "已复用本地已校验安装包" : "已下载并校验完成"}：${p}。请前往 Decky → 开发者 → 从 ZIP 安装插件覆盖安装（已配置的游戏会完整保留）。`,
+  releaseNotesMore: (n) => `展开其余 ${n} 项更新 ▾`,
+  releaseNotesLess: "收起更新说明 ▴",
   rescanLabel: "重新扫描游戏库",
   rescanningLabel: "扫描中…",
   uninstallAllLabel: "从全部游戏中卸载",
@@ -627,6 +631,8 @@ const EN: Strings = {
   downloadPluginUpdateBtn: (ver, sizeMb) => `Download v${ver} ZIP to Downloads (${sizeMb})`,
   downloadingPluginUpdateBtn: "Downloading & verifying SHA-256…",
   pluginDownloadedNote: (p, reused) => `${reused ? "Reused verified ZIP" : "Saved verified ZIP"}: ${p}. Install via Decky → Developer → Install Plugin from ZIP (your game setups stay intact).`,
+  releaseNotesMore: (n) => `Show ${n} more change(s) ▾`,
+  releaseNotesLess: "Show less ▴",
   rescanLabel: "Rescan library",
   rescanningLabel: "Scanning…",
   uninstallAllLabel: "Uninstall from all games",

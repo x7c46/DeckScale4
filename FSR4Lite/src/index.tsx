@@ -33,6 +33,7 @@ import {
   updateComponents,
 } from "./api";
 import { CheckPage } from "./CheckPage";
+import { ReleaseNotesBox } from "./ReleaseNotes";
 import {
   detectClientLocale,
   PLUGIN_DISPLAY_NAME,
@@ -889,9 +890,7 @@ const Content: React.FC = () => {
         <div className="sml-card">
           <div className="sml-cardlabel">{L.pluginUpdateFoundTitle(ver, state.variant)}</div>
           {pluginUpdate.release_notes && (
-            <div className="sml-note soft" style={{ marginBottom: 8, whiteSpace: "pre-line" }}>
-              {pluginUpdate.release_notes.slice(0, 260)}
-            </div>
+            <ReleaseNotesBox raw={pluginUpdate.release_notes} lang={lang} L={L} onFocus={keepInView} />
           )}
           {pluginUpdate.download_available ? (
             <DFL.DialogButton

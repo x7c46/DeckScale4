@@ -91,6 +91,23 @@ export const CSS = `
 .sml-linklabel.danger { color: var(--bad); }
 .sml-logbox { font-family: monospace; font-size: 11px; font-weight: 400; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere;
   padding: 8px 10px; border-radius: 6px; background: rgba(0,0,0,.28); border: 1px solid var(--line); color: var(--text); }
+.sml-relnotes { margin: 6px 0 10px; padding: 8px 10px; border-radius: 8px;
+  background: rgba(0,0,0,.22); border: 1px solid var(--line); }
+.sml-relhdr { font-family: var(--font); font-size: 12px; font-weight: 500; color: var(--text);
+  letter-spacing: .02em; margin: 0 0 5px; }
+.sml-relhdr:not(:first-child) { margin-top: 8px; }
+.sml-relp { font-family: var(--font); font-size: 12.5px; font-weight: 400; color: var(--soft);
+  line-height: 1.48; margin: 0 0 5px; }
+.sml-relp:last-child { margin-bottom: 0; }
+.sml-rellist { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.sml-relitem { position: relative; padding-left: 11px; font-family: var(--font); font-size: 12.5px;
+  font-weight: 400; color: #b6c5d8; line-height: 1.48; }
+.sml-relitem::before { content: ""; position: absolute; left: 0; top: 7px; width: 4px; height: 4px;
+  border-radius: 50%; background: var(--accent); opacity: .85; }
+.sml-relb { font-weight: 500; color: var(--text); }
+.sml-relcode { font-family: monospace; font-size: 11.5px; color: #d6e6f7;
+  background: rgba(255,255,255,.07); padding: 0 4px; border-radius: 4px; }
+.sml-root .sml-reltoggle { margin-top: 6px !important; font-size: 12.5px !important; }
 .sml-root .sml-live, .sml-root .sml-state { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex-shrink: 0;
   border-radius: 99px; font-family: var(--font); font-weight: 500; letter-spacing: .01em; line-height: 1; color: #d6e2f0;
   background: linear-gradient(180deg, rgba(255,255,255,.10), rgba(255,255,255,.035)); border: 1px solid rgba(255,255,255,.13);

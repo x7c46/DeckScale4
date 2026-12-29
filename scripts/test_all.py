@@ -1675,13 +1675,19 @@ class TestFSR4LiteFixed(unittest.TestCase):
         import sml_i18n
         import sml_opti
 
-        # 0. Version baseline 3.0.1 & semver ordering over 3.0.0 and 2.2.63
+        # 0. Version baseline 3.0.2 & semver ordering over 3.0.1, 3.0.0 and 2.2.63
         pmeta = json.loads(read_text(os.path.join(BUILD_DIR, "plugin.json")))
         pkg = json.loads(read_text(os.path.join(BUILD_DIR, "package.json")))
-        self.assertEqual(pmeta["version"], "3.0.1")
-        self.assertEqual(pkg["version"], "3.0.1")
+        self.assertEqual(pmeta["version"], "3.0.2")
+        self.assertEqual(pkg["version"], "3.0.2")
+        self.assertGreater(dk_update.version_tuple("3.0.2"), dk_update.version_tuple("3.0.1"))
         self.assertGreater(dk_update.version_tuple("3.0.1"), dk_update.version_tuple("3.0.0"))
         self.assertGreater(dk_update.version_tuple("3.0.0"), dk_update.version_tuple("2.2.63"))
+        # Frontend bundle uses structured ReleaseNotesBox (sml-relnotes) instead of raw .slice(0, 260)
+        bundle = read_text(os.path.join(BUILD_DIR, "dist", "index.js"))
+        self.assertIn("sml-relnotes", bundle)
+        self.assertNotIn("release_notes.slice(0, 260)", bundle)
+        self.assertNotIn("release_notes.slice(0,260)", bundle)
 
         # 1. Bundled schema v2 compat.json structured rules accuracy
         self.assertEqual(sml_opti.compat_proxy("Dragon Age: The Veilguard"), "winmm.dll")

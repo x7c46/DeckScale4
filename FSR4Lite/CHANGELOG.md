@@ -2,6 +2,11 @@
 
 All notable changes to FSR4Lite On SteamOS, newest first.
 
+## [3.0.2] - 2026-12-29
+
+### ✨ Improved
+- **Formatted Release Notes Card (`src/ReleaseNotes.tsx`, `src/styles.ts`, `src/index.tsx`, `dk_update.py`):** replaced the raw 260-char truncated plain-text preview in the in-plugin updater card with a lightweight SteamOS-styled Markdown renderer that strips redundant version headers and download/SHA-256 tables, renders clean bullet lists, bold lead-ins, and inline code badges without raw `###`/`**`/`` ` `` symbols, shows complete items with automatic expand/collapse beyond 4 entries, and raises the backend release-notes budget from 1200 to 2400 characters.
+
 ## [3.0.1] - 2026-12-29
 
 ### 🔧 Improved
