@@ -164,10 +164,12 @@ class TestFSR4LiteFixed(unittest.TestCase):
 
         path = os.path.join(BUILD_DIR, "compat.json")
         data = json.loads(read_text(path))
-        self.assertEqual(data["date"], "2026-12-25")
+        self.assertGreaterEqual(data.get("schema", 1), 2)
+        self.assertRegex(data["date"], r"^\d{4}-\d{2}-\d{2}$")
+        self.assertGreaterEqual(data["date"], "2026-12-29")
         names = [g[0] for g in data["games"]]
         self.assertEqual(len(names), len(set(names)))
-        self.assertEqual(len(names), 681)
+        self.assertGreaterEqual(len(names), 681)
         self.assertIn("DLSS", sml_opti.compat_text("Silver Palace", "SilverPalace.exe", path))
         self.assertIn("FSR3.1", sml_opti.compat_text("Yakuza Kiwami 2", "YakuzaKiwami2.exe", path))
         self.assertTrue(sml_opti.needs_optipatcher("FINAL FANTASY XVI", "ffxvi.exe", path))
@@ -176,6 +178,9 @@ class TestFSR4LiteFixed(unittest.TestCase):
         self.assertIn("DLSS", sml_opti.compat_text("The Witcher 3: Wild Hunt", "witcher3.exe", path))
         self.assertTrue(sml_opti.needs_optipatcher("Doom Eternal", "DOOMEternalx64vk.exe", path))
         self.assertTrue(sml_opti.needs_reframework("Monster Hunter Wilds", "MonsterHunterWilds.exe"))
+        # Linux-aware ➖ status checks
+        self.assertIn("DLSS", sml_opti.compat_text("Wolfenstein: Youngblood", "Youngblood_x64vk.exe", path))
+        self.assertIn("无法运行", sml_opti.compat_text("Minecraft RTX", "Minecraft.Windows.exe", path))
         for exe in ("re2.exe", "re3.exe", "re4.exe", "re7.exe", "re8.exe"):
             self.assertTrue(sml_opti.not_working(exe), f"{exe} should be blocked")
         self.assertEqual(sml_opti.not_working("re9.exe"), "")
@@ -1661,6 +1666,255 @@ class TestFSR4LiteFixed(unittest.TestCase):
                 await p._unload()
 
             asyncio.run(run_lang_and_sync())
+
+    def test_21_v300_compat_rules_and_manual_sync(self):
+        from unittest import mock
+        import dk_update
+        import sml_assets
+        import sml_compat
+        import sml_i18n
+        import sml_opti
+
+        # 0. Version baseline 3.0.0 & semver ordering over 2.2.63
+        pmeta = json.loads(read_text(os.path.join(BUILD_DIR, "plugin.json")))
+        pkg = json.loads(read_text(os.path.join(BUILD_DIR, "package.json")))
+        self.assertEqual(pmeta["version"], "3.0.0")
+        self.assertEqual(pkg["version"], "3.0.0")
+        self.assertGreater(dk_update.version_tuple("3.0.0"), dk_update.version_tuple("2.2.63"))
+
+        # 1. Bundled schema v2 compat.json structured rules accuracy
+        self.assertEqual(sml_opti.compat_proxy("Dragon Age: The Veilguard"), "winmm.dll")
+        self.assertEqual(sml_opti.compat_proxy("Need For Speed Unbound"), "d3d12.dll")
+        self.assertEqual(sml_opti.compat_proxy("The Casting of Frank Stone"), "winmm.dll")
+        self.assertEqual(sml_opti.compat_proxy("Wild Hearts"), "winmm.dll")
+        self.assertEqual(sml_opti.compat_proxy("Forspoken"), "d3d12.dll")
+        self.assertEqual(sml_opti.compat_proxy("METRO 2033 Redux"), "d3d12.dll")
+        # Xbox/GamePass-only notes must NOT set a SteamOS proxy
+        self.assertIsNone(sml_opti.compat_proxy("Aphelion"))
+        self.assertIsNone(sml_opti.compat_proxy("Corsair Cove"))
+        self.assertIsNone(sml_opti.compat_proxy("Forza Horizon 6"))
+
+        # High-confidence INI fixes
+        self.assertIn(("Spoofing", "Dxgi", "false"), sml_opti.compat_ini("Monster Hunter Wilds"))
+        self.assertIn(("Spoofing", "Dxgi", "false"), sml_opti.compat_ini("Guardians of the Galaxy"))
+        self.assertIn(("InitFlags", "AutoExposure", "true"), sml_opti.compat_ini("Avowed"))
+        self.assertIn(("InitFlags", "AutoExposure", "true"), sml_opti.compat_ini("Assetto Corsa EVO"))
+        self.assertIn(("Inputs", "Fsr2Pattern", "true"), sml_opti.compat_ini("Atomic Heart"))
+        self.assertIn(("Inputs", "EnableFsr3Inputs", "false"), sml_opti.compat_ini("Rune Factory Guardians of Azuma"))
+        self.assertIn(("Hooks", "UseNtdllHooks", "false"), sml_opti.compat_ini("Outcast: A New Beginning"))
+        self.assertIn(("Hotfix", "ColorResourceBarrier", "4"), sml_opti.compat_ini("Soulstice"))
+        # Conditional dxgi=true / dxgi=false notes must NOT force Dxgi=false
+        self.assertEqual(sml_opti.compat_ini("Ascend to ZERO"), [])
+
+        # DX12, FSR 4 Non-Linear, UE DX11, online warnings, Linux Proton tips
+        self.assertEqual(sml_opti.compat_meta("Palworld").get("dx12"), "linux_required")
+        self.assertEqual(sml_opti.compat_meta("Ghostrunner 2").get("dx12"), "-dx12")
+        self.assertEqual(sml_opti.compat_meta("Cities: Skylines II").get("dx12"), "-force-d3d12")
+        # Games where forcing DX12 crashes must NOT recommend DX12
+        self.assertNotIn("dx12", sml_opti.compat_meta("Tormented Souls 2"))
+        self.assertNotIn("dx12", sml_opti.compat_meta("System Shock (2023)"))
+
+        self.assertEqual(sml_opti.compat_meta("Clair Obscur: Expedition 33").get("fsr4_nl"), "srgb")
+        self.assertEqual(sml_opti.compat_meta("FINAL FANTASY XVI").get("fsr4_nl"), "pq")
+        self.assertEqual(sml_opti.compat_meta("1666: Amsterdam").get("fsr4_nl"), "auto")
+        self.assertEqual(sml_opti.compat_meta("F1 24").get("online"), "offline")
+        self.assertEqual(sml_opti.compat_meta("Warhammer 40,000: Space Marine 2").get("online"), "disable_ac")
+        self.assertEqual(sml_opti.compat_meta("Wuthering Waves").get("online"), "risk")
+        self.assertTrue(sml_opti.compat_meta("Indiana Jones and the Great Circle").get("linux_proton"))
+
+        # Bilingual tips rendering (zh & en)
+        sml_i18n.set_lang("zh")
+        pw_zh = sml_opti.tips("Palworld-Win64-Shipping.exe", ["DLSS"], "Palworld")
+        self.assertIn("-dx12", pw_zh)
+        self.assertIn("闪退", pw_zh)
+        e33_zh = sml_opti.tips("Sandfall-Win64-Shipping.exe", ["DLSS", "XeSS"], "Clair Obscur: Expedition 33")
+        self.assertIn("FsrNonLinearSRGB=true", e33_zh)
+        sml_i18n.set_lang("en")
+        pw_en = sml_opti.tips("Palworld-Win64-Shipping.exe", ["DLSS"], "Palworld")
+        self.assertIn("-dx12", pw_en)
+        self.assertIn("SteamOS requires", pw_en)
+        e33_en = sml_opti.tips("Sandfall-Win64-Shipping.exe", ["DLSS", "XeSS"], "Clair Obscur: Expedition 33")
+        self.assertIn("FsrNonLinearSRGB=true", e33_en)
+        sml_i18n.set_lang("zh")
+
+        # 2. pick_proxy & install apply compat proxy + compat INI and persist game_name for apply_settings
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg_dir = os.path.join(tmp, "pkg")
+            fsr4_dir = os.path.join(tmp, "fsr4")
+            write_bytes(os.path.join(pkg_dir, "OptiScaler.dll"), b"MZ_OPTI")
+            write_bytes(
+                os.path.join(pkg_dir, "OptiScaler.ini"),
+                b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n"
+                b"[Spoofing]\r\nDxgi=auto\r\n[InitFlags]\r\nAutoExposure=auto\r\n",
+            )
+            f1 = os.path.join(fsr4_dir, "amdxcffx64.dll")
+            write_bytes(f1, b"DX12")
+
+            da_dir = os.path.join(tmp, "da")
+            os.makedirs(da_dir)
+            self.assertEqual(
+                sml_opti.pick_proxy(da_dir, "Dragon Age The Veilguard.exe", game_name="Dragon Age: The Veilguard"),
+                "winmm.dll",
+            )
+            self.assertEqual(
+                sml_opti.pick_proxy(da_dir, "NeedForSpeedUnbound.exe", game_name="Need For Speed Unbound"),
+                "d3d12.dll",
+            )
+            # If winmm.dll already tried, cleanly falls back to dxgi.dll
+            self.assertEqual(
+                sml_opti.pick_proxy(da_dir, "Dragon Age The Veilguard.exe", tried=["winmm.dll"],
+                                    game_name="Dragon Age: The Veilguard"),
+                "dxgi.dll",
+            )
+
+            settings = {"watermark": False, "overlay": False, "overlay_size": "large", "overlay_pos": "topleft",
+                        "height": 800, "sharpness": None}
+            av_dir = os.path.join(tmp, "avowed")
+            os.makedirs(av_dir)
+            m = sml_opti.install(av_dir, "Alabama-Win64-Shipping.exe", pkg_dir, [f1], settings,
+                                 upscalers=["DLSS"], build="b1", game_name="Avowed")
+            self.assertEqual(m.get("game_name"), "Avowed")
+            self.assertIn("AutoExposure=true", read_text(os.path.join(av_dir, "OptiScaler.ini")))
+            # Re-applying settings without passing game_name still preserves AutoExposure=true via manifest["game_name"]
+            sml_opti.set_ini(os.path.join(av_dir, "OptiScaler.ini"), [("InitFlags", "AutoExposure", "auto")])
+            sml_opti.apply_settings(av_dir, settings)
+            self.assertIn("AutoExposure=true", read_text(os.path.join(av_dir, "OptiScaler.ini")))
+
+        # 3. Parser rejects truncated markdown; pick_best_compat_path prefers newer bundled date after plugin upgrade
+        with self.assertRaises(ValueError):
+            sml_compat.parse_wiki_markdown("| Game | Compatibility | Upscaler Inputs | OptiPatcher | Notes |\n| Foo | ✅ | DLSS | | |\n")
+
+        def build_synthetic_wiki(extra_rows):
+            lines = [
+                "# Compatibility List",
+                "| Game | Compatibility | Upscaler <br>Inputs | OptiPatcher <br>Support | Notes | Images |",
+                "| --- | --- | --- | --- | --- | --- |",
+            ]
+            for i in range(420):
+                lines.append(f"| Synthetic Game {i} | ✅ | DLSS |  |  |  |")
+            lines.extend(extra_rows)
+            return "\n".join(lines) + "\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bundled = os.path.join(tmp, "bundled_compat.json")
+            data_dir = os.path.join(tmp, "data")
+            os.makedirs(data_dir)
+            base_md = build_synthetic_wiki([
+                "| Custom Test RPG | ✅ | DLSS |  |  |  |",
+            ])
+            base_obj = sml_compat.parse_wiki_markdown(base_md, date_str="2026-12-29")
+            write_bytes(bundled, json.dumps(base_obj).encode("utf-8"))
+
+            # First manual update with identical Wiki content -> updated=False, no file written to data_dir
+            with mock.patch("dk_net.get", return_value=base_md.encode("utf-8")):
+                r_same = sml_assets.manual_update_compat(data_dir, bundled)
+            self.assertFalse(r_same["updated"])
+            self.assertFalse(os.path.exists(os.path.join(data_dir, "compat.json")))
+
+            # Manual update when Wiki adds new game, new OptiPatcher, new REFramework, and new Dxgi=false rule
+            newer_md = build_synthetic_wiki([
+                "| Custom Test RPG | ✅ | DLSS, FSR3.1 | ✨ | set Dxgi=false in OptiScaler.ini |  |",
+                "| Brand New Capcom Title | ✅ | DLSS |  | Requires REFramework |  |",
+            ])
+            with mock.patch("dk_net.get", return_value=newer_md.encode("utf-8")):
+                r_new = sml_assets.manual_update_compat(data_dir, bundled)
+            self.assertTrue(r_new["updated"])
+            self.assertEqual(r_new["added"], 1)
+            self.assertEqual(r_new["count"], 422)
+            user_compat = os.path.join(data_dir, "compat.json")
+            self.assertTrue(os.path.isfile(user_compat))
+            self.assertEqual(sml_compat.pick_best_compat_path(bundled, data_dir), user_compat)
+
+            # Verify sml_opti switches live to user_compat and picks up new rules
+            try:
+                sml_opti.set_compat_path(user_compat)
+                self.assertTrue(sml_opti.needs_optipatcher("Custom Test RPG", "custom.exe"))
+                self.assertIn(("Spoofing", "Dxgi", "false"), sml_opti.compat_ini("Custom Test RPG"))
+                self.assertTrue(sml_opti.needs_reframework("Brand New Capcom Title", "capcom.exe"))
+            finally:
+                sml_opti.set_compat_path(None)
+
+            # Simulate plugin upgrade shipping a newer bundled compat.json (2027-01-15) -> bundled wins over older user file
+            upgraded_obj = sml_compat.parse_wiki_markdown(newer_md, date_str="2027-01-15")
+            write_bytes(bundled, json.dumps(upgraded_obj).encode("utf-8"))
+            self.assertEqual(sml_compat.pick_best_compat_path(bundled, data_dir), bundled)
+
+        # 4. End-to-end Plugin.update_components updates compat.json and syncs new INI + OptiPatcher to idle game
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_decky = make_fake_decky(tmp)
+            sys.modules["decky"] = fake_decky
+            sys.modules.pop("main", None)
+            import main
+
+            pkg_dir = os.path.join(fake_decky.DECKY_PLUGIN_RUNTIME_DIR, "optiscaler", "OptiScaler_v10_test")
+            fsr4_dir = os.path.join(fake_decky.DECKY_PLUGIN_RUNTIME_DIR, "fsr4")
+            op_dir = os.path.join(fake_decky.DECKY_PLUGIN_RUNTIME_DIR, "optipatcher")
+            game_dir = os.path.join(tmp, "game_rpg")
+            write_bytes(os.path.join(pkg_dir, "OptiScaler.dll"), b"MZ_OPTI")
+            write_bytes(
+                os.path.join(pkg_dir, "OptiScaler.ini"),
+                b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n"
+                b"[Spoofing]\r\nDxgi=auto\r\n[Plugins]\r\nLoadAsiPlugins=auto\r\n",
+            )
+            write_bytes(os.path.join(fake_decky.DECKY_PLUGIN_RUNTIME_DIR, "optiscaler", "latest.txt"), b"OptiScaler_v10_test")
+            f1 = os.path.join(fsr4_dir, "amdxcffx64.dll")
+            f2 = os.path.join(fsr4_dir, "amdvkffx64.dll")
+            write_bytes(f1, b"DX12_FSR4")
+            write_bytes(f2, b"VK_FSR4")
+            op_asi = os.path.join(op_dir, "OptiPatcher.asi")
+            write_bytes(op_asi, b"MZ_OP_45")
+            write_bytes(os.path.join(op_dir, "latest.txt"), b"v0.45")
+            os.makedirs(game_dir)
+
+            settings = {"watermark": False, "overlay": False, "overlay_size": "large", "overlay_pos": "topleft",
+                        "height": 800, "sharpness": None}
+            sml_opti.install(game_dir, "rpg.exe", pkg_dir, [f1, f2], settings, proxy="dxgi.dll",
+                             upscalers=["DLSS"], build="OptiScaler_v10_test", game_name="Custom Test RPG")
+            self.assertNotIn("Dxgi=false", read_text(os.path.join(game_dir, "OptiScaler.ini")))
+            self.assertFalse(os.path.exists(os.path.join(game_dir, sml_opti.OPTIPATCHER_REL)))
+
+            updated_wiki = build_synthetic_wiki([
+                "| Custom Test RPG | ✅ | DLSS | ✨ | set Dxgi=false in OptiScaler.ini |  |",
+            ]).encode("utf-8")
+
+            async def run_comp_update():
+                p = main.Plugin()
+                await p._main()
+                await p._scan_task
+                p.games = [{
+                    "appid": 88001, "name": "Custom Test RPG", "install_dir": game_dir,
+                    "exe_dir": game_dir, "exe_name": "rpg.exe", "upscalers": ["DLSS"],
+                    "anticheat": "", "nonsteam": False, "manual_optiscaler": False,
+                    "ubisoft": False, "bits32": False, "hdr": "",
+                }]
+                p.registry["88001"] = {
+                    "exe_dir": game_dir, "proxy": "dxgi.dll", "tried": ["dxgi.dll"],
+                    "launch_original": "", "launch_applied": "WINEDLLOVERRIDES=dxgi=n,b %command%",
+                    "installed_at": 1.0, "verdict": "unplayed", "detail": "",
+                }
+                with mock.patch("sml_assets.manual_update_optiscaler", return_value={
+                    "updated": False, "previous": "OptiScaler_v10_test", "current": "OptiScaler_v10_test",
+                    "label": "OptiScaler v10_test", "freed_bytes": 0, "cleaned": 0,
+                }), mock.patch("sml_assets.manual_update_optipatcher", return_value={
+                    "updated": False, "previous": "v0.45", "current": "v0.45", "freed_bytes": 0, "cleaned": 0,
+                }), mock.patch("dk_net.get", return_value=updated_wiki):
+                    res = await p.update_components()
+                self.assertTrue(res["ok"], res)
+                self.assertTrue(res["compat"]["updated"])
+                self.assertEqual(res["synced"], 1)
+                self.assertIn("兼容库", res["summary"])
+                self.assertEqual(res["state"]["compat_count"], 421)
+                # Newly discovered Dxgi=false + OptiPatcher synced to the idle game!
+                ini_after = read_text(os.path.join(game_dir, "OptiScaler.ini"))
+                self.assertIn("Dxgi=false", ini_after)
+                self.assertIn("LoadAsiPlugins=true", ini_after)
+                self.assertTrue(os.path.isfile(os.path.join(game_dir, sml_opti.OPTIPATCHER_REL)))
+                await p._unload()
+
+            try:
+                asyncio.run(run_comp_update())
+            finally:
+                sml_opti.set_compat_path(None)
 
 
 if __name__ == "__main__":

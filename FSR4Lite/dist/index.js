@@ -442,9 +442,9 @@ const ZH = {
     watermarkLabel: "显示 AMD 水印",
     watermarkDesc: "仅用于截图对比或核验 FSR 4 是否激活。",
     moreHeader: "更多",
-    updateComponentsLabel: "手动更新 OptiScaler 与 OptiPatcher",
-    updatingComponentsLabel: "正在更新组件并清理旧缓存…",
-    updateComponentsDesc: (opti, op) => `仅点击时联网，自动清理历史缓存并同步未运行游戏。当前：${opti} · ${op}`,
+    updateComponentsLabel: "手动更新组件与兼容库",
+    updatingComponentsLabel: "正在更新组件、兼容库并清理缓存…",
+    updateComponentsDesc: (opti, op, compatCount, compatDate) => `仅点击时联网，同步 OptiScaler、OptiPatcher 与社区兼容库并自动清理旧缓存。当前：${opti} · ${op}${compatCount ? ` · 兼容库 ${compatCount} 款${compatDate ? `（${compatDate}）` : ""}` : ""}`,
     checkPluginUpdateLabel: "手动检查插件更新",
     checkingPluginUpdateLabel: "正在检查 GitHub Release…",
     checkPluginUpdateDesc: (v, ver) => `当前：v${ver}（${v === "full" ? "完整版 Full" : "轻量版 Lite"}，仅匹配同版本更新）`,
@@ -510,7 +510,7 @@ const ZH = {
     chkOptiFilesBad: "缺少插件文件",
     chkOptiFilesBadDesc: "游戏更新或文件校验可能移除了文件，请点击上方「修复配置」。",
     chkOptiBuildMatch: "当前与本地缓存的 OptiScaler 版本一致。",
-    chkOptiBuildDiff: (cur) => `本地缓存版本为 ${cur}（可在「更多」中点击「手动更新 OptiScaler 与 OptiPatcher」同步）。`,
+    chkOptiBuildDiff: (cur) => `本地缓存版本为 ${cur}（可在「更多」中点击「手动更新组件与兼容库」同步）。`,
     chkLaunchOk: "启动选项已配置",
     chkLaunchOkDesc: "Proton 会自动加载 OptiScaler。",
     chkLaunchBad: "缺少启动选项",
@@ -548,6 +548,8 @@ const ZH = {
     creditRefDesc: "由 praydog 开发（MIT）。已内置离线版 nightly-01481，仅在 RE 引擎游戏需要时按需启用。",
     creditOpTitle: "OptiPatcher",
     creditOpDesc: (tag) => `由 OptiScaler 团队开发（MIT）。当前：${tag}，用于为部分游戏在 AMD 显卡上解锁 DLSS 选项。`,
+    creditCompatTitle: "OptiScaler 社区兼容库",
+    creditCompatDesc: (count, date, rules) => `来源：OptiScaler Wiki Compatibility-List。已同步 ${count || 0} 款游戏${date ? `（${date}）` : ""}${rules ? `，含 ${rules} 款 SteamOS / FSR 4 自动规则与避坑提示` : ""}，可在「更多」中手动刷新。`,
     creditUpstreamTitle: "上游项目致谢",
     creditUpstreamDesc: "基于 Steam Machine Life（drew1522/fsr4-lite-steamos）与 Rayekkk（FSR4Injector）开源作品（BSD-3-Clause）衍生改进。",
     creditLicenseTitle: "开源协议与声明",
@@ -671,9 +673,9 @@ const EN = {
     watermarkLabel: "Show AMD watermark",
     watermarkDesc: "Useful for screenshots or verifying FSR 4 activation.",
     moreHeader: "More",
-    updateComponentsLabel: "Update OptiScaler & OptiPatcher",
-    updatingComponentsLabel: "Updating & cleaning old caches…",
-    updateComponentsDesc: (opti, op) => `On-demand only. Auto-cleans old caches & syncs idle games. Current: ${opti} · ${op}`,
+    updateComponentsLabel: "Update components & compat list",
+    updatingComponentsLabel: "Updating components, compat list & cleaning caches…",
+    updateComponentsDesc: (opti, op, compatCount, compatDate) => `On-demand only. Syncs OptiScaler, OptiPatcher & Wiki compat list and cleans old caches. Current: ${opti} · ${op}${compatCount ? ` · ${compatCount} games${compatDate ? ` (${compatDate})` : ""}` : ""}`,
     checkPluginUpdateLabel: "Check for plugin update",
     checkingPluginUpdateLabel: "Checking GitHub Releases…",
     checkPluginUpdateDesc: (v, ver) => `Installed: v${ver} (${v === "full" ? "Full" : "Lite"} edition — matches same edition only)`,
@@ -739,7 +741,7 @@ const EN = {
     chkOptiFilesBad: "Plugin files missing",
     chkOptiFilesBadDesc: "A game update or file verification may have removed them. Click Fix setup above.",
     chkOptiBuildMatch: "Matches your local OptiScaler cache.",
-    chkOptiBuildDiff: (cur) => `Local cache is ${cur}. Use Update OptiScaler & OptiPatcher under More to sync.`,
+    chkOptiBuildDiff: (cur) => `Local cache is ${cur}. Use Update components & compat list under More to sync.`,
     chkLaunchOk: "Launch options configured",
     chkLaunchOkDesc: "Proton will load OptiScaler automatically.",
     chkLaunchBad: "Launch options missing",
@@ -777,6 +779,8 @@ const EN = {
     creditRefDesc: "By praydog (MIT). Bundled offline nightly-01481, provisioned on demand for RE Engine games.",
     creditOpTitle: "OptiPatcher",
     creditOpDesc: (tag) => `By the OptiScaler team (MIT). Current: ${tag}; exposes DLSS on AMD GPUs where required.`,
+    creditCompatTitle: "OptiScaler Compatibility List",
+    creditCompatDesc: (count, date, rules) => `Sourced from OptiScaler Wiki (${count || 0} games${date ? `, ${date}` : ""}${rules ? `, ${rules} with SteamOS / FSR 4 auto-rules & tips` : ""}); manually updatable under More.`,
     creditUpstreamTitle: "Upstream Projects",
     creditUpstreamDesc: "Forked from Steam Machine Life (drew1522/fsr4-lite-steamos) & Rayekkk (FSR4Injector), BSD-3-Clause.",
     creditLicenseTitle: "License & Disclaimer",
@@ -1354,7 +1358,7 @@ const Content = () => {
                 navigate(null);
             }, children: [SP_JSX.jsx(PageHeader, { title: L.aboutTitle, back: L.back, onBack: () => navigate(null), focus: visible }), SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { className: "sml-now good sml-aboutcard", children: [SP_JSX.jsxs("div", { className: "sml-nowtop", children: [SP_JSX.jsx("span", { className: "sml-eyebrow", children: L.aboutEyebrow(state.variant) }), SP_JSX.jsx("span", { className: "sml-state good", children: `v${state.version}` })] }), SP_JSX.jsx("div", { className: "sml-nowtitle", children: PLUGIN_DISPLAY_NAME }), SP_JSX.jsx("div", { className: "sml-note", children: L.aboutSummary }), SP_JSX.jsx("div", { className: "sml-note soft", children: [state.optiscaler, state.native_vk_ready ? "fsr4up-vk 4.1.2" : "Proton Lite", "REFramework 01481"]
                                         .filter(Boolean)
-                                        .join(" · ") })] }) }) }), SP_JSX.jsx("div", { className: "sml-sect", children: L.creditsHeader }), SP_JSX.jsxs(DFL.PanelSection, { children: [infoRow("OptiScaler", L.creditOptiScaler(state.optiscaler)), infoRow(L.creditFsr4upTitle, L.creditFsr4upDesc), infoRow(L.creditFsr4ModelTitle, L.creditFsr4ModelDesc), infoRow(L.creditRefTitle, L.creditRefDesc), infoRow(L.creditOpTitle, L.creditOpDesc(state.optipatcher)), infoRow(L.creditUpstreamTitle, L.creditUpstreamDesc), infoRow(L.creditLicenseTitle, L.creditLicenseDesc)] })] }));
+                                        .join(" · ") })] }) }) }), SP_JSX.jsx("div", { className: "sml-sect", children: L.creditsHeader }), SP_JSX.jsxs(DFL.PanelSection, { children: [infoRow("OptiScaler", L.creditOptiScaler(state.optiscaler)), infoRow(L.creditFsr4upTitle, L.creditFsr4upDesc), infoRow(L.creditFsr4ModelTitle, L.creditFsr4ModelDesc), infoRow(L.creditRefTitle, L.creditRefDesc), infoRow(L.creditOpTitle, L.creditOpDesc(state.optipatcher)), infoRow(L.creditCompatTitle, L.creditCompatDesc(state.compat_count, state.compat_date, state.compat_rules)), infoRow(L.creditUpstreamTitle, L.creditUpstreamDesc), infoRow(L.creditLicenseTitle, L.creditLicenseDesc)] })] }));
     }
     const settings = state.settings;
     const dl = state.download;
@@ -1483,7 +1487,7 @@ const Content = () => {
                                         setCheckId(g.appid);
                                         navigate("check");
                                     }, label: SP_JSX.jsx("span", { className: "sml-sublabel", children: L.checkSetupTitle }), childrenLayout: "inline", childrenContainerWidth: "min", verticalAlignment: "center", children: SP_JSX.jsx("span", { className: "sml-chev", children: "\u203A" }) }) }, `c${g.appid}`),
-                        ]), gamesOpen && library.length > installed.length && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { focusable: true, highlightOnFocus: true, onActivate: () => flip("games"), className: "sml-morerow", label: L.moreGamesToggle(!!open.games, library.length - installed.length), description: open.games ? L.moreGamesDesc : undefined, childrenLayout: "inline", childrenContainerWidth: "min", verticalAlignment: "center", children: SP_JSX.jsx("span", { className: "sml-chev", style: { transform: open.games ? "rotate(90deg)" : "none" }, children: "\u203A" }) }) }, "games-more")), gamesOpen && open.games && library.filter((g) => !g.installed).map((g) => gameRow(g))] }), SP_JSX.jsx("div", { className: "sml-sect", children: L.settingsHeader }), SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.DropdownItem, { label: L.languageLabel, description: L.languageDesc, rgOptions: L.languageOptions.map(([data, label]) => ({ data, label })), selectedOption: settings.language || "auto", onChange: async (o) => take(await setSetting("language", o.data)) }) }, "set-lang"), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.sessionToastLabel, description: L.sessionToastDesc, checked: settings.session_toast, onChange: async (on) => take(await setSetting("session_toast", on)) }) }, "set-toast"), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.overlayLabel, description: L.overlayDesc, checked: settings.overlay, onChange: async (on) => take(await setSetting("overlay", on)) }) }, "set-overlay"), settings.overlay && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.DropdownItem, { label: L.overlaySizeLabel, description: L.overlaySizeDesc, rgOptions: L.overlaySizes.map(([data, label]) => ({ data, label })), selectedOption: settings.overlay_size, onChange: async (o) => take(await setSetting("overlay_size", o.data)) }) }, "set-size")), settings.overlay && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.DropdownItem, { label: L.overlayPosLabel, rgOptions: L.overlayCorners.map(([data, label]) => ({ data, label })), selectedOption: settings.overlay_pos, onChange: async (o) => take(await setSetting("overlay_pos", o.data)) }) }, "set-pos")), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.watermarkLabel, description: L.watermarkDesc, checked: settings.watermark, onChange: async (on) => take(await setSetting("watermark", on)) }) }, "set-watermark")] }), SP_JSX.jsx("div", { className: "sml-sect", children: L.moreHeader }), SP_JSX.jsxs(DFL.PanelSection, { children: [linkRow(updatingComp ? L.updatingComponentsLabel : L.updateComponentsLabel, runComponentUpdate, L.updateComponentsDesc(state.optiscaler, state.optipatcher), "", "more-update-comp"), compNote && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx("div", { className: `sml-note ${compNote.ok ? "good" : "bad"}`, style: { padding: "0 14px 6px" }, children: compNote.text }) }, "comp-note")), linkRow(checkingPlugin ? L.checkingPluginUpdateLabel : L.checkPluginUpdateLabel, runCheckPluginUpdate, L.checkPluginUpdateDesc(state.variant, state.version), "", "more-check-plugin"), pluginUpdateCard(), linkRow(scanning ? L.rescanningLabel : L.rescanLabel, rescan, undefined, "", "more-rescan"), installed.length > 0 &&
+                        ]), gamesOpen && library.length > installed.length && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { focusable: true, highlightOnFocus: true, onActivate: () => flip("games"), className: "sml-morerow", label: L.moreGamesToggle(!!open.games, library.length - installed.length), description: open.games ? L.moreGamesDesc : undefined, childrenLayout: "inline", childrenContainerWidth: "min", verticalAlignment: "center", children: SP_JSX.jsx("span", { className: "sml-chev", style: { transform: open.games ? "rotate(90deg)" : "none" }, children: "\u203A" }) }) }, "games-more")), gamesOpen && open.games && library.filter((g) => !g.installed).map((g) => gameRow(g))] }), SP_JSX.jsx("div", { className: "sml-sect", children: L.settingsHeader }), SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.DropdownItem, { label: L.languageLabel, description: L.languageDesc, rgOptions: L.languageOptions.map(([data, label]) => ({ data, label })), selectedOption: settings.language || "auto", onChange: async (o) => take(await setSetting("language", o.data)) }) }, "set-lang"), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.sessionToastLabel, description: L.sessionToastDesc, checked: settings.session_toast, onChange: async (on) => take(await setSetting("session_toast", on)) }) }, "set-toast"), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.overlayLabel, description: L.overlayDesc, checked: settings.overlay, onChange: async (on) => take(await setSetting("overlay", on)) }) }, "set-overlay"), settings.overlay && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.DropdownItem, { label: L.overlaySizeLabel, description: L.overlaySizeDesc, rgOptions: L.overlaySizes.map(([data, label]) => ({ data, label })), selectedOption: settings.overlay_size, onChange: async (o) => take(await setSetting("overlay_size", o.data)) }) }, "set-size")), settings.overlay && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.DropdownItem, { label: L.overlayPosLabel, rgOptions: L.overlayCorners.map(([data, label]) => ({ data, label })), selectedOption: settings.overlay_pos, onChange: async (o) => take(await setSetting("overlay_pos", o.data)) }) }, "set-pos")), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.watermarkLabel, description: L.watermarkDesc, checked: settings.watermark, onChange: async (on) => take(await setSetting("watermark", on)) }) }, "set-watermark")] }), SP_JSX.jsx("div", { className: "sml-sect", children: L.moreHeader }), SP_JSX.jsxs(DFL.PanelSection, { children: [linkRow(updatingComp ? L.updatingComponentsLabel : L.updateComponentsLabel, runComponentUpdate, L.updateComponentsDesc(state.optiscaler, state.optipatcher, state.compat_count, state.compat_date), "", "more-update-comp"), compNote && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx("div", { className: `sml-note ${compNote.ok ? "good" : "bad"}`, style: { padding: "0 14px 6px" }, children: compNote.text }) }, "comp-note")), linkRow(checkingPlugin ? L.checkingPluginUpdateLabel : L.checkPluginUpdateLabel, runCheckPluginUpdate, L.checkPluginUpdateDesc(state.variant, state.version), "", "more-check-plugin"), pluginUpdateCard(), linkRow(scanning ? L.rescanningLabel : L.rescanLabel, rescan, undefined, "", "more-rescan"), installed.length > 0 &&
                         linkRow(busy === -1 && bulk ? L.uninstallingAllLabel(bulk) : L.uninstallAllLabel, uninstallAll, L.uninstallAllDesc, "danger", "more-uninstall"), linkRow(L.aboutLabel, () => navigate("about"), L.aboutVersionDesc(state.version, state.variant), "", "more-about")] })] }));
 };
 const Fsr4Icon = () => (SP_JSX.jsxs("svg", { xmlns: "http://www.w3.org/2000/svg", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "2", strokeLinecap: "round", strokeLinejoin: "round", style: { width: "1em", height: "1em" }, children: [SP_JSX.jsx("rect", { x: "2.5", y: "2.5", width: "19", height: "19", rx: "4.5" }), SP_JSX.jsx("path", { d: "M14.5 6.5 8 14.5h9" }), SP_JSX.jsx("path", { d: "M14.5 6.5v11" })] }));

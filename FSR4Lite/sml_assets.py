@@ -21,6 +21,7 @@ import zipfile
 from datetime import datetime
 
 import dk_net
+import sml_compat
 
 HOSTS = frozenset({"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"})
 REDIRECTS = HOSTS - {"github.com"}
@@ -591,6 +592,71 @@ def manual_update_optipatcher(data, cancelled=None):
         "updated": updated,
         "previous": prev,
         "current": cur,
+        "freed_bytes": freed,
+        "cleaned": cleaned,
+    }
+
+
+def cleanup_compat_cache(data):
+    """Remove stale temporary compat.json.* files in data. Returns (freed_bytes, removed_count)."""
+    freed = 0
+    removed = 0
+    if os.path.isdir(data):
+        for name in list(os.listdir(data)):
+            if name.startswith("compat.json.") and name != "compat.json":
+                b, ok = _remove_entry(os.path.join(data, name))
+                if ok:
+                    freed += b
+                    removed += 1
+    return freed, removed
+
+
+def manual_update_compat(data, bundled_compat_path, cancelled=None):
+    """Manually fetch OptiScaler's Compatibility-List.md from GitHub Wiki, parse into schema v2 compat.json,
+    and persist to data/compat.json only when the parsed game/rule list actually changed.
+    Returns {updated, count, date, rules_count, added, path, freed_bytes, cleaned}."""
+    os.makedirs(data, exist_ok=True)
+    raw = dk_net.get(
+        sml_compat.WIKI_RAW_URL,
+        sml_compat.MAX_WIKI_BYTES,
+        hosts=sml_compat.WIKI_HOSTS,
+        redirects=False,
+        headers={"User-Agent": API_HEADERS["User-Agent"]},
+        deadline=30,
+        cancel=cancelled,
+    )
+    md_text = raw.decode("utf-8", errors="replace")
+    new_data = sml_compat.parse_wiki_markdown(md_text)
+    new_hash = sml_compat.canonical_games_sha256(new_data["games"])
+
+    cur_path = sml_compat.pick_best_compat_path(bundled_compat_path, data)
+    cur_data = sml_compat.load_compat_file(cur_path)
+    cur_hash = sml_compat.canonical_games_sha256(cur_data["games"]) if cur_data else ""
+    cur_schema = int((cur_data or {}).get("schema", 1) or 1)
+    old_names = {g[0] for g in (cur_data or {}).get("games", []) if isinstance(g, list) and g}
+    new_names = {g[0] for g in new_data["games"]}
+    rules_count = sum(1 for g in new_data["games"] if len(g) >= 5 and g[4])
+
+    user_path = os.path.join(data, "compat.json")
+    updated = False
+    active_path = cur_path
+    date_out = str((cur_data or {}).get("date") or new_data["date"])
+    added = 0
+    if new_hash != cur_hash or cur_schema < sml_compat.SCHEMA_VERSION:
+        payload = json.dumps(new_data, ensure_ascii=False, separators=(",", ":")) + "\n"
+        _write(user_path, payload)
+        updated = True
+        active_path = user_path
+        date_out = new_data["date"]
+        added = len(new_names - old_names)
+    freed, cleaned = cleanup_compat_cache(data)
+    return {
+        "updated": updated,
+        "count": len(new_data["games"]),
+        "date": date_out,
+        "rules_count": rules_count,
+        "added": added,
+        "path": active_path,
         "freed_bytes": freed,
         "cleaned": cleaned,
     }

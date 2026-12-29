@@ -1,6 +1,23 @@
 # Changelog
 
-All notable changes to FSR 4.1 Lite, newest first.
+All notable changes to FSR4Lite On SteamOS, newest first.
+
+## [3.0.0] - 2026-12-29
+
+### ✨ Major Milestone — Structured Compatibility Engine & On-Demand Compat Sync
+- **Version Baseline `3.0.0`:** promoted to `v3.0.0` as the new baseline for `FSR4Lite On SteamOS` releases (`3.0.0 → 3.0.1 → ...`).
+- **Shared Wiki Parser & Open-Source Sync Script (`sml_compat.py`, `scripts/sync_compat.py`, `compat.json` schema v2):**
+  - Added pure-Python parser for [OptiScaler's Compatibility List Wiki](https://github.com/optiscaler/OptiScaler/wiki/Compatibility-List) handling nested markdown links, malformed leading pipes, Linux-aware `➖` status resolution (*Wolfenstein: Youngblood* working on Linux; *Minecraft RTX* UWP blocked), and deduplication across all 681 games.
+  - Extracted structured SteamOS & FSR 4 metadata for 161 games while filtering out Windows-only / Xbox Game Pass / Frame Generation noise.
+- **Automatic Linux Proxy & Anti-Crash INI Rules (`sml_opti.py`, `main.py`):**
+  - `pick_proxy()` now prioritizes Linux/community-verified proxy DLLs from `compat.json` (e.g., `winmm.dll` for *Dragon Age: The Veilguard*, *The Casting of Frank Stone*, *Wild Hearts*, *A Quiet Place*; `d3d12.dll` for *Need For Speed Unbound*, *Forspoken*, *Metro 2033 / Last Light Redux*, *Immortals of Aveum*, *INDIKA*) right after SteamOS-pinned `LOADER_RULES`.
+  - `game_values()` now automatically applies verified community stability/performance `OptiScaler.ini` fixes (including `Dxgi=false` for *Monster Hunter Wilds*, *Guardians of the Galaxy*, *F1 24/25*, *Kiln*; `AutoExposure=true` for *Avowed* and *Assetto Corsa EVO*; `Fsr2Pattern=true` for *Atomic Heart* and *Visions of Mana*; `EnableFsr3Inputs=false` for *Rune Factory: Guardians of Azuma*; `UseNtdllHooks=false` for *Outcast: A New Beginning*; `ColorResourceBarrier=4` for *Soulstice*), persisted via `game_name` in `.fsr4lite/manifest.json`.
+  - `needs_reframework()` dynamically picks up newly listed REFramework games from updated `compat.json` alongside pinned rules.
+- **Actionable Bilingual SteamOS & FSR 4 Game Card Hints (`sml_compat.py`, `sml_opti.py`):**
+  - Displays concise Chinese/English hints for FSR 4 `Non-Linear sRGB / PQ / Color Space` flicker fixes (~42 games), `-dx12` / `-force-d3d12` recommendations to avoid RADV DX11 interop stutter (75 games, including *Palworld* Linux DX12 crash warning), Unreal DX11 dilated motion-vector shimmer fixes, offline/anti-cheat cautions, and Proton 11+ notes.
+- **On-Demand Manual Compatibility List Update (`sml_assets.py`, `main.py`, `src/`):**
+  - Integrated live Compatibility List updates into **More → Update components & compat list** (`update_components`): fetches raw Wiki markdown via HTTPS allowlisted `raw.githubusercontent.com`, validates schema/game count, persists to `<data_dir>/compat.json` only on real changes, automatically prefers newer bundled snapshots after plugin upgrades, refreshes game cards live, and syncs newly discovered `OptiPatcher` / INI rules to idle installed games.
+  - Displays live compatibility DB count, sync date, and rule count in **More** and **About**.
 
 ## [2.2.63] - 2026-12-29
 

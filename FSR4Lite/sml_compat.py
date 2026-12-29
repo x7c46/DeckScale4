@@ -1,0 +1,379 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 x7c46
+"""Shared OptiScaler Compatibility List parser, structured SteamOS/FSR 4 rule extractor, and runtime loader.
+
+Used both offline (scripts/sync_compat.py) and on-demand inside the plugin (manual compat DB update in "More").
+Parses https://github.com/optiscaler/OptiScaler/wiki/Compatibility-List (main table) into a compact compat.json
+while filtering out Windows-only / Xbox Game Pass / Frame Generation noise."""
+
+import datetime
+import hashlib
+import json
+import os
+import re
+
+import sml_i18n
+
+SCHEMA_VERSION = 2
+WIKI_SOURCE_URL = "https://github.com/optiscaler/OptiScaler/wiki/Compatibility-List"
+WIKI_RAW_URL = "https://raw.githubusercontent.com/wiki/optiscaler/OptiScaler/Compatibility-List.md"
+WIKI_HOSTS = frozenset({"raw.githubusercontent.com"})
+MIN_GAMES = 400
+MAX_WIKI_BYTES = 4 << 20
+PROXY_VALID = ("dxgi.dll", "winmm.dll", "version.dll", "dbghelp.dll", "d3d12.dll", "wininet.dll", "winhttp.dll")
+
+_XBOX_RE = re.compile(r"\b(?:xbox|gamepass|game\s+pass|ms\s+store|microsoft\s+store|windows\s+store)\b", re.I)
+_LINUX_PROXY_RE = re.compile(
+    r"(?:for\s+linux|on\s+linux|works\s+on\s+linux|linux\s*:|steamos)[^.;\n]*?"
+    r"\b(dxgi|winmm|version|dbghelp|d3d12|wininet|winhttp)\.dll\b",
+    re.I,
+)
+_GENERAL_PROXY_VERB_RE = re.compile(
+    r"\b(?:must\s+be\s+renamed\s+to|requires?\s+(?:opti(?:scaler)?\s+)?as|use\s+opti(?:scaler)?\s+as|"
+    r"install(?:\s+opti(?:scaler)?)?\s+as|recommended\s+to\s+use\s+opti(?:scaler)?\s+as|"
+    r"might\s+require\s+using\s+opti(?:scaler)?\s+as)\b",
+    re.I,
+)
+_PROXY_DLL_RE = re.compile(r"\b(dxgi|winmm|version|dbghelp|d3d12|wininet|winhttp)\.dll\b", re.I)
+
+
+def strip_md_link(cell):
+    """Extract link label from '[Title](Page-(2023))', handling balanced brackets and nested parentheses."""
+    s = (cell or "").strip()
+    if s.startswith("[") and s.endswith(")"):
+        depth = 0
+        for i, ch in enumerate(s):
+            if ch == "[":
+                depth += 1
+            elif ch == "]":
+                depth -= 1
+                if depth == 0 and i + 1 < len(s) and s[i + 1] == "(":
+                    return s[1:i].strip()
+    return s
+
+
+def parse_inputs(cell):
+    cleaned = re.sub(r"[*_`]", "", cell or "").strip()
+    if not cleaned:
+        return []
+    out = []
+    for part in cleaned.split(","):
+        p = part.strip()
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
+def extract_meta(notes):
+    """Extract high-confidence, SteamOS-relevant structured rules and FSR 4 tips from the Wiki Notes column.
+    Deliberately excludes Xbox/Game Pass-only rules, Windows 10 Agility SDK, and Frame Generation (OptiFG/HUDFix)."""
+    meta = {}
+    if not notes:
+        return meta
+    n = re.sub(r"<br\s*/?>", ". ", notes, flags=re.I)
+    n = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", n)
+    n = re.sub(r"[*_`]", "", n)
+    nl = n.lower()
+
+    # 1. Recommended proxy DLL (Linux-specific first, else unconditional non-Xbox rule)
+    lp = _LINUX_PROXY_RE.search(nl)
+    if lp:
+        meta["proxy"] = lp.group(1).lower() + ".dll"
+        meta["proxy_linux"] = True
+    else:
+        for sent in re.split(r"\.\s+|[!;\n]+", n):
+            sl = sent.lower()
+            if _XBOX_RE.search(sl) or " or " in sl:
+                continue
+            if _GENERAL_PROXY_VERB_RE.search(sl):
+                m = _PROXY_DLL_RE.search(sl)
+                if m:
+                    dll = m.group(1).lower() + ".dll"
+                    if dll != "dxgi.dll":
+                        meta["proxy"] = dll
+                        break
+
+    # 2. High-confidence OptiScaler.ini stability / performance fixes (verified against official OptiScaler.ini)
+    ini = []
+    if re.search(r"\b(?:set\s+dxgi\s*=\s*false|recommended\s+to\s+disable\s+spoofing)\b", nl) and "dxgi=true" not in nl:
+        ini.append(["Spoofing", "Dxgi", "false"])
+    if re.search(r"\bfsr4\s+requires\s+autoexposure\s+on\b", nl):
+        ini.append(["InitFlags", "AutoExposure", "true"])
+    if re.search(r"\bfsr2pattern\s*=\s*true\b", nl):
+        ini.append(["Inputs", "Fsr2Pattern", "true"])
+    if re.search(r"\benablefsr3inputs\s*=\s*false\b", nl):
+        ini.append(["Inputs", "EnableFsr3Inputs", "false"])
+    if re.search(r"\busentdllhooks\s*=\s*false\b", nl):
+        ini.append(["Hooks", "UseNtdllHooks", "false"])
+    if re.search(r"\bcolorresourcebarrier\s*=\s*4\b", nl):
+        ini.append(["Hotfix", "ColorResourceBarrier", "4"])
+    if ini:
+        meta["ini"] = ini
+
+    # 3. REFramework requirement (Capcom RE Engine games)
+    if re.search(r"\brequires\s+reframework\b", nl):
+        meta["reframework"] = True
+
+    # 4. DX12 recommendation (critical on SteamOS RADV where DX11->DX12 interop drops performance / shimmers)
+    if "linux requires dx12" in nl:
+        meta["dx12"] = "linux_required"
+    elif not re.search(
+        r"dx12\s+can(?:'t|not)\s+be\s+forced|forcing\s+dx12[^.]*crash|"
+        r"dx12\s+can\s+be\s+forced\s+but\s+is\s+unstable|random(?:ly)?\s+crash",
+        nl,
+    ):
+        if re.search(r"-force-d3d12|\bforce-d3d12\b", nl):
+            meta["dx12"] = "-force-d3d12"
+        elif re.search(r"(?:^|[\s(])-dx12\b", nl):
+            meta["dx12"] = "-dx12"
+        elif re.search(r"\b(?:use|run\s+(?:in\s+)?|launch\s+with)\s+dx12\b", nl):
+            idx = nl.find("dx12")
+            if idx < 0 or "dx11" not in nl[max(0, idx - 25):idx]:
+                meta["dx12"] = "settings"
+
+    # 5. FSR 4 Non-Linear Color Space hint (flickering / black screen / ghosting fix)
+    if re.search(r"non-?linear", nl) and ("fsr4" in nl or "fsr 4" in nl or "flicker" in nl or "flash" in nl):
+        if "pq" in nl and "srgb" not in nl:
+            meta["fsr4_nl"] = "pq"
+        elif "srgb" in nl:
+            meta["fsr4_nl"] = "srgb"
+        else:
+            meta["fsr4_nl"] = "auto"
+
+    # 6. Unreal Engine DX11 dilated motion vector shimmer note
+    if "fsr4-shimmering-on-ue-dx11" in notes.lower() or "ue dx11 note" in nl:
+        meta["ue_dx11"] = True
+
+    # 7. Offline / anti-cheat / online-risk guidance
+    if re.search(r"\boffline\s+mode\b", nl):
+        meta["online"] = "offline"
+    elif re.search(r"\b(?:disable\s+eac|eac\s+is\s+disabled|disabling\s+battleye|eac\s+bypass)\b", nl):
+        meta["online"] = "disable_ac"
+    elif re.search(r"\bonline\s+game.*(?:own\s+risk|own\s+discretion)\b", nl):
+        meta["online"] = "risk"
+
+    # 8. Linux-specific Proton requirement note
+    if re.search(r"for\s+linux[^.]*proton\s+11", nl):
+        meta["linux_proton"] = "Proton 11+"
+
+    return meta
+
+
+def parse_wiki_markdown(md_text, date_str=""):
+    """Parse OptiScaler Compatibility-List.md into a validated schema v2 compat.json dictionary."""
+    if not isinstance(md_text, str) or "Compatibility" not in md_text:
+        raise ValueError("Compatibility-List markdown appears invalid or truncated")
+    main_section = md_text.split("## Upscaler mods support")[0]
+    games = []
+    seen = {}
+    for line in main_section.splitlines():
+        if "|" not in line:
+            continue
+        raw = line.strip()
+        if raw.startswith("|"):
+            raw = raw[1:]
+        if raw.endswith("|"):
+            raw = raw[:-1]
+        parts = [p.strip() for p in raw.split("|")]
+        if len(parts) < 4:
+            continue
+        name_raw, status_raw, inputs_raw, op_raw = parts[:4]
+        notes_raw = parts[4] if len(parts) > 4 else ""
+        if name_raw in ("Game", "GAME NAME") or set(name_raw) <= {"-", " ", ":"}:
+            continue
+        if status_raw not in ("✅", "❌", "➖"):
+            continue
+        name = strip_md_link(name_raw)
+        if not name:
+            continue
+        inputs = parse_inputs(inputs_raw)
+        optipatcher = bool(op_raw.strip())
+        nl = notes_raw.lower()
+        if status_raw == "✅":
+            status = "working"
+        elif status_raw == "❌":
+            status = "not_working"
+        else:
+            # Linux-aware interpretation of partial (➖) rows (e.g. Wolfenstein: Youngblood works on Linux;
+            # Minecraft RTX is UWP Windows-only and incompatible with Linux)
+            if "linux: ✅" in nl or "linux:✅" in nl:
+                status = "working"
+            elif "incompatible with linux" in nl:
+                status = "not_working"
+            else:
+                status = "partial"
+        meta = extract_meta(notes_raw) if status != "not_working" else {}
+        row = [name, status, inputs, optipatcher, meta] if meta else [name, status, inputs, optipatcher]
+        if name in seen:
+            # Keep the richer entry if the wiki lists a duplicate row
+            idx = seen[name]
+            if len(row) > len(games[idx]) or (len(inputs) > len(games[idx][2])):
+                games[idx] = row
+            continue
+        seen[name] = len(games)
+        games.append(row)
+
+    if len(games) < MIN_GAMES:
+        raise ValueError(f"Parsed only {len(games)} games from Compatibility-List (expected >= {MIN_GAMES})")
+
+    day = date_str or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    return {
+        "schema": SCHEMA_VERSION,
+        "source": WIKI_SOURCE_URL,
+        "date": day,
+        "games": games,
+    }
+
+
+def canonical_games_sha256(games):
+    payload = json.dumps(games, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def load_compat_file(path):
+    """Read and validate a compat.json file. Returns dict or None."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or not isinstance(data.get("games"), list):
+            return None
+        if len(data["games"]) < MIN_GAMES:
+            return None
+        return data
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def pick_best_compat_path(bundled_path, data_dir=None):
+    """Choose between the plugin's bundled compat.json and a manually-updated runtime copy in data_dir.
+    Always prefers a newer plugin-bundled schema/date after plugin upgrades."""
+    if not data_dir:
+        return bundled_path
+    user_path = os.path.join(data_dir, "compat.json")
+    user_data = load_compat_file(user_path)
+    if not user_data:
+        return bundled_path
+    bundled_data = load_compat_file(bundled_path)
+    if not bundled_data:
+        return user_path
+    u_schema = int(user_data.get("schema", 1) or 1)
+    b_schema = int(bundled_data.get("schema", 1) or 1)
+    if u_schema < b_schema:
+        return bundled_path
+    if u_schema > b_schema:
+        return user_path
+    u_date = str(user_data.get("date") or "")
+    b_date = str(bundled_data.get("date") or "")
+    if u_date > b_date:
+        return user_path
+    if u_date == b_date and canonical_games_sha256(user_data["games"]) != canonical_games_sha256(bundled_data["games"]):
+        return user_path
+    return bundled_path
+
+
+def compat_info(path):
+    """Summary metadata for UI display: {date, count, schema, rules_count}."""
+    data = load_compat_file(path)
+    if not data:
+        return {"date": "", "count": 0, "schema": 0, "rules_count": 0}
+    games = data.get("games", [])
+    rules_count = sum(1 for g in games if isinstance(g, list) and len(g) >= 5 and isinstance(g[4], dict) and g[4])
+    return {
+        "date": str(data.get("date") or ""),
+        "count": len(games),
+        "schema": int(data.get("schema", 1) or 1),
+        "rules_count": rules_count,
+    }
+
+
+def format_meta_tips(meta, skip_ini_note=False, skip_proxy_note=False):
+    """Render structured SteamOS/FSR 4 metadata into concise bilingual tip sentences."""
+    if not isinstance(meta, dict) or not meta:
+        return []
+    parts = []
+    # Auto-applied proxy / INI confirmation
+    proxy = meta.get("proxy")
+    if proxy and not skip_proxy_note and proxy in PROXY_VALID and proxy != "dxgi.dll":
+        if meta.get("proxy_linux"):
+            parts.append(sml_i18n.tr(
+                f"已按 Linux 社区兼容库优先选用代理 {proxy}。",
+                f"Auto-selected Linux-recommended proxy {proxy}.",
+            ))
+        else:
+            parts.append(sml_i18n.tr(
+                f"已按社区兼容库优先选用代理 {proxy}。",
+                f"Auto-selected community-recommended proxy {proxy}.",
+            ))
+    ini = meta.get("ini")
+    if ini and not skip_ini_note:
+        summary = "、".join(f"{k}={v}" for _, k, v in ini) if not sml_i18n.is_en() else ", ".join(f"{k}={v}" for _, k, v in ini)
+        parts.append(sml_i18n.tr(
+            f"已自动写入社区推荐稳定项（{summary}）。",
+            f"Auto-applied community stability setting(s): {summary}.",
+        ))
+    # DX12 guidance (critical on SteamOS RADV)
+    dx12 = meta.get("dx12")
+    if dx12 == "linux_required":
+        parts.append(sml_i18n.tr(
+            "SteamOS 下必须在游戏启动选项中添加 -dx12，否则开场画面可能闪退。",
+            "SteamOS requires -dx12 in Steam launch options to prevent intro-screen crashes.",
+        ))
+    elif dx12 in ("-dx12", "-force-d3d12"):
+        parts.append(sml_i18n.tr(
+            f"建议在 Steam 启动选项添加 {dx12}（SteamOS 下 DX11 互操作易掉帧或闪烁）。",
+            f"Tip: add {dx12} to Steam launch options (DX11 interop can drop FPS or shimmer on SteamOS).",
+        ))
+    elif dx12 == "settings":
+        parts.append(sml_i18n.tr(
+            "建议在游戏画面设置中选择 DirectX 12 模式以获得最佳 FSR 4 性能。",
+            "Tip: select DirectX 12 in graphics settings for best FSR 4 performance.",
+        ))
+    # FSR 4 Non-Linear Color Space hint
+    nl = meta.get("fsr4_nl")
+    if nl == "srgb":
+        parts.append(sml_i18n.tr(
+            "若 FSR 4 出现闪屏、黑屏或鬼影，可在 OptiScaler.ini 的 [FSR] 开启 FsrNonLinearSRGB=true（或在菜单勾选 Non-Linear sRGB）。",
+            "If FSR 4 flickers or flashes, set FsrNonLinearSRGB=true under [FSR] in OptiScaler.ini (or enable Non-Linear sRGB in the menu).",
+        ))
+    elif nl == "pq":
+        parts.append(sml_i18n.tr(
+            "若 FSR 4 画面闪烁或暗部异常，可在 OptiScaler.ini 的 [FSR] 开启 FsrNonLinearPQ=true（或在菜单勾选 Non-Linear PQ）。",
+            "If FSR 4 flickers or shows artifacts, set FsrNonLinearPQ=true under [FSR] in OptiScaler.ini (or enable Non-Linear PQ in the menu).",
+        ))
+    elif nl == "auto":
+        parts.append(sml_i18n.tr(
+            "若 FSR 4 出现闪屏或黑屏，可在 OptiScaler.ini 的 [FSR] 开启 FsrNonLinearColorSpace=true。",
+            "If FSR 4 flickers or black-screens, set FsrNonLinearColorSpace=true under [FSR] in OptiScaler.ini.",
+        ))
+    # Unreal Engine DX11 shimmer note
+    if meta.get("ue_dx11"):
+        parts.append(sml_i18n.tr(
+            "若在 DX11 模式下画面闪烁，可在游戏 Engine.ini 添加 r.NGX.DLSS.DilateMotionVectors=0。",
+            "If DX11 mode shimmers, add r.NGX.DLSS.DilateMotionVectors=0 to Engine.ini.",
+        ))
+    # Linux Proton requirement
+    if meta.get("linux_proton"):
+        parts.append(sml_i18n.tr(
+            "SteamOS 下建议使用最新 Proton Experimental（或 Proton 11+）以支持 Vulkan 桥接 FSR 4。",
+            "On SteamOS, use the latest Proton Experimental (or Proton 11+) for Vulkan-to-DX12 FSR 4.",
+        ))
+    # Online / anti-cheat warnings
+    online = meta.get("online")
+    if online == "offline":
+        parts.append(sml_i18n.tr(
+            "注意：仅限离线模式使用，联机可能触发反作弊。",
+            "Note: offline mode only; online play may trigger anti-cheat.",
+        ))
+    elif online == "disable_ac":
+        parts.append(sml_i18n.tr(
+            "注意：需先关闭反作弊（EAC / BattlEye）才可加载 OptiScaler。",
+            "Note: disable anti-cheat (EAC / BattlEye) first before loading OptiScaler.",
+        ))
+    elif online == "risk":
+        parts.append(sml_i18n.tr(
+            "警告：此为在线网游，注入 OptiScaler 存在封号风险，请谨慎使用。",
+            "Warning: online game—using OptiScaler carries ban risk; use at your own discretion.",
+        ))
+    return parts

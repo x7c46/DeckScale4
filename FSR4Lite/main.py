@@ -29,6 +29,7 @@ import dk_rpc  # noqa: E402
 import dk_update  # noqa: E402
 import fsr4_games  # noqa: E402  (Steam library and shortcut parsing)
 import sml_assets  # noqa: E402
+import sml_compat  # noqa: E402
 import sml_i18n  # noqa: E402
 import sml_native_vk  # noqa: E402  (native Linux Vulkan FSR 4.1.2 via fsr4up-vk)
 import sml_opti  # noqa: E402
@@ -264,6 +265,9 @@ class Plugin:
                 logger=decky.logger,
             )
             os.makedirs(_data_dir(), exist_ok=True)
+            sml_opti.set_compat_path(
+                sml_compat.pick_best_compat_path(sml_opti.BUNDLED_COMPAT_PATH, _data_dir())
+            )
             saved = await asyncio.to_thread(_read, self.settings_path, {})
             self.settings = {k: saved[k] if (isinstance(saved.get(k), bool) and isinstance(v, bool)) or
                              saved.get(k) in CHOICES.get(k, ()) else v for k, v in DEFAULT_SETTINGS.items()}
@@ -424,6 +428,7 @@ class Plugin:
         data = _data_dir()
         build = await asyncio.to_thread(sml_assets.current, data)
         op_tag = await asyncio.to_thread(sml_assets.optipatcher_build, data)
+        cinfo = sml_opti.compat_info()
         native_ready = sml_native_vk.source_ready(NATIVE_VK_SO)
         return {
             "version": VERSION, "variant": self.variant, "lang": sml_i18n.get_lang(),
@@ -434,6 +439,9 @@ class Plugin:
             "linux": list(self.linux), "linux_note": sml_opti.linux_build_text(),
             "optiscaler": sml_assets.label(build or sml_assets.OPTISCALER["name"]),
             "optipatcher": op_tag or sml_assets.OPTIPATCHER["tag"],
+            "compat_count": cinfo["count"],
+            "compat_date": cinfo["date"],
+            "compat_rules": cinfo["rules_count"],
         }
 
     # ---- local build record & file repair (no network updates) ----
@@ -585,7 +593,8 @@ class Plugin:
             fixed = await asyncio.to_thread(
                 sml_opti.repair, entry["exe_dir"], sml_assets.package_dir(data), sml_assets.fsr4_paths(data),
                 self._settings_for_ini(entry.get("height"), appid), sml_assets.reframework_path(data),
-                sml_assets.optipatcher_path(data), game.get("upscalers") if game else None)
+                sml_assets.optipatcher_path(data), game.get("upscalers") if game else None,
+                game.get("name", "") if game else "")
         except OSError as e:
             decky.logger.warning(f"repair failed in {entry['exe_dir']} ({dk_fs.shown(e)})")
             return False
@@ -727,8 +736,11 @@ class Plugin:
         """Every set-up game's OptiScaler.ini brought up to this version's settings (OptiDllPath, 2.2.9)."""
         for key, entry in list(self.registry.items()):
             if _is_opti_entry(entry):
+                appid = int(key) if key.isdigit() else None
+                gname = (self._game(appid) or {}).get("name", "") if appid is not None else ""
                 try:
-                    sml_opti.apply_settings(entry["exe_dir"], self._settings_for_ini(entry.get("height"), key))
+                    sml_opti.apply_settings(entry["exe_dir"], self._settings_for_ini(entry.get("height"), key),
+                                            game_name=gname or None)
                 except OSError as e:
                     decky.logger.warning(f"settings not refreshed in {entry['exe_dir']} ({dk_fs.shown(e)})")
 
@@ -765,7 +777,8 @@ class Plugin:
             manifest = await asyncio.to_thread(
                 sml_opti.install, game["exe_dir"], game["exe_name"], sml_assets.package_dir(_data_dir()),
                 sml_assets.fsr4_paths(_data_dir()), self._settings_for_ini(appid=appid), proxy, game["upscalers"], None,
-                ref if entry.get("reframework") and os.path.isfile(ref) else None, **self._builds())
+                ref if entry.get("reframework") and os.path.isfile(ref) else None, **self._builds(),
+                game_name=game["name"])
         except sml_opti.InstallError as e:
             await asyncio.to_thread(self._save_registry)
             return {"managed": True, "verdict": "none", "detail": str(e), "launch_options": restored}
@@ -896,7 +909,8 @@ class Plugin:
                 manifest = await asyncio.to_thread(
                     sml_opti.install, game["exe_dir"], game["exe_name"], sml_assets.package_dir(data),
                     sml_assets.fsr4_paths(data), self._settings_for_ini(appid=appid), entry.get("next_proxy"),
-                    game["upscalers"], self.loaders.get(game["exe_name"].lower()), reframework, **self._builds())
+                    game["upscalers"], self.loaders.get(game["exe_name"].lower()), reframework, **self._builds(),
+                    game_name=game["name"])
             except sml_opti.InstallError as e:
                 return dk_rpc.fail(str(e), await self._state())
             if optipatcher_asi and optipatcher_tag:
@@ -993,8 +1007,10 @@ class Plugin:
             elif key not in NOT_INI:
                 for k, entry in self.registry.items():
                     if _is_opti_entry(entry):
+                        aid = int(k) if k.isdigit() else None
+                        gname = (self._game(aid) or {}).get("name", "") if aid is not None else ""
                         await asyncio.to_thread(sml_opti.apply_settings, entry["exe_dir"],
-                                                self._settings_for_ini(entry.get("height"), k))
+                                                self._settings_for_ini(entry.get("height"), k), gname or None)
         return dk_rpc.ok(await self._state())
 
     @rpc
@@ -1017,7 +1033,8 @@ class Plugin:
             if _is_opti_entry(entry):
                 try:
                     await asyncio.to_thread(sml_opti.apply_settings, entry["exe_dir"],
-                                            self._settings_for_ini(entry.get("height"), key))
+                                            self._settings_for_ini(entry.get("height"), key),
+                                            (game or {}).get("name", "") or None)
                 except OSError as e:
                     return dk_rpc.fail(f"无法修改游戏设置（{dk_fs.shown(e)}）。",
                                        await self._state())
@@ -1230,7 +1247,8 @@ class Plugin:
             height = sml_opti.display_height(log) if log else None
             if height and height != entry.get("height"):
                 entry["height"] = height  # the overlay is sized for what the game really draws at
-                await asyncio.to_thread(sml_opti.apply_settings, exe_dir, self._settings_for_ini(height, appid))
+                await asyncio.to_thread(sml_opti.apply_settings, exe_dir, self._settings_for_ini(height, appid),
+                                        (game or {}).get("name", "") or None)
             result = {"managed": True, "verdict": verdict, "detail": detail}
             if options_ok:
                 off = await self._quick_exit(appid, entry, verdict, fresh, started, opts, game)
@@ -1256,7 +1274,7 @@ class Plugin:
             if verdict == "none" and started and options_ok:
                 ref = sml_assets.reframework_path(_data_dir()) if entry.get("reframework") else None
                 nxt = game and sml_opti.pick_proxy(exe_dir, game["exe_name"], entry.get("tried", []) +
-                                                   [entry["proxy"]])
+                                                   [entry["proxy"]], game_name=game["name"])
                 if nxt:
                     restored = await self._disable(appid, opts, keep_retry=True)
                     self.registry[key]["next_proxy"] = nxt
@@ -1264,7 +1282,8 @@ class Plugin:
                         manifest = await asyncio.to_thread(
                             sml_opti.install, exe_dir, game["exe_name"], sml_assets.package_dir(_data_dir()),
                             sml_assets.fsr4_paths(_data_dir()), self._settings_for_ini(appid=appid), nxt,
-                            game["upscalers"], None, ref if ref and os.path.isfile(ref) else None, **self._builds())
+                            game["upscalers"], None, ref if ref and os.path.isfile(ref) else None, **self._builds(),
+                            game_name=game["name"])
                     except sml_opti.InstallError as e:
                         await asyncio.to_thread(self._save_registry)
                         return dk_rpc.ok(managed=True, verdict="none", detail=str(e), launch_options=restored)
@@ -1534,8 +1553,8 @@ class Plugin:
 
     @rpc
     async def update_components(self) -> dict:
-        """Manually check and update OptiScaler + OptiPatcher local caches, auto-clean historical caches,
-        and sync updated binaries (removing orphaned old package files) into installed non-running games."""
+        """Manually check and update OptiScaler + OptiPatcher + Compatibility List local caches, auto-clean historical
+        caches, and sync updated binaries/rules (removing orphaned old package files) into installed non-running games."""
         if self._updating_components:
             return dk_rpc.fail(_tr("组件正在更新中，请稍候。", "Components are already updating."), await self._state())
         self._updating_components = True
@@ -1551,10 +1570,29 @@ class Plugin:
                           "freed_bytes": 0, "cleaned": 0}
                 decky.logger.warning(f"manual OptiPatcher update skipped ({e})")
 
+            compat_err = ""
+            try:
+                compat_res = await asyncio.to_thread(
+                    sml_assets.manual_update_compat, data, sml_opti.BUNDLED_COMPAT_PATH, lambda: self._cancel
+                )
+            except (dk_net.NetError, OSError, RuntimeError, ValueError) as e:
+                compat_err = str(e)
+                cinfo = sml_opti.compat_info()
+                compat_res = {
+                    "updated": False, "count": cinfo["count"], "date": cinfo["date"],
+                    "rules_count": cinfo["rules_count"], "added": 0, "path": sml_opti.active_compat_path(),
+                    "freed_bytes": 0, "cleaned": 0,
+                }
+                decky.logger.warning(f"manual compat list update skipped ({e})")
+
             synced = 0
             skipped_running = 0
             game_freed = 0
             async with self.lock:
+                if compat_res.get("updated") and compat_res.get("path"):
+                    sml_opti.set_compat_path(compat_res["path"])
+                    for g in self.games:
+                        g.pop("_view_static", None)
                 self.assets_ok = await asyncio.to_thread(sml_assets.ready, data)
                 pkg_dir = sml_assets.package_dir(data)
                 fsr4_files = sml_assets.fsr4_paths(data)
@@ -1576,6 +1614,9 @@ class Plugin:
                         if os.path.basename(game["install_dir"].rstrip("/\\")).lower() in running:
                             skipped_running += 1
                             continue
+                    gname = game.get("name", "") if game else ""
+                    gexe = game.get("exe_name", "") if game else ""
+                    ensure_op = bool(compat_res.get("updated") and gname and sml_opti.needs_optipatcher(gname, gexe))
                     try:
                         changed, freed_g = await asyncio.to_thread(
                             sml_opti.sync_game_components,
@@ -1587,6 +1628,9 @@ class Plugin:
                             op_tag,
                             game.get("upscalers") if game else None,
                             build_name,
+                            gname,
+                            ensure_op,
+                            bool(compat_res.get("updated")),
                         )
                         if changed:
                             synced += 1
@@ -1594,14 +1638,23 @@ class Plugin:
                     except OSError as e:
                         decky.logger.warning(f"sync_game_components failed for {key}: {dk_fs.shown(e)}")
 
-            total_freed = int(opti_res["freed_bytes"]) + int(op_res["freed_bytes"]) + int(game_freed)
-            cleaned_items = int(opti_res["cleaned"]) + int(op_res["cleaned"])
+            total_freed = (int(opti_res["freed_bytes"]) + int(op_res["freed_bytes"]) +
+                           int(compat_res["freed_bytes"]) + int(game_freed))
+            cleaned_items = int(opti_res["cleaned"]) + int(op_res["cleaned"]) + int(compat_res["cleaned"])
             freed_mb = total_freed / (1024 * 1024)
             freed_txt = (f"{freed_mb:.1f} MB" if freed_mb >= 0.1 else f"{total_freed // 1024} KB") if total_freed else ""
+            added_n = int(compat_res.get("added") or 0)
             if sml_i18n.is_en():
+                added_en = f", +{added_n} new" if added_n else ""
+                compat_note = (
+                    f"Compat list: {compat_res['count']} games ({compat_res['date']})"
+                    + (f" (updated{added_en})" if compat_res["updated"]
+                       else (" (skipped)" if compat_err else " (up to date)"))
+                )
                 parts = [
                     f"OptiScaler: {opti_res['label']}" + (" (updated)" if opti_res["updated"] else " (up to date)"),
                     f"OptiPatcher: {op_res['current'] or 'N/A'}" + (" (updated)" if op_res["updated"] else (" (skipped)" if op_err else " (up to date)")),
+                    compat_note,
                 ]
                 if synced:
                     parts.append(f"synced {synced} game(s)")
@@ -1611,9 +1664,16 @@ class Plugin:
                     parts.append(f"cleaned {freed_txt or f'{cleaned_items} old item(s)'} of historical cache")
                 summary = "; ".join(parts) + "."
             else:
+                added_zh = f"，新增 {added_n} 款" if added_n else ""
+                compat_note = (
+                    f"兼容库：{compat_res['count']} 款（{compat_res['date']}）"
+                    + (f"（已更新{added_zh}）" if compat_res["updated"]
+                       else ("（跳过）" if compat_err else "（已是最新）"))
+                )
                 parts = [
                     f"OptiScaler：{opti_res['label']}" + ("（已更新）" if opti_res["updated"] else "（已是最新）"),
                     f"OptiPatcher：{op_res['current'] or '未缓存'}" + ("（已更新）" if op_res["updated"] else ("（跳过）" if op_err else "（已是最新）")),
+                    compat_note,
                 ]
                 if synced:
                     parts.append(f"已同步 {synced} 款游戏")
@@ -1626,6 +1686,7 @@ class Plugin:
                 await self._state(),
                 optiscaler=opti_res,
                 optipatcher=op_res,
+                compat=compat_res,
                 synced=synced,
                 skipped_running=skipped_running,
                 freed_bytes=total_freed,

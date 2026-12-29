@@ -16,6 +16,7 @@ import shutil
 import threading
 import unicodedata
 
+import sml_compat
 import sml_i18n
 
 # ---- what the widget writes into OptiScaler.ini (InstallConfig.Base) ----
@@ -208,6 +209,8 @@ GAME_INI = {
     # the Compatibility List's "Recommended to disable spoofing"; their FSR 3.1 input runs Lite (Steam Machine, 2026-11-08)
     "acblackflag.exe": [("Spoofing", "Dxgi", "false")],
     "acmirage.exe": [("Spoofing", "Dxgi", "false")],
+    # OptiScaler Compatibility List: requires REFramework + Dxgi=false to avoid crashes
+    "monsterhunterwilds.exe": [("Spoofing", "Dxgi", "false")],
 }
 # Capcom RE Engine games where OptiScaler needs REFramework (hooks the engine early, past Capcom's integrity checks):
 # the "Requires REFramework" rows of OptiScaler's community Compatibility List
@@ -707,38 +710,91 @@ def find_name(names, game_name, exe_name=None):
     return name if number in re.findall(r"\d+", os.path.splitext(exe_name)[0]) else None
 
 
-def needs_reframework(game_name, exe_name):
-    """The widget's CompatList.NeedsREFramework over the pinned REFramework games, or the exe rule."""
-    return (exe_name or "").lower() in REFRAMEWORK_EXES or find_name(REFRAMEWORK_GAMES, game_name, exe_name) is not None
+def needs_reframework(game_name, exe_name, path=None):
+    """The widget's CompatList.NeedsREFramework over the pinned REFramework games, the exe rule, and compat.json."""
+    if (exe_name or "").lower() in REFRAMEWORK_EXES or find_name(REFRAMEWORK_GAMES, game_name, exe_name) is not None:
+        return True
+    return bool(compat_meta(game_name, exe_name, path).get("reframework"))
 
 
-# ---- OptiScaler's community Compatibility List: the snapshot in compat.json (scripts/compat.py, each release) ----
+# ---- OptiScaler's community Compatibility List: compat.json (bundled + optional manual runtime update) ----
 
-COMPAT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "compat.json")
+BUNDLED_COMPAT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "compat.json")
+COMPAT_PATH = BUNDLED_COMPAT_PATH
+_ACTIVE_COMPAT_PATH = None
 
 
-@functools.lru_cache(maxsize=1)
-def _compat(path=COMPAT_PATH):
-    """{list name: (status, inputs, optipatcher)} and the names as a tuple; empty when the file is missing or
-    unreadable. Rows are [name, status, inputs] or, since 2.2.25, [name, status, inputs, optipatcher]."""
+def active_compat_path():
+    return _ACTIVE_COMPAT_PATH or COMPAT_PATH
+
+
+def set_compat_path(path=None):
+    """Switch active compat.json path (e.g. runtime-updated copy in data_dir) and flush the lookup cache."""
+    global _ACTIVE_COMPAT_PATH
+    _ACTIVE_COMPAT_PATH = path or None
+    _compat_load.cache_clear()
+
+
+def compat_info(path=None):
+    return sml_compat.compat_info(path or active_compat_path())
+
+
+@functools.lru_cache(maxsize=4)
+def _compat_load(path):
+    """{list name: (status, inputs, optipatcher, meta)} and the names as a tuple; empty when unreadable.
+    Supports legacy 3/4-element rows and schema v2 5-element rows ([name, status, inputs, optipatcher, meta])."""
     try:
         with open(path, encoding="utf-8") as f:
             games = json.load(f).get("games", [])
-        table = {g[0]: (g[1], tuple(g[2]), len(g) > 3 and g[3] is True) for g in games
-                 if isinstance(g, list) and len(g) in (3, 4) and isinstance(g[0], str) and isinstance(g[2], list)}
+        table = {}
+        for g in games:
+            if not (isinstance(g, list) and len(g) >= 3 and isinstance(g[0], str) and isinstance(g[2], list)):
+                continue
+            op = len(g) > 3 and g[3] is True
+            meta = g[4] if len(g) > 4 and isinstance(g[4], dict) else {}
+            table[g[0]] = (g[1], tuple(g[2]), op, meta)
     except (OSError, ValueError, AttributeError, TypeError):
         table = {}
     return table, tuple(table)
 
 
-def compat_text(game_name, exe_name, path=COMPAT_PATH):
+def _compat(path=None):
+    return _compat_load(path or active_compat_path())
+
+
+def compat_meta(game_name, exe_name=None, path=None):
+    """Structured SteamOS/FSR 4 rules dict from compat.json for one game, or {}."""
+    table, names = _compat(path)
+    name = find_name(names, game_name, exe_name) if names else None
+    return table[name][3] if name else {}
+
+
+def compat_proxy(game_name, exe_name=None, path=None):
+    """Linux/community-recommended proxy DLL name from compat.json, or None."""
+    proxy = compat_meta(game_name, exe_name, path).get("proxy")
+    return proxy if proxy in PROXY_NAMES else None
+
+
+def compat_ini(game_name, exe_name=None, path=None):
+    """Validated [(section, key, value), ...] INI overrides from compat.json for this game."""
+    raw = compat_meta(game_name, exe_name, path).get("ini")
+    if not isinstance(raw, list):
+        return []
+    out = []
+    for item in raw:
+        if isinstance(item, (list, tuple)) and len(item) == 3 and all(isinstance(x, str) and x for x in item):
+            out.append((item[0], item[1], item[2]))
+    return out
+
+
+def compat_text(game_name, exe_name, path=None):
     """The widget's card line from the Compatibility List: a warning for "not working" or "mixed", else the upscaler
     inputs the community found working; "" for a game the list doesn't have."""
     table, names = _compat(path)
     name = find_name(names, game_name, exe_name) if names else None
     if not name:
         return ""
-    state, inputs, _optipatcher = table[name]
+    state, inputs, _optipatcher, _meta = table[name]
     if state == "not_working":
         return sml_i18n.tr("OptiScaler 社区反馈：此游戏目前无法运行。", "OptiScaler community list: reported as not working.")
     if state == "mixed":
@@ -776,7 +832,7 @@ def tested_text(game_name, exe_name=None):
     )
 
 
-def needs_optipatcher(game_name, exe_name, path=COMPAT_PATH):
+def needs_optipatcher(game_name, exe_name, path=None):
     """The Compatibility List marks this game as OptiPatcher-supported (the widget's CompatEntry.OptiPatcher)."""
     table, names = _compat(path)
     name = find_name(names, game_name, exe_name) if names else None
@@ -801,9 +857,9 @@ def ubisoft_connect(exe_dir):
         return False
 
 
-def tips(exe_name, upscalers, game_name="", ubisoft=False, hdr=""):
-    """The widget's game card lines: no upscaler files, REFramework, and the game's own rule, plus an HDR mod in the
-    same game (hdr: "reshade" or "specialk", from hdr_tool)."""
+def tips(exe_name, upscalers, game_name="", ubisoft=False, hdr="", path=None):
+    """The widget's game card lines: no upscaler files, REFramework, OptiPatcher, SteamOS/FSR 4 compat hints, and
+    the game's own rule, plus an HDR mod in the same game (hdr: "reshade" or "specialk", from hdr_tool)."""
     en = sml_i18n.is_en()
     parts = []
     if hdr == "specialk":
@@ -812,18 +868,26 @@ def tips(exe_name, upscalers, game_name="", ubisoft=False, hdr=""):
         parts.append(RESHADE_TIP_EN if en else RESHADE_TIP)
     if not upscalers:
         parts.append(NO_UPSCALER_TIP_EN if en else NO_UPSCALER_TIP)
-    if needs_reframework(game_name, exe_name):
+    if needs_reframework(game_name, exe_name, path):
         parts.append(REFRAMEWORK_TIP_EN if en else REFRAMEWORK_TIP)
-    if needs_optipatcher(game_name, exe_name):
+    if needs_optipatcher(game_name, exe_name, path):
         others = [u for u in ("FSR", "XeSS") if any(x.startswith(u) for x in upscalers or [])]
         if others:
             tpl = OPTIPATCHER_EXTRA_TIP_EN if en else OPTIPATCHER_EXTRA_TIP
             parts.append(tpl.format(pick=" or ".join(others)))
         else:
             parts.append(OPTIPATCHER_TIP_EN if en else OPTIPATCHER_TIP)
-    gtip = (GAME_TIPS_EN if en else GAME_TIPS).get((exe_name or "").lower())
+    exe_low = (exe_name or "").lower()
+    gtip = (GAME_TIPS_EN if en else GAME_TIPS).get(exe_low)
     if gtip:
         parts.append(gtip)
+    meta = compat_meta(game_name, exe_name, path)
+    if meta:
+        parts.extend(sml_compat.format_meta_tips(
+            meta,
+            skip_ini_note=exe_low in GAME_TIPS,
+            skip_proxy_note=exe_low in LOADER_RULES,
+        ))
     if ubisoft:
         parts.append(UBISOFT_TIP_EN if en else UBISOFT_TIP)
     return " ".join(parts)
@@ -899,16 +963,19 @@ def game_inputs(exe_dir, exe_name, upscalers):
     return []
 
 
-def pick_proxy(exe_dir, exe_name, tried=(), remembered=None):
+def pick_proxy(exe_dir, exe_name, tried=(), remembered=None, game_name=""):
     """The loader name for this game, the first free in the folder and not tried yet (the widget's PickProxyName):
-    the game's rule, then the name that worked last time it was set up (LoaderMemory), then the usual order. When a
-    name was already skipped, names the exe imports go first: Windows loads those from the game folder at startup,
-    before anything can skip them (the widget's OrderForExe)."""
+    the SteamOS rule (LOADER_RULES), then the name that worked last time (LoaderMemory), then the Linux/community
+    recommendation from compat.json, then the usual order. When a name was already skipped, names the exe imports go
+    first: Windows loads those from the game folder at startup, before anything can skip them (OrderForExe)."""
     order = list(PROXY_NAMES)
     if tried and exe_name:
         imports = exe_imports(os.path.join(exe_dir, exe_name))
         order = [n for n in order if n in imports] + [n for n in order if n not in imports]
-    first = [n for n in (LOADER_RULES.get((exe_name or "").lower()), remembered) if n in PROXY_NAMES]
+    c_proxy = compat_proxy(game_name, exe_name) if game_name else None
+    first = list(dict.fromkeys(
+        n for n in (LOADER_RULES.get((exe_name or "").lower()), remembered, c_proxy) if n in PROXY_NAMES
+    ))
     for name in first + [n for n in order if n not in first]:
         if name in tried:
             continue
@@ -962,7 +1029,7 @@ class InstallError(Exception):
 
 
 def install(exe_dir, exe_name, package_dir, fsr4_files, settings, proxy=None, upscalers=None, remembered=None,
-            reframework=None, build="", ref_build=""):
+            reframework=None, build="", ref_build="", game_name=""):
     """Copies OptiScaler (OptiScaler.dll under the proxy name), the FSR 4 files into its subfolder and the settings,
     plus the game's input settings when its upscalers are given (game_inputs), and REFramework's dinput8.dll when its
     path is given (the widget's AddREFramework; a dinput8.dll the game already has is left alone).
@@ -979,12 +1046,14 @@ def install(exe_dir, exe_name, package_dir, fsr4_files, settings, proxy=None, up
     if not proxy and reshade_from and reshade_from.lower() in PROXY_NAMES \
             and not LOADER_RULES.get((exe_name or "").lower()):
         proxy = reshade_from.lower()  # the name the launch options already load
-    proxy = proxy or pick_proxy(exe_dir, exe_name, remembered=remembered)
+    proxy = proxy or pick_proxy(exe_dir, exe_name, remembered=remembered, game_name=game_name)
     if not proxy:
         raise InstallError("Every name OptiScaler can load under is already taken in this game's folder.")
     meta = os.path.join(exe_dir, META)
     manifest = {"proxy": proxy, "created": [], "backups": [], "exe_name": exe_name, "opti_build": build,
                 "reshade": reshade}
+    if game_name:
+        manifest["game_name"] = game_name
     plan = []
     for dirpath, _dirs, files in os.walk(package_dir):
         for f in files:
@@ -1020,7 +1089,7 @@ def install(exe_dir, exe_name, package_dir, fsr4_files, settings, proxy=None, up
         ini = os.path.join(exe_dir, "OptiScaler.ini")
         if "OptiScaler.ini" not in manifest["created"]:
             manifest["created"].append("OptiScaler.ini")
-        set_ini(ini, ini_settings(**settings, font_known=overlay_font_known(exe_dir)) + game_values(exe_dir, exe_name) + (
+        set_ini(ini, ini_settings(**settings, font_known=overlay_font_known(exe_dir)) + game_values(exe_dir, exe_name, game_name) + (
             game_inputs(exe_dir, exe_name, upscalers) if upscalers is not None else []) + (
             RESHADE_INI if manifest["reshade"] else []))
         if manifest.get("reframework") and REFRAMEWORK_CONFIG not in manifest["reframework_preexisting"]:
@@ -1065,7 +1134,8 @@ def _place(exe_dir, meta, manifest, src, rel):
                 pass
 
 
-def repair(exe_dir, package_dir, fsr4_files, settings, reframework=None, optipatcher=None, upscalers=None):
+def repair(exe_dir, package_dir, fsr4_files, settings, reframework=None, optipatcher=None, upscalers=None,
+           game_name=""):
     """What a game update or Steam's file check undid, put back: each file the setup made that's gone, and the loader
     DLL when Steam put the game's own file of that name back over it (a different size than OptiScaler's). Leaves a
     game whose folder is gone (uninstalled) alone. Returns the files put back."""
@@ -1112,7 +1182,9 @@ def repair(exe_dir, package_dir, fsr4_files, settings, reframework=None, optipat
                 if os.path.isfile(template):
                     shutil.copyfile(template, dst)
                 exe_name = manifest.get("exe_name", "")
-                set_ini(dst, ini_settings(**settings, font_known=overlay_font_known(exe_dir)) + game_values(exe_dir) +
+                gname = game_name or manifest.get("game_name", "")
+                set_ini(dst, ini_settings(**settings, font_known=overlay_font_known(exe_dir)) +
+                        game_values(exe_dir, exe_name, gname) +
                         (game_inputs(exe_dir, exe_name, upscalers) if upscalers is not None else []) +
                         (OPTIPATCHER_INI if manifest.get("optipatcher") else []) +
                         (RESHADE_INI if manifest.get("reshade") else []))
@@ -1182,9 +1254,11 @@ def add_optipatcher(exe_dir, asi, tag):
 
 
 def sync_game_components(exe_dir, package_dir, fsr4_files, settings, optipatcher_asi=None, optipatcher_tag=None,
-                         upscalers=None, build=""):
+                         upscalers=None, build="", game_name="", ensure_optipatcher=False, refresh_ini=False):
     """Update an already-installed game's OptiScaler (and OptiPatcher when used) to the current local cache,
     preserving OptiScaler.ini user settings and backups while removing orphaned files from older OptiScaler builds.
+    When ensure_optipatcher=True (e.g. compat.json newly marks the game), provisions OptiPatcher.asi as well.
+    When refresh_ini=True (e.g. compat.json rules updated), re-applies game_values to OptiScaler.ini.
     Returns (changed: bool, freed_bytes: int)."""
     manifest = load_manifest(exe_dir)
     if not manifest or not manifest.get("proxy") or not os.path.isdir(exe_dir):
@@ -1193,6 +1267,10 @@ def sync_game_components(exe_dir, package_dir, fsr4_files, settings, optipatcher
     meta = os.path.join(exe_dir, META)
     proxy = manifest["proxy"]
     exe_name = manifest.get("exe_name", "")
+    gname = game_name or manifest.get("game_name", "")
+    if gname and manifest.get("game_name") != gname:
+        manifest["game_name"] = gname
+        _save(meta, manifest)
     changed = False
     freed = 0
 
@@ -1251,14 +1329,29 @@ def sync_game_components(exe_dir, package_dir, fsr4_files, settings, optipatcher
         set_ini(
             ini,
             ini_settings(**settings, font_known=overlay_font_known(exe_dir))
-            + game_values(exe_dir, exe_name)
+            + game_values(exe_dir, exe_name, gname)
             + (game_inputs(exe_dir, exe_name, upscalers) if upscalers is not None else [])
             + (RESHADE_INI if manifest.get("reshade") else [])
             + (OPTIPATCHER_INI if manifest.get("optipatcher") else []),
         )
         changed = True
+    elif refresh_ini and os.path.isfile(os.path.join(exe_dir, "OptiScaler.ini")):
+        ini = os.path.join(exe_dir, "OptiScaler.ini")
+        with open(ini, encoding="utf-8-sig", errors="replace") as f:
+            before = f.read()
+        set_ini(
+            ini,
+            ini_settings(**settings, font_known=overlay_font_known(exe_dir))
+            + game_values(exe_dir, exe_name, gname)
+            + (RESHADE_INI if manifest.get("reshade") else [])
+            + (OPTIPATCHER_INI if manifest.get("optipatcher") else []),
+        )
+        with open(ini, encoding="utf-8-sig", errors="replace") as f:
+            after = f.read()
+        if after != before:
+            changed = True
 
-    if optipatcher_asi and optipatcher_tag and manifest.get("optipatcher"):
+    if optipatcher_asi and optipatcher_tag and (manifest.get("optipatcher") or ensure_optipatcher):
         if add_optipatcher(exe_dir, optipatcher_asi, optipatcher_tag):
             changed = True
 
@@ -1386,10 +1479,11 @@ def uninstall(exe_dir, manifest=None):
         raise _cleanup_error(e) from e
 
 
-def apply_settings(exe_dir, settings):
+def apply_settings(exe_dir, settings, game_name=None):
     ini = os.path.join(exe_dir, "OptiScaler.ini")
     if os.path.isfile(ini):
-        set_ini(ini, ini_settings(**settings, font_known=overlay_font_known(exe_dir)) + game_values(exe_dir))
+        set_ini(ini, ini_settings(**settings, font_known=overlay_font_known(exe_dir)) +
+                game_values(exe_dir, game_name=game_name))
 
 
 # ---- launch options ----
@@ -2241,13 +2335,23 @@ def opti_dll_path(exe_dir):
     return "Z:" + path.replace("/", "\\") if path.startswith("/") else path
 
 
-def game_values(exe_dir, exe_name=None):
-    """The settings every set-up game gets for its folder, plus the game's own (GAME_INI). Without exe_name, the one
-    the setup's manifest names."""
+def game_values(exe_dir, exe_name=None, game_name=None):
+    """The settings every set-up game gets for its folder, plus compat.json community INI fixes and SteamOS overrides
+    (GAME_INI). Without exe_name/game_name, falls back to the setup manifest."""
+    manifest = None
+    if exe_name is None or game_name is None:
+        manifest = load_manifest(exe_dir) or {}
     if exe_name is None:
-        exe_name = (load_manifest(exe_dir) or {}).get("exe_name", "")
-    return ([("Libraries", "OptiDllPath", opti_dll_path(exe_dir))] + GAME_INI.get((exe_name or "").lower(), []) +
-            (UBISOFT_INI if ubisoft_connect(exe_dir) else []))
+        exe_name = manifest.get("exe_name", "")
+    if game_name is None:
+        game_name = manifest.get("game_name", "")
+    c_ini = compat_ini(game_name, exe_name) if game_name else []
+    return (
+        [("Libraries", "OptiDllPath", opti_dll_path(exe_dir))]
+        + c_ini
+        + GAME_INI.get((exe_name or "").lower(), [])
+        + (UBISOFT_INI if ubisoft_connect(exe_dir) else [])
+    )
 
 
 MODES = ((1.0, "原生抗锯齿"), (1.5, "质量"), (1.7, "平衡"), (2.0, "性能"), (3.0, "超级性能"))

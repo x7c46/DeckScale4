@@ -147,7 +147,7 @@ export interface Strings {
   moreHeader: string;
   updateComponentsLabel: string;
   updatingComponentsLabel: string;
-  updateComponentsDesc: (opti: string, op: string) => string;
+  updateComponentsDesc: (opti: string, op: string, compatCount?: number, compatDate?: string) => string;
   checkPluginUpdateLabel: string;
   checkingPluginUpdateLabel: string;
   checkPluginUpdateDesc: (v: PluginVariant, ver: string) => string;
@@ -254,6 +254,8 @@ export interface Strings {
   creditRefDesc: string;
   creditOpTitle: string;
   creditOpDesc: (tag: string) => string;
+  creditCompatTitle: string;
+  creditCompatDesc: (count?: number, date?: string, rules?: number) => string;
   creditUpstreamTitle: string;
   creditUpstreamDesc: string;
   creditLicenseTitle: string;
@@ -379,9 +381,10 @@ const ZH: Strings = {
   watermarkLabel: "显示 AMD 水印",
   watermarkDesc: "仅用于截图对比或核验 FSR 4 是否激活。",
   moreHeader: "更多",
-  updateComponentsLabel: "手动更新 OptiScaler 与 OptiPatcher",
-  updatingComponentsLabel: "正在更新组件并清理旧缓存…",
-  updateComponentsDesc: (opti, op) => `仅点击时联网，自动清理历史缓存并同步未运行游戏。当前：${opti} · ${op}`,
+  updateComponentsLabel: "手动更新组件与兼容库",
+  updatingComponentsLabel: "正在更新组件、兼容库并清理缓存…",
+  updateComponentsDesc: (opti, op, compatCount, compatDate) =>
+    `仅点击时联网，同步 OptiScaler、OptiPatcher 与社区兼容库并自动清理旧缓存。当前：${opti} · ${op}${compatCount ? ` · 兼容库 ${compatCount} 款${compatDate ? `（${compatDate}）` : ""}` : ""}`,
   checkPluginUpdateLabel: "手动检查插件更新",
   checkingPluginUpdateLabel: "正在检查 GitHub Release…",
   checkPluginUpdateDesc: (v, ver) => `当前：v${ver}（${v === "full" ? "完整版 Full" : "轻量版 Lite"}，仅匹配同版本更新）`,
@@ -447,7 +450,7 @@ const ZH: Strings = {
   chkOptiFilesBad: "缺少插件文件",
   chkOptiFilesBadDesc: "游戏更新或文件校验可能移除了文件，请点击上方「修复配置」。",
   chkOptiBuildMatch: "当前与本地缓存的 OptiScaler 版本一致。",
-  chkOptiBuildDiff: (cur) => `本地缓存版本为 ${cur}（可在「更多」中点击「手动更新 OptiScaler 与 OptiPatcher」同步）。`,
+  chkOptiBuildDiff: (cur) => `本地缓存版本为 ${cur}（可在「更多」中点击「手动更新组件与兼容库」同步）。`,
   chkLaunchOk: "启动选项已配置",
   chkLaunchOkDesc: "Proton 会自动加载 OptiScaler。",
   chkLaunchBad: "缺少启动选项",
@@ -485,6 +488,9 @@ const ZH: Strings = {
   creditRefDesc: "由 praydog 开发（MIT）。已内置离线版 nightly-01481，仅在 RE 引擎游戏需要时按需启用。",
   creditOpTitle: "OptiPatcher",
   creditOpDesc: (tag) => `由 OptiScaler 团队开发（MIT）。当前：${tag}，用于为部分游戏在 AMD 显卡上解锁 DLSS 选项。`,
+  creditCompatTitle: "OptiScaler 社区兼容库",
+  creditCompatDesc: (count, date, rules) =>
+    `来源：OptiScaler Wiki Compatibility-List。已同步 ${count || 0} 款游戏${date ? `（${date}）` : ""}${rules ? `，含 ${rules} 款 SteamOS / FSR 4 自动规则与避坑提示` : ""}，可在「更多」中手动刷新。`,
   creditUpstreamTitle: "上游项目致谢",
   creditUpstreamDesc: "基于 Steam Machine Life（drew1522/fsr4-lite-steamos）与 Rayekkk（FSR4Injector）开源作品（BSD-3-Clause）衍生改进。",
   creditLicenseTitle: "开源协议与声明",
@@ -609,9 +615,10 @@ const EN: Strings = {
   watermarkLabel: "Show AMD watermark",
   watermarkDesc: "Useful for screenshots or verifying FSR 4 activation.",
   moreHeader: "More",
-  updateComponentsLabel: "Update OptiScaler & OptiPatcher",
-  updatingComponentsLabel: "Updating & cleaning old caches…",
-  updateComponentsDesc: (opti, op) => `On-demand only. Auto-cleans old caches & syncs idle games. Current: ${opti} · ${op}`,
+  updateComponentsLabel: "Update components & compat list",
+  updatingComponentsLabel: "Updating components, compat list & cleaning caches…",
+  updateComponentsDesc: (opti, op, compatCount, compatDate) =>
+    `On-demand only. Syncs OptiScaler, OptiPatcher & Wiki compat list and cleans old caches. Current: ${opti} · ${op}${compatCount ? ` · ${compatCount} games${compatDate ? ` (${compatDate})` : ""}` : ""}`,
   checkPluginUpdateLabel: "Check for plugin update",
   checkingPluginUpdateLabel: "Checking GitHub Releases…",
   checkPluginUpdateDesc: (v, ver) => `Installed: v${ver} (${v === "full" ? "Full" : "Lite"} edition — matches same edition only)`,
@@ -677,7 +684,7 @@ const EN: Strings = {
   chkOptiFilesBad: "Plugin files missing",
   chkOptiFilesBadDesc: "A game update or file verification may have removed them. Click Fix setup above.",
   chkOptiBuildMatch: "Matches your local OptiScaler cache.",
-  chkOptiBuildDiff: (cur) => `Local cache is ${cur}. Use Update OptiScaler & OptiPatcher under More to sync.`,
+  chkOptiBuildDiff: (cur) => `Local cache is ${cur}. Use Update components & compat list under More to sync.`,
   chkLaunchOk: "Launch options configured",
   chkLaunchOkDesc: "Proton will load OptiScaler automatically.",
   chkLaunchBad: "Launch options missing",
@@ -715,6 +722,9 @@ const EN: Strings = {
   creditRefDesc: "By praydog (MIT). Bundled offline nightly-01481, provisioned on demand for RE Engine games.",
   creditOpTitle: "OptiPatcher",
   creditOpDesc: (tag) => `By the OptiScaler team (MIT). Current: ${tag}; exposes DLSS on AMD GPUs where required.`,
+  creditCompatTitle: "OptiScaler Compatibility List",
+  creditCompatDesc: (count, date, rules) =>
+    `Sourced from OptiScaler Wiki (${count || 0} games${date ? `, ${date}` : ""}${rules ? `, ${rules} with SteamOS / FSR 4 auto-rules & tips` : ""}); manually updatable under More.`,
   creditUpstreamTitle: "Upstream Projects",
   creditUpstreamDesc: "Forked from Steam Machine Life (drew1522/fsr4-lite-steamos) & Rayekkk (FSR4Injector), BSD-3-Clause.",
   creditLicenseTitle: "License & Disclaimer",

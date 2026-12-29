@@ -593,6 +593,7 @@ const Content: React.FC = () => {
           {infoRow(L.creditFsr4ModelTitle, L.creditFsr4ModelDesc)}
           {infoRow(L.creditRefTitle, L.creditRefDesc)}
           {infoRow(L.creditOpTitle, L.creditOpDesc(state.optipatcher))}
+          {infoRow(L.creditCompatTitle, L.creditCompatDesc(state.compat_count, state.compat_date, state.compat_rules))}
           {infoRow(L.creditUpstreamTitle, L.creditUpstreamDesc)}
           {infoRow(L.creditLicenseTitle, L.creditLicenseDesc)}
         </DFL.PanelSection>
@@ -1143,7 +1144,7 @@ const Content: React.FC = () => {
         {linkRow(
           updatingComp ? L.updatingComponentsLabel : L.updateComponentsLabel,
           runComponentUpdate,
-          L.updateComponentsDesc(state.optiscaler, state.optipatcher),
+          L.updateComponentsDesc(state.optiscaler, state.optipatcher, state.compat_count, state.compat_date),
           "",
           "more-update-comp",
         )}

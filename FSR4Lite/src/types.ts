@@ -64,6 +64,9 @@ export interface AppState {
   linux_note: string;
   optiscaler: string;
   optipatcher: string;
+  compat_count?: number;
+  compat_date?: string;
+  compat_rules?: number;
 }
 
 export interface LiveStatus {

@@ -21,7 +21,8 @@
 | **Linux 原生 Vulkan 游戏** | 仅支持 Proton Windows `.exe` | **Full 版**内置 `fsr4up-vk` 共享库，支持旷野之息 Savage Wind、时之笛 Longshot、王国之泪 totk-pc-recomp（实验性）等原生重编译项目，兼容 Steam Deck 与 AMD RDNA 2/3/4；另提供 **Lite 轻量版** |
 | **实时状态与分辨率监控** | 开局激活后保持绿灯，不展示实时分辨率 | 句柄级时间线状态机（约 3 秒刷新）：中途关闭超分切琥珀色 **`已关闭超分`**，实时显示当前输入、渲染 → 输出分辨率与档位（含原生抗锯齿识别） |
 | **界面语言与字体** | 纯英文 UI（内嵌 Barlow 字体） | **中英双语切换**（跟随系统 / 简体中文 / English），SteamOS 原生中英字体（`Motiva Sans` + `Noto Sans CJK SC`） |
-| **联网与更新策略** | 后台定时检查插件与组件更新（1h / 6h / 24h） | **零后台定时联网**；改为「更多」页**纯手动触发**（Full/Lite 同规格自更新 + 手动更新 OptiScaler/OptiPatcher 并**自动清理历史缓存与旧版孤立文件**） |
+| **联网与更新策略** | 后台定时检查插件与组件更新（1h / 6h / 24h） | **零后台定时联网**；改为「更多」页**纯手动触发**（Full/Lite 同规格自更新 + 一键手动更新 OptiScaler / OptiPatcher / 社区兼容库并**自动清理历史缓存与旧版孤立文件**） |
+| **社区兼容库利用** | 仅读取超分输入与 OptiPatcher 标记（静态快照） | **结构化规则引擎（`sml_compat.py` + `scripts/sync_compat.py`）**：自动应用 Linux 专属代理 DLL 与防崩 INI（如怪猎荒野 `Dxgi=false`、Avowed `AutoExposure`），并在卡片展示 FSR 4 防闪屏、`-dx12`、离线防封等中英避坑提示，支持插件内手动刷新 |
 | **AMD 文件源** | GitLab + 原作者 Cloudflare R2 备选源 | 仅使用公开 GitLab 源（`db1261/fsr4-files`），全程大小与 SHA-256 校验 |
 | **Steam Deck 专项优化与修复** | 默认 2160p 浮层字号、256 MB 日志上限、默认开启卡死轮询 | 默认 800p 掌机浮层、32 MB 日志上限、卡死捕获默认关闭；新增 GTA 5 增强版故事模式支持、RDR2 Vulkan 诊断与代理锁定、双 DLL `WINEDLLOVERRIDES` 引号修复、`lite_ran()` 与 `sml_watch.py` 缓冲修复，以及 6 项扫描/轮询性能优化 |
 
@@ -39,8 +40,11 @@
 4. **零后台联网 + 纯手动更新与自动清理历史缓存**：
    - 彻底取消后台定时轮询；仅在用户主动点击「更多」里的手动按钮时联网：
      - **手动检查插件更新**：按当前安装规格严格匹配更新（**Full 只更新 Full，Lite 只更新 Lite**），校验 SHA-256 与 ZIP 完整性后保存至 `~/Downloads`；
-     - **手动更新 OptiScaler 与 OptiPatcher**：更新后**自动清理全部旧版本缓存与中断残留临时目录**，自动同步至未运行的已安装游戏（保留各自 `OptiScaler.ini` 锐化/浮层配置并清理旧版孤立文件）。
-5. **SteamOS 专项性能优化与底层修复**：
+     - **手动更新组件与兼容库**：一键更新 OptiScaler、OptiPatcher 与 OptiScaler Wiki 社区兼容库（`compat.json`），更新后**自动清理全部旧版本缓存与中断残留临时目录**，自动同步至未运行的已安装游戏（保留各自 `OptiScaler.ini` 锐化/浮层配置并清理旧版孤立文件）。
+5. **结构化社区兼容规则引擎（681 款游戏 / 161 款专项规则）**：
+   - 自动识别并优先使用 Linux/社区验证代理 DLL（如《龙腾世纪：影障守护者》《狂野之心》`winmm.dll`、《极品飞车：不羁》《魔咒之地》`d3d12.dll`）与防崩 INI（如《怪物猎人：荒野》`Dxgi=false`、《Avowed》`AutoExposure=true`）；
+   - 游戏卡片提供针对 SteamOS 的中英避坑提示：约 42 款游戏的 FSR 4 `Non-Linear sRGB/PQ` 防闪屏提示、75 款游戏的 `-dx12` / `-force-d3d12` 建议（规避 SteamOS RADV DX11 互操作掉帧与闪烁），以及离线/反作弊风险提醒。
+6. **SteamOS 专项性能优化与底层修复**：
    - 修复多 DLL `WINEDLLOVERRIDES` 缺少双引号导致 Linux shell 截断的 Bug；
    - 修复 `lite_ran()` 误判、`sml_watch.py` WebSocket 缓冲、RDR2 Vulkan 诊断与固定代理保护、GTA 5 增强版故事模式 `-nobattleye` 支持；
    - 6 项 I/O 与轮询性能优化：单遍扫描、inode 去重、快速 `stat()` 跳过冗余修复遍历、O(1) 日志状态缓存、32 MB 日志截断护盘、默认 800p 浮层字号。
@@ -80,11 +84,14 @@ npm ci --no-audit --no-fund
 npm run typecheck
 npm run build
 
-# 2. 运行全部后端与前端校验测试
+# 2. （可选）从 OptiScaler Wiki 同步最新社区兼容库
 cd ..
+python scripts/sync_compat.py
+
+# 3. 运行全部后端与前端校验测试
 python -W error scripts/test_all.py
 
-# 3. 打包轻量版 / 完整版（若本地缺少 REFramework.zip 会自动按固定 SHA-256 拉取）
+# 4. 打包轻量版 / 完整版（若本地缺少 REFramework.zip 会自动按固定 SHA-256 拉取）
 python scripts/package_zip.py --variant lite
 python scripts/package_zip.py --variant full   # 需先放入编译好的 FSR4Lite/assets/amd_fidelityfx_upscaler_vk.so
 ```
