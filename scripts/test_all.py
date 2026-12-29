@@ -1881,6 +1881,7 @@ class TestFSR4LiteFixed(unittest.TestCase):
                 p = main.Plugin()
                 await p._main()
                 await p._scan_task
+                await p.set_setting("language", "zh")
                 p.games = [{
                     "appid": 88001, "name": "Custom Test RPG", "install_dir": game_dir,
                     "exe_dir": game_dir, "exe_name": "rpg.exe", "upscalers": ["DLSS"],
