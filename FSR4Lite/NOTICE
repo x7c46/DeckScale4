@@ -1,0 +1,33 @@
+FSR4Lite On SteamOS
+Copyright (c) 2026 Rayekkk (original FSR4 Injector)
+Copyright (c) 2026 Steam Machine Life (FSR 4.1 Lite fork: https://github.com/drew1522/fsr4-lite-steamos)
+Copyright (c) 2026 x7c46 (FSR4Lite On SteamOS: https://github.com/x7c46/FSR4Lite-On-SteamOS)
+
+The plugin source code (main.py, fsr4_*.py, sml_*.py, dk_*.py, src/, scripts/) is licensed under the BSD 3-Clause
+License; see LICENSE. This is an independent community fork and is not affiliated with or endorsed by AMD, Valve,
+the OptiScaler project, or Steam Machine Life.
+
+Third-party components and notices:
+- third_party/decky-api: @decky/api (LGPL-2.1, SteamDeckHomebrew Team), compiled into dist/index.js.
+- bin/7zz: 7-Zip 25.01 for Linux x64 (7zzs, static) by Igor Pavlov, unmodified, under the GNU LGPL with the unRAR
+  restriction (bin/7zz-License.txt). Source: https://github.com/ip7z/7zip and https://www.7-zip.org.
+- OptiScaler (GPL-3.0, cdozdil and contributors) is not included. Downloaded unmodified at initial setup or explicit
+  manual update from https://github.com/optiscaler/OptiScaler-nightly and verified by SHA-256.
+  Source: https://github.com/optiscaler/OptiScaler.
+- AMD FSR 4.1.2 Windows DLLs (amdxcffx64.dll, amdvkffx64.dll) are not included. Downloaded unmodified at setup from
+  the public GitLab mirror https://gitlab.com/db1261/fsr4-files and verified by exact size and SHA-256.
+  AMD, Radeon, Ryzen and FidelityFX are trademarks of Advanced Micro Devices, Inc.
+- compat.json: snapshot of game compatibility, working upscaler inputs, and OptiPatcher support from OptiScaler's
+  community Compatibility List (https://github.com/optiscaler/OptiScaler/wiki/Compatibility-List), updated 2026-12-25.
+- REFramework (MIT, praydog): assets/REFramework.zip (bundled in release ZIPs; fetched by build script at package time)
+  is the unmodified nightly-01481 archive from
+  https://github.com/praydog/REFramework-nightly/releases/tag/nightly-01481-186a3435b7ce4ff4ac270aa9f9605436c7836786
+  (SHA-256 1749cc2d172c4a8eb596b15c9f8d45f591eb6a1ae0c4c5feb4a521b2a40aa312). Only dinput8.dll is extracted on demand.
+  License: assets/REFramework-LICENSE.txt. Source: https://github.com/praydog/REFramework.
+- OptiPatcher (MIT, the OptiScaler team) is not included. Downloaded unmodified on demand (or explicit manual update)
+  from https://github.com/optiscaler/OptiPatcher and verified by size and SHA-256.
+- Native Linux Vulkan FSR 4.1.2 (Full release ZIP only; excluded from Git source tree and Lite release ZIP):
+  assets/amd_fidelityfx_upscaler_vk.so is compiled from https://github.com/auz466/fsr4up-vk (MIT, Copyright 2026 Austin,
+  see assets/fsr4up-vk-LICENSE.txt) with patches/fsr4up-vk-realtime-log.patch and shaders/weights extracted at build time
+  from AMD FidelityFX SDK 2.4.0's amd_fidelityfx_upscaler_vk.dll (MIT section of AMD's docs/license.md; see
+  assets/fsr4up-vk-THIRD_PARTY_NOTICES.md).

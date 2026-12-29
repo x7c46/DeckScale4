@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 x7c46
+
+export type LangCode = "zh" | "en";
+export type LangSetting = "auto" | "zh" | "en";
+export type PluginVariant = "full" | "lite";
+
+export interface Settings {
+  session_toast: boolean;
+  watermark: boolean;
+  overlay: boolean;
+  overlay_size: string;
+  overlay_pos: string;
+  freeze_catcher: boolean;
+  language: LangSetting;
+}
+
+export interface DownloadState {
+  state: "idle" | "running" | "done" | "error";
+  done: number;
+  total: number;
+  error: string;
+}
+
+export interface GameView {
+  appid: number;
+  name: string;
+  exe_name: string;
+  upscalers: string[];
+  anticheat: string;
+  nonsteam: boolean;
+  manual_optiscaler: boolean;
+  installed: boolean;
+  sharpness: number | null;
+  broken: string;
+  tip: string;
+  install_tip?: string;
+  compat: string;
+  verdict: string;
+  detail: string;
+  turned_off: string;
+  proxy?: string;
+  native_vk?: boolean;
+  native_profile?: string;
+  native_deploy?: string;
+  native_env_var?: string;
+  native_experimental?: boolean;
+  native_ready?: boolean;
+}
+
+export interface AppState {
+  version: string;
+  variant: PluginVariant;
+  lang: LangCode;
+  home: string;
+  assets_ready: boolean;
+  native_vk_ready: boolean;
+  download: DownloadState;
+  settings: Settings;
+  scanned: boolean;
+  games: GameView[];
+  legacy: number[];
+  linux: number[];
+  linux_note: string;
+  optiscaler: string;
+  optipatcher: string;
+}
+
+export interface LiveStatus {
+  appid: number;
+  status: string;
+  detail: string;
+}
+
+export interface DiagReport {
+  appid: number;
+  name: string;
+  installed: boolean;
+  exe_dir: string;
+  exe_name: string;
+  proxy: string;
+  proton: string;
+  upscalers: string[];
+  files_ok: boolean;
+  missing: string[];
+  verdict: string;
+  detail: string;
+  opti_build: string;
+  opti_current: string;
+  rdr2_vulkan?: boolean;
+  native_vk?: boolean;
+  native_profile?: string;
+  native_deploy?: string;
+  native_env_var?: string;
+  native_target_so?: string;
+  native_log_path?: string;
+  native_game_log?: string;
+  log_lines: string[];
+}
+
+export interface PluginUpdateView {
+  ok: boolean;
+  current_version?: string;
+  latest_version?: string;
+  variant?: PluginVariant;
+  update_available?: boolean;
+  download_available?: boolean;
+  no_release?: boolean;
+  asset_name?: string;
+  size?: number;
+  message?: string;
+  release_notes?: string;
+  error?: string;
+}
+
+export interface PluginDownloadResult {
+  ok: boolean;
+  path?: string;
+  version?: string;
+  asset_name?: string;
+  variant?: PluginVariant;
+  reused?: boolean;
+  sha256?: string;
+  error?: string;
+}
+
+export interface ComponentUpdateResult {
+  ok: boolean;
+  state?: AppState;
+  summary?: string;
+  synced?: number;
+  skipped_running?: number;
+  freed_bytes?: number;
+  cleaned_items?: number;
+  error?: string;
+}
+
+export interface RpcBase {
+  ok: boolean;
+  error?: string;
+  state?: AppState;
+}

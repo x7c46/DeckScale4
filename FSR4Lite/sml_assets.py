@@ -1,0 +1,596 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 Steam Machine Life
+# Copyright (c) 2026 x7c46 (changes)
+"""What FSR4Lite On SteamOS downloads. Nothing from AMD or OptiScaler ships inside the plugin.
+- OptiScaler: downloaded on first setup or explicit manual update from optiscaler/OptiScaler-nightly (or pinned
+  fallback OPTISCALER), unpacked with bundled 7-Zip (bin/7zz) and verified by SHA-256. Never polled in the background.
+- AMD's FSR 4.1.2 files for DirectX 12 and Vulkan, downloaded from the public db1261/fsr4-files repository on GitLab
+  (AMD-signed, unmodified), strictly verified by exact size and SHA-256.
+- REFramework: nightly 01481 is bundled for offline setup (bootstrap_reframework) and provisioned on demand without
+  network access when a Capcom RE Engine game needs it.
+- OptiPatcher: downloaded on demand (or on explicit manual update) from optiscaler/OptiPatcher (or pinned fallback
+  OPTIPATCHER), verified by size and SHA-256. Never polled in the background."""
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import zipfile
+from datetime import datetime
+
+import dk_net
+
+HOSTS = frozenset({"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"})
+REDIRECTS = HOSTS - {"github.com"}
+MIRRORS = (  # Public GitLab mirror only (exact size & SHA-256 verified)
+    ("https://gitlab.com/db1261/fsr4-files/-/raw/main/", frozenset({"gitlab.com"})),
+)
+API_HOSTS = frozenset({"api.github.com"})
+API_HEADERS = {"Accept": "application/vnd.github+json", "User-Agent": "FSR4Lite-On-SteamOS"}
+OPTI_API = "https://api.github.com/repos/optiscaler/OptiScaler-nightly/releases?per_page=10"
+OPTI_DOWNLOADS = "https://github.com/optiscaler/OptiScaler-nightly/releases/download/"
+OP_API = "https://api.github.com/repos/optiscaler/OptiPatcher/releases?per_page=10"
+OP_DOWNLOADS = "https://github.com/optiscaler/OptiPatcher/releases/download/"
+MAX_ASI = 16 << 20
+MAX_ARCHIVE = 256 << 20
+LITE_KEYS = ("Fsr4GpuSupport", "Fsr4Model")  # without them OptiScaler can't be told to run the Lite model
+
+# The fallback for the first download when GitHub's API can't be reached (rate limit, outage): a known-good nightly.
+OPTISCALER = {
+    "name": "OptiScaler_v10.0.1-pre1_20261227_7e008081",
+    "url": "https://github.com/optiscaler/OptiScaler-nightly/releases/download/nightly-20261227/"
+           "OptiScaler_v10.0.1-pre1_20261227_7e008081.7z",
+    "size": 73023793,
+    "sha256": "b64c4e56588fbb654fc983f999da91209c7481c7b6bad4b16cdc15fdccad0ca7",
+    "folder": "optiscaler-20261024",  # where plugins before 2.2.17 kept it
+}
+FSR4_FILES = {
+    "amdxcffx64.dll": {"size": 85684104,
+                       "sha256": "c33a287f3048bf02311cae430b6a977500b94ca7b315cd7bff751e6b03e483e3"},
+    "amdvkffx64.dll": {"size": 72497568,
+                       "sha256": "80e761f7c8c0ec8ead7b321df01911baaf917defae51388d29eaecb1d6bc58bd"},
+}
+TOTAL = OPTISCALER["size"] + sum(f["size"] for f in FSR4_FILES.values())
+# REFramework (praydog, MIT) for the RE Engine games OptiScaler needs it in. Only its dinput8.dll is used, as its
+# release notes say for non-VR use. The same verified archive is bundled offline and is the fallback without the API.
+REFRAMEWORK = {
+    "tag": "nightly-01481-186a3435b7ce4ff4ac270aa9f9605436c7836786",
+    "url": "https://github.com/praydog/REFramework-nightly/releases/download/"
+           "nightly-01481-186a3435b7ce4ff4ac270aa9f9605436c7836786/REFramework.zip",
+    "size": 13193486,
+    "sha256": "1749cc2d172c4a8eb596b15c9f8d45f591eb6a1ae0c4c5feb4a521b2a40aa312",
+}
+
+# OptiPatcher (OptiScaler's ASI plugin): shows DLSS on AMD in the games the Compatibility List marks, without spoofing
+# an NVIDIA card. The newest release is used; this one is the fallback when GitHub's API can't be reached.
+OPTIPATCHER = {
+    "tag": "v0.45",
+    "url": "https://github.com/optiscaler/OptiPatcher/releases/download/v0.45/OptiPatcher_v0.45.asi",
+    "size": 124928,
+    "sha256": "55ff83c1f9c22aa2f57ac55d140edbdab7ddd506fa46d988861077407034fc04",
+}
+
+
+# ---- small helpers ----
+
+def label(build):
+    """"OptiScaler v10.0.0-pre1 (Nov 7, 2026)" for a build like "OptiScaler_v10.0.0-pre1_20261107" (the widget's
+    OptiPackage.Label): nightlies share a version number, so the date tells them apart."""
+    if not build:
+        return ""
+    name = build[len("OptiScaler_"):] if build.lower().startswith("optiscaler_") else build
+    match = re.search(r"_(\d{8})(?:_[0-9a-fA-F]+)?$", name)
+    if not match:
+        return f"OptiScaler {name}"
+    try:
+        day = datetime.strptime(match.group(1), "%Y%m%d")
+        return f"OptiScaler {name[:match.start()]} ({day.strftime('%b')} {day.day}, {day.year})"
+    except ValueError:
+        return f"OptiScaler {name}"
+
+
+def _read(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def _api(url, cancelled=None):
+    try:
+        return json.loads(dk_net.get(url, 4 << 20, hosts=API_HOSTS, headers=API_HEADERS, deadline=15,
+                                     cancel=cancelled))
+    except ValueError as e:
+        raise RuntimeError("GitHub 返回了无效的 JSON 数据") from e
+
+
+def _digest(asset):
+    """The SHA-256 GitHub publishes for a release file ("sha256:<hex>"), or None."""
+    d = str(asset.get("digest") or "")
+    return d[7:].lower() if d.lower().startswith("sha256:") and re.fullmatch(r"[0-9a-fA-F]{64}", d[7:]) else None
+
+
+# ---- OptiScaler ----
+
+def _opti_root(data):
+    return os.path.join(data, "optiscaler")
+
+
+def _migrate(data):
+    """Before 2.2.17 the one pinned build sat in data/optiscaler-20261024: it becomes the current build."""
+    old = os.path.join(data, OPTISCALER["folder"])
+    if os.path.isfile(os.path.join(old, "OptiScaler.dll")) and not _read(os.path.join(_opti_root(data), "latest.txt")):
+        target = os.path.join(_opti_root(data), OPTISCALER["name"])
+        os.makedirs(_opti_root(data), exist_ok=True)
+        if not os.path.isdir(target):
+            os.replace(old, target)
+        _write(os.path.join(_opti_root(data), "latest.txt"), OPTISCALER["name"])
+
+
+def current(data):
+    """The OptiScaler build ready to install ("OptiScaler_v10.0.0-pre1_20261107"), or "" before the first download."""
+    try:
+        _migrate(data)
+    except OSError:
+        pass
+    build = _read(os.path.join(_opti_root(data), "latest.txt")) or OPTISCALER["name"]
+    if "/" not in build and os.path.isfile(os.path.join(_opti_root(data), build, "OptiScaler.dll")):
+        return build
+    return ""
+
+
+def package_dir(data):
+    return os.path.join(_opti_root(data), current(data) or OPTISCALER["name"])
+
+
+def fsr4_paths(data):
+    return [os.path.join(data, "fsr4", name) for name in FSR4_FILES]
+
+
+def ready(data):
+    """True when OptiScaler is unpacked and both AMD files are there at their exact sizes."""
+    if not current(data):
+        return False
+    for path, name in zip(fsr4_paths(data), FSR4_FILES):
+        try:
+            if os.path.getsize(path) != FSR4_FILES[name]["size"]:
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def newest_nightly(releases):
+    """The newest usable OptiScaler build in a list of nightly releases (the widget's GetLatestAssetAsync): a .7z named
+    OptiScaler*, not a debug build, fully uploaded, from a release that isn't a draft. {name, url, size, sha256}."""
+    best = None
+    for release in releases if isinstance(releases, list) else []:
+        if not isinstance(release, dict) or release.get("draft"):
+            continue
+        for a in release.get("assets") or []:
+            if not isinstance(a, dict):
+                continue
+            name, url, size = str(a.get("name", "")), str(a.get("browser_download_url", "")), a.get("size")
+            low = name.lower()
+            if not (low.startswith("optiscaler") and low.endswith(".7z")) or "debug" in low or "/" in name:
+                continue
+            if a.get("state", "uploaded") != "uploaded" or not url.startswith(OPTI_DOWNLOADS):
+                continue
+            if not isinstance(size, int) or not 0 < size <= MAX_ARCHIVE:
+                continue
+            created = str(a.get("created_at", ""))
+            if best is None or created > best["created"]:
+                best = {"name": name[:-3], "url": url, "size": size, "sha256": _digest(a), "created": created}
+    return best
+
+
+def has_lite_settings(package):
+    """The unpacked build's OptiScaler.ini still has the settings that force FSR 4's Lite model."""
+    try:
+        with open(os.path.join(package, "OptiScaler.ini"), encoding="utf-8-sig", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return False
+    return all(re.search(rf"^\s*{k}\s*=", text, re.I | re.M) for k in LITE_KEYS)
+
+
+def _unpack_optiscaler(data, sevenzip, spec, progress=None, cancelled=None, base=0):
+    """Downloads one OptiScaler build, checks it and makes it the current one. Older builds are removed: set-up games
+    keep their own copies."""
+    sevenzip = runnable(sevenzip, data)
+    root = _opti_root(data)
+    os.makedirs(root, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        archive = os.path.join(tmp, "optiscaler.7z")
+        step = (lambda n: progress(base + n, base + spec["size"])) if progress else None
+        dk_net.download(spec["url"], archive, spec["size"], spec.get("sha256"), hosts=HOSTS, redirects=REDIRECTS,
+                        deadline=1800, cancel=cancelled, progress=step)
+        if os.path.getsize(archive) != spec["size"]:
+            raise RuntimeError("OptiScaler's download is incomplete")
+        out = os.path.join(tmp, "x")
+        try:
+            r = subprocess.run([sevenzip, "x", "-y", "-bd", f"-o{out}", archive], capture_output=True, timeout=600)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise RuntimeError(f"Couldn't unpack OptiScaler ({e})") from e
+        if r.returncode != 0 or not os.path.isfile(os.path.join(out, "OptiScaler.dll")):
+            raise RuntimeError("Couldn't unpack OptiScaler: " + r.stderr.decode("utf-8", "replace")[-200:].strip())
+        if not has_lite_settings(out):
+            raise RuntimeError(f"{label(spec['name'])} has no setting for FSR 4's Lite model, so it isn't used")
+        target = os.path.join(root, spec["name"])
+        shutil.rmtree(target, ignore_errors=True)
+        os.replace(out, target)
+    _write(os.path.join(root, "latest.txt"), spec["name"])
+    for name in os.listdir(root):  # older builds; another download's temporary folder (tmp...) is left to it
+        if name != spec["name"] and not name.startswith("tmp") and os.path.isdir(os.path.join(root, name)):
+            shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+    shutil.rmtree(os.path.join(data, OPTISCALER["folder"]), ignore_errors=True)
+    return spec["name"]
+
+
+# ---- REFramework ----
+
+def _ref_root(data):
+    return os.path.join(data, "reframework")
+
+
+def reframework_path(data):
+    return os.path.join(_ref_root(data), "dinput8.dll")
+
+
+def reframework_build(data):
+    """The REFramework nightly ready to install (its release tag), or ""."""
+    tag = _read(os.path.join(_ref_root(data), "latest.txt"))
+    return tag if tag and os.path.isfile(reframework_path(data)) else ""
+
+
+def _extract_reframework(archive, out):
+    try:
+        with zipfile.ZipFile(archive) as z:
+            found = sorted((i for i in z.infolist() if i.filename.replace("\\", "/").split("/")[-1].lower() ==
+                            "dinput8.dll" and not i.is_dir()), key=lambda i: i.filename.count("/"))
+            if not found or found[0].flag_bits & 1 or found[0].file_size > 64 << 20:
+                raise RuntimeError("REFramework's archive has no usable dinput8.dll")
+            with z.open(found[0]) as src, open(out, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+    except zipfile.BadZipFile as e:
+        raise RuntimeError(f"Couldn't unpack REFramework ({e})") from e
+
+
+def _finish_reframework(data, tag):
+    _write(os.path.join(_ref_root(data), "latest.txt"), tag)
+    for name in os.listdir(data):  # pinned builds from before 2.2.17
+        if name.startswith("reframework-"):
+            shutil.rmtree(os.path.join(data, name), ignore_errors=True)
+    return tag
+
+
+def _unpack_reframework(data, spec, cancelled=None):
+    folder = _ref_root(data)
+    os.makedirs(folder, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        archive = os.path.join(tmp, "REFramework.zip")
+        dk_net.download(spec["url"], archive, spec["size"], spec.get("sha256"), hosts=HOSTS,
+                        redirects=REDIRECTS, deadline=600, cancel=cancelled)
+        out = os.path.join(tmp, "dinput8.dll")
+        _extract_reframework(archive, out)
+        os.replace(out, reframework_path(data))
+    return _finish_reframework(data, spec["tag"])
+
+
+def bootstrap_reframework(data, archive):
+    """Install the bundled nightly without network access, unless the local one is the same or newer."""
+    have = reframework_build(data)
+    match = re.match(r"nightly-(\d+)-", have)
+    bundled = re.match(r"nightly-(\d+)-", REFRAMEWORK["tag"])
+    if have and (not match or not bundled or int(match.group(1)) >= int(bundled.group(1))):
+        return have
+    try:
+        size = os.path.getsize(archive)
+        digest = hashlib.sha256()
+        with open(archive, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                digest.update(chunk)
+    except OSError as e:
+        raise RuntimeError("The bundled REFramework archive could not be read") from e
+    if size != REFRAMEWORK["size"] or digest.hexdigest() != REFRAMEWORK["sha256"]:
+        raise RuntimeError("The bundled REFramework archive failed its integrity check")
+    folder = _ref_root(data)
+    os.makedirs(folder, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        out = os.path.join(tmp, "dinput8.dll")
+        _extract_reframework(archive, out)
+        os.replace(out, reframework_path(data))
+    return _finish_reframework(data, REFRAMEWORK["tag"])
+
+
+def fetch_reframework(data, cancelled=None, bundled_archive=None):
+    """REFramework's dinput8.dll, provisioned on demand the first time a game needs it (bundled offline archive first
+    when available, else the pinned fallback); its path. Never checks GitHub for newer builds."""
+    if bundled_archive and os.path.isfile(bundled_archive):
+        try:
+            bootstrap_reframework(data, bundled_archive)
+        except (OSError, RuntimeError):
+            pass
+    if reframework_build(data):
+        return reframework_path(data)
+    os.makedirs(data, exist_ok=True)
+    _unpack_reframework(data, REFRAMEWORK, cancelled)
+    return reframework_path(data)
+
+
+# ---- OptiPatcher ----
+
+def _op_root(data):
+    return os.path.join(data, "optipatcher")
+
+
+def optipatcher_path(data):
+    return os.path.join(_op_root(data), "OptiPatcher.asi")
+
+
+def optipatcher_build(data):
+    """The OptiPatcher release ready to install (its tag), or ""."""
+    tag = _read(os.path.join(_op_root(data), "latest.txt"))
+    return tag if tag and os.path.isfile(optipatcher_path(data)) else ""
+
+
+def newest_optipatcher(releases):
+    """The newest OptiPatcher in a list of releases: the .asi of the latest published release that isn't a draft or a
+    pre-release. Rolling releases keep the same tag name across rebuilds, so their build id tracks the asset's SHA-256
+    (or updated timestamp) to detect subsequent rolling updates. {tag, url, size, sha256}, or None."""
+    best = None
+    for release in releases if isinstance(releases, list) else []:
+        if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
+            continue
+        tag = str(release.get("tag_name", ""))
+        rel_when = str(release.get("published_at") or "")
+        for a in release.get("assets") or []:
+            if not isinstance(a, dict):
+                continue
+            name, url, size = str(a.get("name", "")), str(a.get("browser_download_url", "")), a.get("size")
+            if not name.lower().endswith(".asi") or "/" in name or not url.startswith(OP_DOWNLOADS):
+                continue
+            if a.get("state", "uploaded") != "uploaded" or not isinstance(size, int) or not 0 < size <= MAX_ASI:
+                continue
+            when = str(a.get("updated_at") or rel_when)
+            digest = _digest(a)
+            build_id = (f"{tag}-{digest[:12]}" if tag.lower() == "rolling" and digest
+                        else f"{tag}-{when}" if tag.lower() == "rolling" and when else tag)
+            if build_id and (best is None or when > best["when"]):
+                best = {"tag": build_id, "url": url, "size": size, "sha256": digest, "when": when}
+            break
+    return best
+
+
+def _unpack_optipatcher(data, spec, cancelled=None):
+    folder = _op_root(data)
+    os.makedirs(folder, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        out = os.path.join(tmp, "OptiPatcher.asi")
+        dk_net.download(spec["url"], out, spec["size"], spec.get("sha256"), hosts=HOSTS, redirects=REDIRECTS,
+                        deadline=300, cancel=cancelled)
+        with open(out, "rb") as f:
+            if f.read(2) != b"MZ":
+                raise RuntimeError("OptiPatcher's download isn't a Windows plugin")
+        os.replace(out, optipatcher_path(data))
+    _write(os.path.join(folder, "latest.txt"), spec["tag"])
+    return spec["tag"]
+
+
+def fetch_optipatcher(data, cancelled=None):
+    """OptiPatcher.asi, downloaded once the first time a game needs it (newest release, else pinned fallback); its
+    path. Once cached locally, never checks for updates."""
+    if optipatcher_build(data):
+        return optipatcher_path(data)
+    os.makedirs(data, exist_ok=True)
+    try:
+        spec = newest_optipatcher(_api(OP_API, cancelled))
+        if not spec:
+            raise RuntimeError("No OptiPatcher in OptiPatcher's releases")
+    except (dk_net.NetError, RuntimeError):
+        if cancelled and cancelled():
+            raise
+        spec = OPTIPATCHER
+    try:
+        _unpack_optipatcher(data, spec, cancelled)
+    except (dk_net.NetError, RuntimeError):
+        if spec is OPTIPATCHER or (cancelled and cancelled()):
+            raise
+        _unpack_optipatcher(data, OPTIPATCHER, cancelled)
+    return optipatcher_path(data)
+
+
+# ---- first download ----
+
+def runnable(sevenzip, data):
+    """The bundled 7-Zip, executable: plugin ZIPs don't keep the execute bit and Decky's plugin folder may not be
+    ours to change, so a copy in the plugin's data folder is made executable when the original isn't."""
+    if os.access(sevenzip, os.X_OK):
+        return sevenzip
+    try:
+        os.chmod(sevenzip, 0o755)
+        if os.access(sevenzip, os.X_OK):
+            return sevenzip
+    except OSError:
+        pass
+    copy = os.path.join(data, "7zz")
+    shutil.copyfile(sevenzip, copy)
+    os.chmod(copy, 0o755)
+    return copy
+
+
+def _fetch_fsr4(name, spec, path, cancelled, progress):
+    """One of AMD's files from each of MIRRORS in turn. Raises the last source's error when none works."""
+    sources = [(base + name, hosts, hosts) for base, hosts in MIRRORS]
+    for i, (url, hosts, redirects) in enumerate(sources):
+        try:
+            dk_net.download(url, path, spec["size"], spec["sha256"], hosts=hosts, redirects=redirects,
+                            deadline=1800, cancel=cancelled, progress=progress)
+            return
+        except dk_net.NetError:
+            if i == len(sources) - 1 or (cancelled and cancelled()):
+                raise
+
+
+def fetch(data, sevenzip, progress=None, cancelled=None):
+    """Downloads and checks everything not there yet: AMD's files, then OptiScaler's newest nightly (the fallback
+    build when GitHub's API can't be reached). progress(done, total) along the way. Raises dk_net.NetError, OSError
+    or RuntimeError (unpacking) with a message fit for the panel."""
+    os.makedirs(os.path.join(data, "fsr4"), exist_ok=True)
+    done = 0
+
+    def step(base):
+        return (lambda n: progress(base + n, TOTAL)) if progress else None
+
+    for path, name in zip(fsr4_paths(data), FSR4_FILES):
+        spec = FSR4_FILES[name]
+        if not (os.path.isfile(path) and os.path.getsize(path) == spec["size"]):
+            _fetch_fsr4(name, spec, path, cancelled, step(done))
+        done += spec["size"]
+    if not current(data):
+        try:
+            spec = newest_nightly(_api(OPTI_API, cancelled))
+            if spec is None:
+                raise RuntimeError("No OptiScaler build in the recent nightly releases")
+        except (dk_net.NetError, RuntimeError):
+            if cancelled and cancelled():
+                raise
+            spec = OPTISCALER
+        try:
+            _unpack_optiscaler(data, sevenzip, spec, progress, cancelled, base=done)
+        except RuntimeError:
+            if spec is OPTISCALER or (cancelled and cancelled()):
+                raise
+            _unpack_optiscaler(data, sevenzip, OPTISCALER, progress, cancelled, base=done)
+    if progress:
+        progress(TOTAL, TOTAL)
+
+
+# ---- manual component updates & automatic historical cache cleanup (zero background polling) ----
+
+def _path_size(path):
+    """Total size in bytes of a file or directory tree (never follows symlinks)."""
+    try:
+        if os.path.islink(path) or os.path.isfile(path):
+            return os.lstat(path).st_size
+    except OSError:
+        return 0
+    total = 0
+    for dp, _dirs, files in os.walk(path):
+        for fn in files:
+            try:
+                total += os.lstat(os.path.join(dp, fn)).st_size
+            except OSError:
+                pass
+    return total
+
+
+def _remove_entry(path):
+    freed = _path_size(path)
+    try:
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
+        return freed, True
+    except OSError:
+        return 0, False
+
+
+def cleanup_opti_cache(data, keep_name=None):
+    """Remove all historical OptiScaler build folders, stale tmp* leftovers, and legacy optiscaler-* folders
+    under data/optiscaler while preserving keep_name (default: current build) and latest.txt.
+    Returns (freed_bytes, removed_count)."""
+    keep = keep_name if keep_name is not None else current(data)
+    root = _opti_root(data)
+    freed = 0
+    removed = 0
+    if os.path.isdir(root):
+        for name in list(os.listdir(root)):
+            if name in ("latest.txt", keep):
+                continue
+            b, ok = _remove_entry(os.path.join(root, name))
+            if ok:
+                freed += b
+                removed += 1
+    if os.path.isdir(data):
+        for name in list(os.listdir(data)):
+            if name.startswith("optiscaler-") and os.path.isdir(os.path.join(data, name)):
+                b, ok = _remove_entry(os.path.join(data, name))
+                if ok:
+                    freed += b
+                    removed += 1
+    return freed, removed
+
+
+def cleanup_optipatcher_cache(data):
+    """Remove any stale tmp* directories or leftover files in data/optipatcher besides OptiPatcher.asi and latest.txt.
+    Returns (freed_bytes, removed_count)."""
+    root = _op_root(data)
+    freed = 0
+    removed = 0
+    if os.path.isdir(root):
+        for name in list(os.listdir(root)):
+            if name in ("OptiPatcher.asi", "latest.txt"):
+                continue
+            b, ok = _remove_entry(os.path.join(root, name))
+            if ok:
+                freed += b
+                removed += 1
+    return freed, removed
+
+
+def manual_update_optiscaler(data, sevenzip, cancelled=None):
+    """Manually check GitHub for a newer OptiScaler nightly, unpack it if newer, and always clean historical cache.
+    Returns {updated, previous, current, label, freed_bytes, cleaned}."""
+    prev = current(data)
+    spec = newest_nightly(_api(OPTI_API, cancelled))
+    if spec is None:
+        raise RuntimeError("No OptiScaler build in the recent nightly releases")
+    updated = False
+    cur = prev
+    if spec["name"] != prev:
+        cur = _unpack_optiscaler(data, sevenzip, spec, cancelled=cancelled)
+        updated = True
+    freed, cleaned = cleanup_opti_cache(data, keep_name=cur)
+    return {
+        "updated": updated,
+        "previous": prev,
+        "current": cur,
+        "label": label(cur or OPTISCALER["name"]),
+        "freed_bytes": freed,
+        "cleaned": cleaned,
+    }
+
+
+def manual_update_optipatcher(data, cancelled=None):
+    """Manually check GitHub for a newer OptiPatcher release, update cache if newer, and clean stale files.
+    Returns {updated, previous, current, freed_bytes, cleaned}."""
+    prev = optipatcher_build(data)
+    spec = newest_optipatcher(_api(OP_API, cancelled))
+    if spec is None:
+        raise RuntimeError("No OptiPatcher release found")
+    updated = False
+    cur = prev
+    if spec["tag"] != prev or not os.path.isfile(optipatcher_path(data)):
+        cur = _unpack_optipatcher(data, spec, cancelled=cancelled)
+        updated = True
+    freed, cleaned = cleanup_optipatcher_cache(data)
+    return {
+        "updated": updated,
+        "previous": prev,
+        "current": cur,
+        "freed_bytes": freed,
+        "cleaned": cleaned,
+    }

@@ -1,0 +1,36 @@
+diff --git a/src/fsr4up.cpp b/src/fsr4up.cpp
+index f7d442f..33bb74d 100644
+--- a/src/fsr4up.cpp
++++ b/src/fsr4up.cpp
+@@ -862,7 +862,8 @@ ffxReturnCode_t dispatch_upscale(Context& c, const ffxDispatchDescUpscale& d) {
+         // (the ratio of the upscale width to the render width, or with DYNAMIC_RESOLUTION to the largest: traced, 2.99 the
+         // edge, the widths as they are, not padded)
+         c.ultra = (float)W / (float)(dynamic ? c.max_rw : rw) >= 2.99f;
+-        say(false, "network (re)started: the %s preset", c.ultra ? "ultra performance" : "standard");
++        say(false, "network (re)started: the %s preset (%ux%u -> %ux%u, id 0x%llx)",
++            c.ultra ? "ultra performance" : "standard", rw, rh, W, H, (unsigned long long)(uintptr_t)&c);
+     }
+     c.have_last = true, c.last_colour = colour, c.last_rw = rw, c.last_rh = rh, c.last_w = W, c.last_h = H;
+ 
+@@ -1111,8 +1112,8 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader
+         destroy(c);
+         return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+     }
+-    say(false, "context: %ux%u from up to %ux%u, flags 0x%x, the %s network for up to %ux%u", W, H, c->max_rw, c->max_rh, c->flags, how.c_str(),
+-        c->bucket->max_w, c->bucket->max_h);
++    say(false, "context: %ux%u from up to %ux%u, flags 0x%x, the %s network for up to %ux%u (id 0x%llx)", W, H, c->max_rw, c->max_rh, c->flags, how.c_str(),
++        c->bucket->max_w, c->bucket->max_h, (unsigned long long)(uintptr_t)c);
+     *context = (ffxContext)c;
+     return FFX_API_RETURN_OK;
+ }
+@@ -1120,7 +1121,9 @@ ffxReturnCode_t ffxCreateContext(ffxContext* context, ffxCreateContextDescHeader
+ ffxReturnCode_t ffxDestroyContext(ffxContext* context, const ffxAllocationCallbacks* memCb) {
+     (void)memCb;
+     if (!context || !*context) return FFX_API_RETURN_ERROR_PARAMETER;
+-    destroy((Context*)*context);
++    Context* c = (Context*)*context;
++    say(false, "context destroyed (id 0x%llx)", (unsigned long long)(uintptr_t)c);
++    destroy(c);
+     *context = nullptr;
+     return FFX_API_RETURN_OK;
+ }

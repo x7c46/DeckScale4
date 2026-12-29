@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Node / frontend build artifacts
+FSR4Lite/node_modules/
+FSR4Lite/package-lock.json
+*.map
+
+# Large third-party / built binaries excluded from Git source tree
+# (REFramework.zip is auto-fetched with SHA-256 check by scripts/package_zip.py;
+#  amd_fidelityfx_upscaler_vk.so is attached to Full GitHub Releases only)
+FSR4Lite/assets/REFramework.zip
+FSR4Lite/assets/amd_fidelityfx_upscaler_vk.so
+
+# Release outputs & local temp files
+dist-releases/
+*.zip
+.DS_Store
+Thumbs.db

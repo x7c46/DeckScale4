@@ -1,0 +1,19 @@
+{
+  "name": "FSR4Lite On SteamOS",
+  "author": "x7c46",
+  "flags": [],
+  "api_version": 1,
+  "main": "main.py",
+  "bin": "dist/index.js",
+  "version": "2.2.63",
+  "variant": "full",
+  "publish": {
+    "tags": [
+      "utilities",
+      "graphics",
+      "performance"
+    ],
+    "description": "AMD FSR 4.1.2 Lite for SteamOS / Steam Deck via OptiScaler (Proton) and fsr4up-vk (native Linux Vulkan recompilation games), with real-time status & bilingual UI.",
+    "image": ""
+  }
+}

@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Rayekkk
+// Copyright (c) 2026 Steam Machine Life (changes)
+// Copyright (c) 2026 x7c46 (manual updates & i18n locale handoff)
+
+import { callable } from "@decky/api";
+import type {
+  ComponentUpdateResult,
+  DiagReport,
+  DownloadState,
+  PluginDownloadResult,
+  PluginUpdateView,
+  RpcBase,
+} from "./types";
+
+export function errorText(e: unknown, fallback = "Unknown error"): string {
+  const text =
+    e === undefined || e === null
+      ? ""
+      : typeof e !== "object"
+        ? String(e)
+        : "message" in e
+          ? String((e as { message?: unknown }).message)
+          : "";
+  return text.trim() || fallback;
+}
+
+export function settle<R extends RpcBase>(call: Promise<R>): Promise<R> {
+  return call.then(
+    (r) => (r && typeof r === "object" ? r : ({ ok: false, error: "Backend returned no response." } as R)),
+    (e) => ({ ok: false, error: errorText(e) }) as R,
+  );
+}
+
+function rpc<Args extends unknown[], R extends RpcBase>(name: string) {
+  const call = callable<Args, R>(name);
+  return (...args: Args) => settle(call(...args));
+}
+
+export const getState = rpc<[client_locale?: string], RpcBase>("get_state");
+export const scanGames = rpc<[], RpcBase>("scan_games");
+export const downloadAssets = rpc<[], RpcBase>("download_assets");
+export const downloadProgress = rpc<[], RpcBase & { download?: DownloadState; assets_ready?: boolean }>("download_progress");
+export const cancelDownload = rpc<[], RpcBase>("cancel_download");
+export const enableGame = rpc<[number, string], RpcBase & { launch_options?: string }>("enable_game");
+export const disableGame = rpc<[number, string], RpcBase & { launch_options?: string }>("disable_game");
+export const cleanupLegacy = rpc<[number, string], RpcBase & { launch_options?: string }>("cleanup_legacy");
+export const removeManual = rpc<[number], RpcBase & { moved?: string[]; backup?: string }>("remove_manual");
+export const setSetting = rpc<[string, unknown], RpcBase>("set_setting");
+export const setSharpness = rpc<[number, number | null], RpcBase>("set_sharpness");
+export const note = rpc<[string], RpcBase>("note");
+export const resolveRunning = rpc<[number], RpcBase & { appid?: number }>("resolve_running");
+export const diagnose = rpc<[number], RpcBase & { report?: DiagReport }>("diagnose");
+export const saveReport = rpc<[number], RpcBase & { saved?: string }>("save_report");
+export const sessionStarted = rpc<[number], RpcBase & { managed?: boolean; appid?: number; name?: string; session_toast?: boolean }>("session_started");
+export const liveStatus = rpc<[number], RpcBase & { status?: string; detail?: string }>("live_status");
+export const sessionCheck = rpc<[number], RpcBase & { lite?: boolean; done?: boolean; summary?: string; minutes?: number; hint?: string }>("session_check");
+export const sessionEnded = rpc<[number, string | null], RpcBase & { managed?: boolean; verdict?: string; detail?: string; turned_off?: boolean; retry?: string; launch_options?: string }>("session_ended");
+export const checkPluginUpdate = rpc<[], PluginUpdateView>("check_plugin_update");
+export const downloadPluginUpdate = rpc<[string], PluginDownloadResult>("download_plugin_update");
+export const updateComponents = rpc<[], ComponentUpdateResult>("update_components");
+
+export function off(u: unknown): void {
+  if (typeof u === "function") (u as () => void)();
+  else (u as { unregister?: () => void } | null | undefined)?.unregister?.();
+}
+
+export function readLaunchOptions(appid: number, expected?: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    let last: string | undefined;
+    let settleTimer: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (settleTimer !== undefined) clearTimeout(settleTimer);
+      setTimeout(() => off(reg), 0);
+      if (last === undefined) reject(new Error("Steam did not return launch options"));
+      else resolve(last);
+    };
+    const timer = setTimeout(finish, 3000);
+    const reg = SteamClient.Apps.RegisterForAppDetails(appid, (details) => {
+      if (done) return;
+      last = details?.strLaunchOptions ?? "";
+      if (expected === undefined || last === expected) finish();
+      else if (settleTimer === undefined) settleTimer = setTimeout(finish, 1000);
+    });
+  });
+}
+
+export async function saveLaunchOptions(appid: number, options: string): Promise<boolean> {
+  note(`saving launch options for ${appid}`);
+  SteamClient.Apps.SetAppLaunchOptions(appid, options);
+  const actual = await readLaunchOptions(appid, options).catch(() => null);
+  return actual === options;
+}
