@@ -106,6 +106,23 @@ class TestFSR4LiteFixed(unittest.TestCase):
         r2 = sml_opti.without_override(r1, "dxgi.dll", "")
         self.assertEqual(r2, "")
 
+        # Upstream v2.2.53 edge cases: repair unquoted/mixed-quote multi-overrides & preserve spaces in other args
+        for broken in ("WINEDLLOVERRIDES=dxgi=n,b;dinput8=n,b %command%", "WINEDLLOVERRIDES='dxgi=n,b';dinput8=n,b %command%"):
+            self.assertEqual(sml_opti.with_override(broken, "dxgi.dll"), 'WINEDLLOVERRIDES="dxgi=n,b;dinput8=n,b" %command%')
+        self.assertEqual(
+            sml_opti.without_override("WINEDLLOVERRIDES='dxgi=n,b;version=n,b' %command%", "dxgi.dll", ""),
+            "WINEDLLOVERRIDES=version=n,b %command%",
+        )
+        trainer = "WINEDLLOVERRIDES=dxgi=n,b CMD=~/\"a  b.bat 'c  d.exe'\" %command%"
+        self.assertEqual(
+            sml_opti.with_override(trainer, "dinput8.dll"),
+            "WINEDLLOVERRIDES=\"dxgi=n,b;dinput8=n,b\" CMD=~/\"a  b.bat 'c  d.exe'\" %command%",
+        )
+        self.assertEqual(
+            sml_opti.without_override(trainer, "dxgi.dll", ""),
+            "CMD=~/\"a  b.bat 'c  d.exe'\" %command%",
+        )
+
     def test_04_optipatcher_rolling_detection(self):
         import sml_assets
 
@@ -145,7 +162,7 @@ class TestFSR4LiteFixed(unittest.TestCase):
 
         self.assertEqual(
             sml_assets.label(sml_assets.OPTISCALER["name"]),
-            "OptiScaler v10.0.1-pre1 (Dec 27, 2026)",
+            "OptiScaler v10.0.1-pre1 (Dec 30, 2026)",
         )
         self.assertEqual(sml_assets.OPTIPATCHER["tag"], "v0.45")
         with tempfile.TemporaryDirectory() as tmp:
@@ -1675,11 +1692,12 @@ class TestFSR4LiteFixed(unittest.TestCase):
         import sml_i18n
         import sml_opti
 
-        # 0. Version baseline 3.0.3 & semver ordering over 3.0.2, 3.0.1, 3.0.0 and 2.2.63
+        # 0. Version baseline 3.0.4 & semver ordering over 3.0.3, 3.0.2, 3.0.1, 3.0.0 and 2.2.63
         pmeta = json.loads(read_text(os.path.join(BUILD_DIR, "plugin.json")))
         pkg = json.loads(read_text(os.path.join(BUILD_DIR, "package.json")))
-        self.assertEqual(pmeta["version"], "3.0.3")
-        self.assertEqual(pkg["version"], "3.0.3")
+        self.assertEqual(pmeta["version"], "3.0.4")
+        self.assertEqual(pkg["version"], "3.0.4")
+        self.assertGreater(dk_update.version_tuple("3.0.4"), dk_update.version_tuple("3.0.3"))
         self.assertGreater(dk_update.version_tuple("3.0.3"), dk_update.version_tuple("3.0.2"))
         self.assertGreater(dk_update.version_tuple("3.0.2"), dk_update.version_tuple("3.0.1"))
         self.assertGreater(dk_update.version_tuple("3.0.1"), dk_update.version_tuple("3.0.0"))

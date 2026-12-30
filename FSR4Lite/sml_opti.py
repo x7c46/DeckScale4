@@ -1537,7 +1537,12 @@ def apply_settings(exe_dir, settings, game_name=None):
 
 # ---- launch options ----
 
-_OVERRIDES_RE = re.compile(r"""^WINEDLLOVERRIDES=(["']?)(.*)\1$""")
+_QUOTED = r"""(?:"[^"]*"|'[^']*')"""
+_OVERRIDES_RE = re.compile(rf"""(?<!\S)WINEDLLOVERRIDES=((?:{_QUOTED}|[^\s"'])*)""")
+
+
+def _override_entries(value):
+    return [e.strip() for e in re.sub("[\"']", "", value).split(";") if e.strip()]
 
 
 def _format_overrides(entries):
@@ -1573,49 +1578,45 @@ def skipped_proven_text():
 
 
 def with_override(options, proxy):
-    """Steam launch options with OptiScaler's override added (merged into an existing WINEDLLOVERRIDES, properly
-    quoted when multiple semicolon-separated overrides are present so /bin/sh never splits on ';')."""
+    """Steam launch options with OptiScaler's override added (merged in place into an existing WINEDLLOVERRIDES,
+    preserving spaces/quotes in other arguments, repairing previously unquoted multi-DLL overrides, and quoting
+    whenever semicolons are present so /bin/sh never splits on ';')."""
     options = (options or "").strip()
     name = os.path.splitext(proxy)[0]
-    words = options.split()
-    for i, w in enumerate(words):
-        m = _OVERRIDES_RE.match(w)
-        if m:
-            entries = [e for e in m.group(2).split(";") if e]
-            if any(name.lower() in (d.lower() for d in e.partition("=")[0].split(",")) for e in entries):
+    found = _OVERRIDES_RE.search(options)
+    if found:
+        entries = _override_entries(found[1])
+        already = any(name.lower() in (d.lower() for d in e.partition("=")[0].split(",")) for e in entries)
+        if already:
+            if ";" not in re.sub(_QUOTED, "", found[1]):
                 return options
+        else:
             entries.append(f"{name}=n,b")
-            words[i] = _format_overrides(entries)
-            return " ".join(words)
-    if "%command%" in words:
+        return options[:found.start()] + _format_overrides(entries) + options[found.end():]
+    if "%command%" in options.split():
         return f"{override_word(proxy)} {options}"
     return f"{override_word(proxy)} %command% {options}".strip()
 
 
 def without_override(options, proxy, original=None):
-    """Takes our override back out; returns the user's own options (the original when nothing else changed). An
-    override the player's own options already had before the install stays (ReShade for HDR loads as dxgi.dll too)."""
+    """Takes our override back out in place (preserving spaces/quotes in other launch arguments); returns the user's
+    own options (the original when nothing else changed). An override the player's own options already had before the
+    install stays (ReShade for HDR loads as dxgi.dll too)."""
     name = os.path.splitext(proxy)[0]
     if original and re.search(rf"""WINEDLLOVERRIDES=["']?([^\s"']*[;,])?{re.escape(name)}(,[^;="']*)*=""", original, re.I):
         return options
-    out = []
-    for w in (options or "").split():
-        m = _OVERRIDES_RE.match(w)
-        if m:
-            kept = []
-            for e in m.group(2).split(";"):
-                if not e:
-                    continue
-                dlls, sep, mode = e.partition("=")
-                rest = [d for d in dlls.split(",") if d and not (d.lower() == name.lower() and mode.lower() == "n,b")]
-                if rest:
-                    kept.append(",".join(rest) + sep + mode)
-            if kept:
-                out.append(_format_overrides(kept))
-            continue
-        out.append(w)
-    result = " ".join(out)
-    if original is not None and result.strip() in ("%command%", "") and (original or "").strip() in ("", "%command%"):
+    result = (options or "").strip()
+    for found in reversed(list(_OVERRIDES_RE.finditer(result))):
+        kept = []
+        for e in _override_entries(found[1]):
+            dlls, sep, mode = e.partition("=")
+            rest = [d for d in dlls.split(",") if d and not (d.lower() == name.lower() and mode.lower() == "n,b")]
+            if rest:
+                kept.append(",".join(rest) + sep + mode)
+        before, after = result[:found.start()], result[found.end():]
+        result = before + _format_overrides(kept) + after if kept else before + after.lstrip()
+    result = result.strip()
+    if original is not None and result in ("%command%", "") and (original or "").strip() in ("", "%command%"):
         return original
     return result
 

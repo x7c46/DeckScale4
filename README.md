@@ -20,7 +20,7 @@
 | --- | --- | --- |
 | **Linux 原生 Vulkan 游戏** | 仅支持 Proton Windows `.exe` | **Full 版**内置 `fsr4up-vk` 共享库，支持旷野之息 Savage Wind、时之笛 Longshot、王国之泪 totk-pc-recomp（实验性）等原生重编译项目，兼容 Steam Deck 与 AMD RDNA 2/3/4；另提供 **Lite 轻量版** |
 | **实时状态与分辨率监控** | 开局激活后保持绿灯，不展示实时分辨率 | 句柄级时间线状态机（约 3 秒刷新）：中途关闭超分切琥珀色 **`已关闭超分`**，实时显示当前输入、渲染 → 输出分辨率与档位（含原生抗锯齿识别） |
-| **界面语言与字体** | 纯英文 UI（内嵌 Barlow 字体） | **中英双语切换**（跟随系统 / 简体中文 / English），SteamOS 原生中英字体（`Motiva Sans` + `Noto Sans CJK SC`） |
+| **界面语言与字体** | 英文 + 随 Steam 切简体中文（`v2.2.53` 起，内嵌 Barlow 字体） | **设置页自由切换**（跟随系统 / 简体中文 / English），前后端全双语 + SteamOS 原生中英字体（`Motiva Sans` + `Noto Sans CJK SC`） |
 | **联网与更新策略** | 后台定时检查插件与组件更新（1h / 6h / 24h） | **零后台定时联网**；改为「更多」页**纯手动触发**（Full/Lite 同规格自更新 + 一键手动更新 OptiScaler / OptiPatcher / 社区兼容库并**自动清理历史缓存与旧版孤立文件**） |
 | **社区兼容库利用** | 仅读取超分输入与 OptiPatcher 标记（静态快照） | **结构化规则引擎（`sml_compat.py` + `scripts/sync_compat.py`）**：自动应用 Linux 专属代理 DLL 与防崩 INI（如怪猎荒野 `Dxgi=false`、Avowed `AutoExposure`），并在卡片展示 FSR 4 防闪屏、`-dx12`、离线防封等中英避坑提示，支持插件内手动刷新 |
 | **AMD 文件源** | GitLab + 原作者 Cloudflare R2 备选源 | 仅使用公开 GitLab 源（`db1261/fsr4-files`），全程大小与 SHA-256 校验 |

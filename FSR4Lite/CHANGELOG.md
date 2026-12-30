@@ -2,6 +2,13 @@
 
 All notable changes to FSR4Lite On SteamOS, newest first.
 
+## [3.0.4] - 2026-12-30
+
+### 🔧 Improved & Synced
+- **Launch Options Edge Cases (`sml_opti.py`, synced from upstream `v2.2.53`):** upgraded `with_override()` and `without_override()` to edit `WINEDLLOVERRIDES` in place via regex spans—preserving quoted spaces in unrelated launch arguments (e.g. `CMD=~/"a  b.bat 'c  d.exe'"`), handling mixed single-quoted entries, and automatically re-quoting previously unquoted multi-DLL overrides while retaining comma-grouped DLL support.
+- **Upstream Fallback (`sml_assets.py`):** updated the pinned OptiScaler fallback build to `nightly-20261230` (`OptiScaler_v10.0.1-pre1_20261230_ae7530cf`).
+- **Docs (`README.md`, `README_EN.md`):** updated the upstream comparison table to accurately reflect upstream `v2.2.53` adding Steam-locale Simplified Chinese.
+
 ## [3.0.3] - 2026-12-29
 
 ### ✨ Added & Improved

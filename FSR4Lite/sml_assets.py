@@ -43,11 +43,11 @@ LITE_KEYS = ("Fsr4GpuSupport", "Fsr4Model")  # without them OptiScaler can't be 
 
 # The fallback for the first download when GitHub's API can't be reached (rate limit, outage): a known-good nightly.
 OPTISCALER = {
-    "name": "OptiScaler_v10.0.1-pre1_20261227_7e008081",
-    "url": "https://github.com/optiscaler/OptiScaler-nightly/releases/download/nightly-20261227/"
-           "OptiScaler_v10.0.1-pre1_20261227_7e008081.7z",
-    "size": 73023793,
-    "sha256": "b64c4e56588fbb654fc983f999da91209c7481c7b6bad4b16cdc15fdccad0ca7",
+    "name": "OptiScaler_v10.0.1-pre1_20261230_ae7530cf",
+    "url": "https://github.com/optiscaler/OptiScaler-nightly/releases/download/nightly-20261230/"
+           "OptiScaler_v10.0.1-pre1_20261230_ae7530cf.7z",
+    "size": 73074702,
+    "sha256": "ac8e7fbf7b55a27064dd6b2e4cae89fe25a056044510f7f5c2b46b57ac21f796",
     "folder": "optiscaler-20261024",  # where plugins before 2.2.17 kept it
 }
 FSR4_FILES = {
