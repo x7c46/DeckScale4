@@ -42,7 +42,7 @@ export function parseReleaseNotes(raw: string, lang: LangCode): NoteBlock[] {
     if (h) {
       const level = h[1].length;
       const title = cleanHeading(h[2], lang);
-      if (level <= 2 && /FSR4Lite/i.test(title)) continue; // Card title already shows version
+      if (level <= 2 && /DeckScale\s*4|FSR4Lite/i.test(title)) continue; // Card title already shows version
       if (STOP_SECTION_RE.test(title)) break;
       if (title) blocks.push({ kind: "heading", text: title });
       continue;
@@ -82,13 +82,13 @@ function renderInline(text: string): React.ReactNode[] {
     if (tok.startsWith("**") && tok.endsWith("**")) {
       const inner = tok.slice(2, -2).trim();
       out.push(
-        <strong key={`b${k++}`} className="sml-relb">
+        <strong key={`b${k++}`} className="ds4-relb">
           {renderCodeOnly(inner)}
         </strong>,
       );
     } else if (tok.startsWith("`") && tok.endsWith("`")) {
       out.push(
-        <code key={`c${k++}`} className="sml-relcode">
+        <code key={`c${k++}`} className="ds4-relcode">
           {tok.slice(1, -1)}
         </code>,
       );
@@ -108,7 +108,7 @@ function renderCodeOnly(text: string): React.ReactNode[] {
   while ((m = re.exec(text)) !== null) {
     if (m.index > last) out.push(text.slice(last, m.index));
     out.push(
-      <code key={`ic${k++}`} className="sml-relcode">
+      <code key={`ic${k++}`} className="ds4-relcode">
         {m[1]}
       </code>,
     );
@@ -152,9 +152,9 @@ export const ReleaseNotesBox: React.FC<{
   const flushItems = (keyPrefix: number) => {
     if (!pendingItems.length) return;
     rendered.push(
-      <ul key={`ul${keyPrefix}`} className="sml-rellist">
+      <ul key={`ul${keyPrefix}`} className="ds4-rellist">
         {pendingItems.map((it, idx) => (
-          <li key={idx} className="sml-relitem">
+          <li key={idx} className="ds4-relitem">
             {renderInline(it)}
           </li>
         ))}
@@ -171,13 +171,13 @@ export const ReleaseNotesBox: React.FC<{
     flushItems(i);
     if (b.kind === "heading") {
       rendered.push(
-        <div key={`h${i}`} className="sml-relhdr">
+        <div key={`h${i}`} className="ds4-relhdr">
           {b.text}
         </div>,
       );
     } else {
       rendered.push(
-        <p key={`p${i}`} className="sml-relp">
+        <p key={`p${i}`} className="ds4-relp">
           {renderInline(b.text)}
         </p>,
       );
@@ -186,12 +186,12 @@ export const ReleaseNotesBox: React.FC<{
   flushItems(visible.length);
 
   return (
-    <div className="sml-relnotes">
+    <div className="ds4-relnotes">
       {rendered}
       {(hiddenCount > 0 || (expanded && totalItems > DEFAULT_VISIBLE_ITEMS)) && (
         <DFL.DialogButton
           onGamepadFocus={onFocus}
-          className="sml-textbtn sml-reltoggle"
+          className="ds4-textbtn ds4-reltoggle"
           onClick={() => setExpanded((v) => !v)}
         >
           {expanded ? L.releaseNotesLess : L.releaseNotesMore(hiddenCount)}

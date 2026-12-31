@@ -12,9 +12,9 @@ import json
 import os
 import re
 
-import sml_i18n
+import ds4_i18n
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 WIKI_SOURCE_URL = "https://github.com/optiscaler/OptiScaler/wiki/Compatibility-List"
 WIKI_RAW_URL = "https://raw.githubusercontent.com/wiki/optiscaler/OptiScaler/Compatibility-List.md"
 WIKI_HOSTS = frozenset({"raw.githubusercontent.com"})
@@ -159,8 +159,125 @@ def extract_meta(notes):
     return meta
 
 
+def _split_table_row(line):
+    raw = line.strip()
+    if raw.startswith("|"):
+        raw = raw[1:]
+    if raw.endswith("|"):
+        raw = raw[:-1]
+    return [p.strip() for p in raw.split("|")]
+
+
+def _clean_notes(notes):
+    n = re.sub(r"<br\s*/?>", ". ", notes or "", flags=re.I)
+    n = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", n)
+    return re.sub(r"[*_`]", "", n).strip()
+
+
+def _extract_mod_name(notes):
+    n = _clean_notes(notes)
+    nl = n.lower()
+    for pattern, label in (
+        (r"erss-?fg", "ERSS-FG"),
+        (r"sekirotsr", "SekiroTSR"),
+        (r"warhammer3dlss", "Warhammer3DLSS"),
+        (r"p3r\s+enhanced", "P3R Enhanced"),
+        (r"pd-?upscaler|pdupscaler", "REFramework pd-upscaler + PDUpscaler"),
+        (r"prey\s+luma\s+remastered", "Prey Luma Remastered"),
+        (r"ff7\s+remake\s+luma", "FF7 Remake Luma"),
+        (r"luma(?:\s+framework)?\s+mod", "Luma Framework"),
+        (r"\bdlss\s+mod\b", "DLSS Mod"),
+    ):
+        if re.search(pattern, nl):
+            return label
+    return "3rd-party Upscaler Mod"
+
+
+def _parse_bridge_tables(md_text):
+    """Parse the 3 bridge/mod tables below '## Upscaler mods support' into compact [name, kind, info] rows:
+    - kind='mod':   Upscaler mods support (ERSS-FG, SekiroTSR, Luma game mods, etc.)
+    - kind='luma_ue': Luma Unreal Engine generic DX11 mod
+    - kind='unity': Unity Upscaler Bridge (cdozdil/UnityUpscalerBridge)"""
+    bridges = []
+    seen = {}
+    section = ""
+    for line in md_text.splitlines():
+        s = line.strip()
+        if s.startswith("## "):
+            hdr = s[3:].strip().lower()
+            if hdr.startswith("upscaler mods support"):
+                section = "mod"
+            elif hdr.startswith("luma unreal engine"):
+                section = "luma_ue"
+            elif hdr.startswith("unity upscaler bridge"):
+                section = "unity"
+            else:
+                section = ""
+            continue
+        if not section or "|" not in line:
+            continue
+        parts = _split_table_row(line)
+        if len(parts) < 4:
+            continue
+        name_raw, status_raw = parts[0], parts[1]
+        if name_raw in ("Game", "GAME NAME") or set(name_raw) <= {"-", " ", ":"}:
+            continue
+        if status_raw not in ("✅", "➖"):
+            continue
+        name = strip_md_link(name_raw)
+        if not name:
+            continue
+
+        info = {}
+        if section == "mod":
+            notes_raw = parts[3] if len(parts) > 3 else ""
+            nl = _clean_notes(notes_raw).lower()
+            info["mod"] = _extract_mod_name(notes_raw)
+            if "-dx11" in nl:
+                info["dx11"] = True
+        elif section == "luma_ue":
+            notes_raw = parts[3] if len(parts) > 3 else ""
+            nl = _clean_notes(notes_raw).lower()
+            if "-dx11" in nl:
+                info["dx11"] = True
+            if "engine.ini" in nl:
+                info["engine_ini"] = True
+            if re.search(r"\bin-game:.*(?:aa|taa|txaa|antialiasing)\b", nl):
+                info["in_game_aa"] = True
+        elif section == "unity":
+            if len(parts) < 6:
+                continue
+            upscaling_low = _clean_notes(parts[2]).lower()
+            inputs_low = _clean_notes(parts[3]).lower()
+            notes_low = _clean_notes(parts[5]).lower()
+            if "yes" in upscaling_low:
+                info["upscaling"] = "yes"
+            elif "dlaa" in upscaling_low:
+                info["upscaling"] = "dlaa"
+            if "force taa" in inputs_low or "force taa on required" in notes_low:
+                info["force_taa"] = True
+            if "not recommended" in notes_low:
+                info["not_rec"] = True
+            if "anti-cheat" in notes_low or "own risk" in notes_low:
+                info["online"] = "risk"
+            if "objectmotion" in notes_low or "camera motion vectors" in notes_low:
+                info["motion_fix"] = True
+
+        key = (section, name.lower())
+        row = [name, section, info] if info else [name, section]
+        if key in seen:
+            idx = seen[key]
+            if len(info) > len(bridges[idx][2] if len(bridges[idx]) > 2 else {}):
+                bridges[idx] = row
+            continue
+        seen[key] = len(bridges)
+        bridges.append(row)
+    return bridges
+
+
 def parse_wiki_markdown(md_text, date_str=""):
-    """Parse OptiScaler Compatibility-List.md into a validated schema v2 compat.json dictionary."""
+    """Parse OptiScaler Compatibility-List.md into a validated schema v3 compat.json dictionary
+    (main 'games' table + separate 'bridges' table for Unity Upscaler Bridge, Luma UE, and 3rd-party mods)."""
     if not isinstance(md_text, str) or "Compatibility" not in md_text:
         raise ValueError("Compatibility-List markdown appears invalid or truncated")
     main_section = md_text.split("## Upscaler mods support")[0]
@@ -169,12 +286,7 @@ def parse_wiki_markdown(md_text, date_str=""):
     for line in main_section.splitlines():
         if "|" not in line:
             continue
-        raw = line.strip()
-        if raw.startswith("|"):
-            raw = raw[1:]
-        if raw.endswith("|"):
-            raw = raw[:-1]
-        parts = [p.strip() for p in raw.split("|")]
+        parts = _split_table_row(line)
         if len(parts) < 4:
             continue
         name_raw, status_raw, inputs_raw, op_raw = parts[:4]
@@ -216,17 +328,31 @@ def parse_wiki_markdown(md_text, date_str=""):
     if len(games) < MIN_GAMES:
         raise ValueError(f"Parsed only {len(games)} games from Compatibility-List (expected >= {MIN_GAMES})")
 
+    bridges = _parse_bridge_tables(md_text)
     day = date_str or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
-    return {
+    out = {
         "schema": SCHEMA_VERSION,
         "source": WIKI_SOURCE_URL,
         "date": day,
         "games": games,
     }
+    if bridges:
+        out["bridges"] = bridges
+    return out
 
 
 def canonical_games_sha256(games):
     payload = json.dumps(games, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def canonical_compat_sha256(data):
+    """Canonical hash across both main games and bridge entries so updates to either table trigger a refresh."""
+    core = {
+        "games": (data or {}).get("games", []),
+        "bridges": (data or {}).get("bridges", []),
+    }
+    payload = json.dumps(core, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -268,24 +394,94 @@ def pick_best_compat_path(bundled_path, data_dir=None):
     b_date = str(bundled_data.get("date") or "")
     if u_date > b_date:
         return user_path
-    if u_date == b_date and canonical_games_sha256(user_data["games"]) != canonical_games_sha256(bundled_data["games"]):
+    if u_date == b_date and canonical_compat_sha256(user_data) != canonical_compat_sha256(bundled_data):
         return user_path
     return bundled_path
 
 
 def compat_info(path):
-    """Summary metadata for UI display: {date, count, schema, rules_count}."""
+    """Summary metadata for UI display: {date, count, bridges_count, total_count, schema, rules_count}."""
     data = load_compat_file(path)
     if not data:
-        return {"date": "", "count": 0, "schema": 0, "rules_count": 0}
+        return {"date": "", "count": 0, "bridges_count": 0, "total_count": 0, "schema": 0, "rules_count": 0}
     games = data.get("games", [])
+    bridges = data.get("bridges", []) if isinstance(data.get("bridges"), list) else []
     rules_count = sum(1 for g in games if isinstance(g, list) and len(g) >= 5 and isinstance(g[4], dict) and g[4])
     return {
         "date": str(data.get("date") or ""),
         "count": len(games),
+        "bridges_count": len(bridges),
+        "total_count": len(games) + len(bridges),
         "schema": int(data.get("schema", 1) or 1),
         "rules_count": rules_count,
     }
+
+
+def format_bridge_tip(kind, info=None):
+    """Render concise bilingual card tip for a Wiki bridge/mod table entry ('unity', 'luma_ue', 'mod')."""
+    info = info if isinstance(info, dict) else {}
+    en = ds4_i18n.is_en()
+    if kind == "unity":
+        parts = []
+        up = info.get("upscaling")
+        if up == "yes":
+            parts.append(
+                "Community tested with UnityUpscalerBridge (supports downscaled FSR 4 upscaling)."
+                if en else
+                "社区实测支持 UnityUpscalerBridge（支持完整降分辨率 FSR 4 超分）。"
+            )
+        elif up == "dlaa":
+            parts.append(
+                "Community tested with UnityUpscalerBridge (Native AA 1.0x only—improves sharpness/AA, does not boost FPS)."
+                if en else
+                "社区实测支持 UnityUpscalerBridge（仅原生抗锯齿 1.0x，提升清晰度而非提帧）。"
+            )
+        else:
+            parts.append(
+                "Community tested with UnityUpscalerBridge."
+                if en else
+                "社区实测支持 UnityUpscalerBridge 桥接。"
+            )
+        if info.get("force_taa"):
+            parts.append(
+                "Requires Force TAA enabled in Unity Bridge options."
+                if en else
+                "需开启下方「强制开启 TAA (ForceTaa)」开关。"
+            )
+        if info.get("not_rec"):
+            parts.append(
+                "Note: Wiki does not recommend upscaling here due to artstyle changes."
+                if en else
+                "提示：Wiki 标注此游戏画风受影响，不推荐强开。"
+            )
+        if info.get("online") == "risk":
+            parts.append(
+                "Warning: online game with anti-cheat—use at your own risk."
+                if en else
+                "警告：含反作弊网游，存在封号风险，请谨慎使用。"
+            )
+        return " ".join(parts)
+
+    if kind == "luma_ue":
+        extras = []
+        if info.get("dx11"):
+            extras.append("-dx11" if en else "需加 -dx11 启动项")
+        if info.get("engine_ini"):
+            extras.append("extra Engine.ini commands" if en else "需按 Luma 文档改 Engine.ini")
+        if info.get("in_game_aa"):
+            extras.append("in-game TAA enabled" if en else "游戏内需开启 TAA")
+        tail = (f" ({', '.join(extras)})" if en else f"（{'，'.join(extras)}）") if extras else ""
+        if en:
+            return f"No built-in upscaler; community supports Luma Unreal Engine (DX11) + OptiScaler chaining{tail}. Once Luma is placed in the game folder, DeckScale 4 chains it automatically."
+        return f"原版无超分；社区支持通过 Luma Unreal Engine（DX11）串联 OptiScaler{tail}。手动放入 Luma 后本插件会自动串联并写入安全配置。"
+
+    if kind == "mod":
+        mod = info.get("mod") or "3rd-party Upscaler Mod"
+        dx11_note = (" (requires -dx11)" if en else "（需加 -dx11 启动项）") if info.get("dx11") else ""
+        if en:
+            return f"Requires external community mod ({mod}){dx11_note} to provide DLSS/FSR/XeSS inputs before OptiScaler can convert them to FSR 4."
+        return f"原版无超分，需先安装第三方社区 Mod（{mod}）{dx11_note} 提供超分输入，再由本插件转为 FSR 4。"
+    return ""
 
 
 def format_meta_tips(meta, skip_ini_note=False, skip_proxy_note=False):
@@ -297,82 +493,82 @@ def format_meta_tips(meta, skip_ini_note=False, skip_proxy_note=False):
     proxy = meta.get("proxy")
     if proxy and not skip_proxy_note and proxy in PROXY_VALID and proxy != "dxgi.dll":
         if meta.get("proxy_linux"):
-            parts.append(sml_i18n.tr(
+            parts.append(ds4_i18n.tr(
                 f"已按 Linux 社区兼容库优先选用代理 {proxy}。",
                 f"Auto-selected Linux-recommended proxy {proxy}.",
             ))
         else:
-            parts.append(sml_i18n.tr(
+            parts.append(ds4_i18n.tr(
                 f"已按社区兼容库优先选用代理 {proxy}。",
                 f"Auto-selected community-recommended proxy {proxy}.",
             ))
     ini = meta.get("ini")
     if ini and not skip_ini_note:
-        summary = "、".join(f"{k}={v}" for _, k, v in ini) if not sml_i18n.is_en() else ", ".join(f"{k}={v}" for _, k, v in ini)
-        parts.append(sml_i18n.tr(
+        summary = "、".join(f"{k}={v}" for _, k, v in ini) if not ds4_i18n.is_en() else ", ".join(f"{k}={v}" for _, k, v in ini)
+        parts.append(ds4_i18n.tr(
             f"已自动写入社区推荐稳定项（{summary}）。",
             f"Auto-applied community stability setting(s): {summary}.",
         ))
     # DX12 guidance (critical on SteamOS RADV)
     dx12 = meta.get("dx12")
     if dx12 == "linux_required":
-        parts.append(sml_i18n.tr(
+        parts.append(ds4_i18n.tr(
             "SteamOS 下必须在游戏启动选项中添加 -dx12，否则开场画面可能闪退。",
             "SteamOS requires -dx12 in Steam launch options to prevent intro-screen crashes.",
         ))
     elif dx12 in ("-dx12", "-force-d3d12"):
-        parts.append(sml_i18n.tr(
+        parts.append(ds4_i18n.tr(
             f"建议在 Steam 启动选项添加 {dx12}（SteamOS 下 DX11 互操作易掉帧或闪烁）。",
             f"Tip: add {dx12} to Steam launch options (DX11 interop can drop FPS or shimmer on SteamOS).",
         ))
     elif dx12 == "settings":
-        parts.append(sml_i18n.tr(
+        parts.append(ds4_i18n.tr(
             "建议在游戏画面设置中选择 DirectX 12 模式以获得最佳 FSR 4 性能。",
             "Tip: select DirectX 12 in graphics settings for best FSR 4 performance.",
         ))
     # FSR 4 Non-Linear Color Space hint
     nl = meta.get("fsr4_nl")
     if nl == "srgb":
-        parts.append(sml_i18n.tr(
+        parts.append(ds4_i18n.tr(
             "若 FSR 4 出现闪屏、黑屏或鬼影，可在 OptiScaler.ini 的 [FSR] 开启 FsrNonLinearSRGB=true（或在菜单勾选 Non-Linear sRGB）。",
             "If FSR 4 flickers or flashes, set FsrNonLinearSRGB=true under [FSR] in OptiScaler.ini (or enable Non-Linear sRGB in the menu).",
         ))
     elif nl == "pq":
-        parts.append(sml_i18n.tr(
+        parts.append(ds4_i18n.tr(
             "若 FSR 4 画面闪烁或暗部异常，可在 OptiScaler.ini 的 [FSR] 开启 FsrNonLinearPQ=true（或在菜单勾选 Non-Linear PQ）。",
             "If FSR 4 flickers or shows artifacts, set FsrNonLinearPQ=true under [FSR] in OptiScaler.ini (or enable Non-Linear PQ in the menu).",
         ))
     elif nl == "auto":
-        parts.append(sml_i18n.tr(
+        parts.append(ds4_i18n.tr(
             "若 FSR 4 出现闪屏或黑屏，可在 OptiScaler.ini 的 [FSR] 开启 FsrNonLinearColorSpace=true。",
             "If FSR 4 flickers or black-screens, set FsrNonLinearColorSpace=true under [FSR] in OptiScaler.ini.",
         ))
     # Unreal Engine DX11 shimmer note
     if meta.get("ue_dx11"):
-        parts.append(sml_i18n.tr(
+        parts.append(ds4_i18n.tr(
             "若在 DX11 模式下画面闪烁，可在游戏 Engine.ini 添加 r.NGX.DLSS.DilateMotionVectors=0。",
             "If DX11 mode shimmers, add r.NGX.DLSS.DilateMotionVectors=0 to Engine.ini.",
         ))
     # Linux Proton requirement
     if meta.get("linux_proton"):
-        parts.append(sml_i18n.tr(
+        parts.append(ds4_i18n.tr(
             "SteamOS 下建议使用最新 Proton Experimental（或 Proton 11+）以支持 Vulkan 桥接 FSR 4。",
             "On SteamOS, use the latest Proton Experimental (or Proton 11+) for Vulkan-to-DX12 FSR 4.",
         ))
     # Online / anti-cheat warnings
     online = meta.get("online")
     if online == "offline":
-        parts.append(sml_i18n.tr(
+        parts.append(ds4_i18n.tr(
             "注意：仅限离线模式使用，联机可能触发反作弊。",
             "Note: offline mode only; online play may trigger anti-cheat.",
         ))
     elif online == "disable_ac":
-        parts.append(sml_i18n.tr(
+        parts.append(ds4_i18n.tr(
             "注意：需先关闭反作弊（EAC / BattlEye）才可加载 OptiScaler。",
             "Note: disable anti-cheat (EAC / BattlEye) first before loading OptiScaler.",
         ))
     elif online == "risk":
-        parts.append(sml_i18n.tr(
+        parts.append(ds4_i18n.tr(
             "警告：此为在线网游，注入 OptiScaler 存在封号风险，请谨慎使用。",
             "Warning: online game—using OptiScaler carries ban risk; use at your own discretion.",
         ))

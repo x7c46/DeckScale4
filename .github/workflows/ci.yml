@@ -21,7 +21,7 @@ jobs:
           python-version: "3.13"
 
       - name: Typecheck and build frontend
-        working-directory: FSR4Lite
+        working-directory: DeckScale4
         run: |
           npm install --no-audit --no-fund
           npm run typecheck
@@ -36,5 +36,5 @@ jobs:
       - name: Upload Lite ZIP artifact
         uses: actions/upload-artifact@v7
         with:
-          name: FSR4Lite-On-SteamOS-lite
+          name: DeckScale4-lite
           path: dist-releases/*-lite.zip

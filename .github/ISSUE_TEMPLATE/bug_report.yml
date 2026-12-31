@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        提交前建议先在插件内打开该游戏的 **「检查配置 → 导出诊断报告到 Downloads」**（`Check setup → Save diagnostic report to Downloads`），把 `~/Downloads/fsr4lite-report-<appid>.txt` 的内容粘贴到下方，方便快速定位。
+        提交前建议先在插件内打开该游戏的 **「检查配置 → 导出报告」**（`Check setup → Save report`），把 `~/Downloads/deckscale4-report-<appid>.txt` 的内容粘贴到下方，方便快速定位。
   - type: dropdown
     id: edition
     attributes:
@@ -20,7 +20,7 @@ body:
     id: version
     attributes:
       label: 插件版本号 / Plugin Version
-      placeholder: "例如 v3.0.3"
+      placeholder: "例如 v3.1.0"
     validations:
       required: true
   - type: input
@@ -47,6 +47,6 @@ body:
   - type: textarea
     id: report
     attributes:
-      label: 诊断报告 / Diagnostic Report (fsr4lite-report-*.txt)
-      description: 可直接粘贴 ~/Downloads/fsr4lite-report-<appid>.txt 内容（或拖拽上传文件）
+      label: 诊断报告 / Diagnostic Report (deckscale4-report-*.txt)
+      description: 可直接粘贴 ~/Downloads/deckscale4-report-<appid>.txt 内容（或拖拽上传文件）
       render: text

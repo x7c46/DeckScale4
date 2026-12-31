@@ -1,7 +1,7 @@
 blank_issues_enabled: true
 contact_links:
   - name: Releases / 下载最新插件安装包
-    url: https://github.com/x7c46/FSR4Lite-On-SteamOS/releases/latest
+    url: https://github.com/x7c46/DeckScale4/releases/latest
     about: 下载最新 Full / Lite 安装包并查看更新说明。
   - name: OptiScaler Compatibility List
     url: https://github.com/optiscaler/OptiScaler/wiki/Compatibility-List

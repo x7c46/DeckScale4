@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Steam Machine Life (DeckyKit dk_update)
 # Copyright (c) 2026 x7c46 (variant-matched Full/Lite updates & bilingual messages)
 
-"""Manual GitHub release check and verified ZIP download for FSR4Lite On SteamOS.
+"""Manual GitHub release check and verified ZIP download for DeckScale 4.
 
 Guarantees:
 - Triggered ONLY by explicit user action (never background-polled).
@@ -26,7 +26,7 @@ import zipfile
 
 import dk_fs
 import dk_net
-import sml_i18n
+import ds4_i18n
 
 API_HOSTS = frozenset({"api.github.com"})
 ASSET_HOSTS = frozenset({"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"})
@@ -46,7 +46,7 @@ class UpdateError(Exception):
 
 
 def _t(zh, en):
-    return sml_i18n.tr(zh, en)
+    return ds4_i18n.tr(zh, en)
 
 
 def version_tuple(value):
@@ -86,8 +86,8 @@ class Updates:
     def __init__(self, *, repo, folder, asset_prefix, variant, plugin_name, current, home, package_name=None,
                  required=REQUIRED, forbidden_paths=(), max_download=96 << 20, max_expanded=192 << 20,
                  max_members=1024, logger=None, flags=None):
-        """repo: 'owner/name'; folder: top-level folder inside ZIP ('FSR4Lite');
-        asset_prefix: release ZIP prefix (e.g. 'FSR4Lite-On-SteamOS'); variant: 'full' or 'lite'."""
+        """repo: 'owner/name'; folder: top-level folder inside ZIP ('DeckScale4');
+        asset_prefix: release ZIP prefix (e.g. 'DeckScale4'); variant: 'full' or 'lite'."""
         self.repo = repo
         self.folder = folder
         self.asset_prefix = asset_prefix
@@ -202,7 +202,7 @@ class Updates:
                 headers={
                     "Accept": "application/vnd.github+json",
                     "X-GitHub-Api-Version": "2022-11-28",
-                    "User-Agent": "FSR4Lite-On-SteamOS",
+                    "User-Agent": "DeckScale4-SteamOS",
                 },
                 deadline=METADATA_SECONDS,
                 cancel=self._closed.is_set,
@@ -387,9 +387,10 @@ class Updates:
         return True
 
     def _cleanup_old_zips(self, keep_name):
-        """Remove older downloaded ZIP packages of this plugin from ~/Downloads while leaving keep_name and all other
-        files untouched."""
-        pat = re.compile(rf"^{re.escape(self.asset_prefix)}-[0-9]+(?:\.[0-9]+)+-(?:full|lite)\.zip$", re.I)
+        """Remove older downloaded ZIP packages of this plugin (including pre-rebrand FSR4Lite-On-SteamOS ZIPs)
+        from ~/Downloads while leaving keep_name and all other files untouched."""
+        prefixes = "|".join(re.escape(p) for p in dict.fromkeys((self.asset_prefix, "FSR4Lite-On-SteamOS")))
+        pat = re.compile(rf"^(?:{prefixes})-[0-9]+(?:\.[0-9]+)+-(?:full|lite)\.zip$", re.I)
         folder = downloads_dir(self.home)
         removed = []
         try:
@@ -450,7 +451,7 @@ class Updates:
                         release["sha256"],
                         hosts=ASSET_HOSTS,
                         redirects=REDIRECT_HOSTS,
-                        headers={"User-Agent": "FSR4Lite-On-SteamOS"},
+                        headers={"User-Agent": "DeckScale4"},
                         deadline=DOWNLOAD_SECONDS,
                         cancel=self._closed.is_set,
                     )

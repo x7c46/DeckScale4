@@ -134,10 +134,10 @@ def disable(manifest, appid, launch_options):
             if os.path.exists(path + BACKUP) and not os.path.exists(path):
                 os.rename(path + BACKUP, path)
             elif os.path.exists(path + BACKUP):
-                os.remove(path + BACKUP)
+                # Conflict: current file was modified/replaced so it stays; never delete the user's backup!
+                kept.append(name + BACKUP)
         except OSError:
             kept.append(name + BACKUP)
-    kept = [k for k in kept if k not in entry.get("backups", [])]
     try:
         os.remove(os.path.join(entry["target_dir"], LITE + LIB_OFF))
     except OSError:

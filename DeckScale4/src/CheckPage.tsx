@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Steam Machine Life
-// Copyright (c) 2026 x7c46 (native Vulkan diagnostics & bilingual UI)
+// Copyright (c) 2026 x7c46 (DeckScale 4: exact conflict echo, launch preview & <GameDir> log path folding)
 
 import * as React from "react";
 import * as DFL from "@decky/ui";
@@ -18,7 +18,49 @@ interface CheckItem {
 }
 
 const ICON: Record<Tone, string> = { good: "✓", warn: "!", bad: "✕" };
-const COLOR: Record<Tone, string> = { good: "#3fd68f", warn: "#f5c96b", bad: "#ff8a95" };
+const COLOR: Record<Tone, string> = { good: "#39996d", warn: "#d4a13e", bad: "#d96b75" };
+const CONFLICT_RE = /(?:^|[\s"';])(mako-run|lsfg-vk|lsfg)(?=[\s"';=]|$)/gi;
+
+function escapeRe(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function findConflictTokens(options: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const text = options || "";
+  for (const m of text.matchAll(CONFLICT_RE)) {
+    const tok = m[1];
+    const low = tok.toLowerCase();
+    if (!seen.has(low)) {
+      seen.add(low);
+      out.push(tok);
+    }
+  }
+  return out;
+}
+
+export function foldLogLine(line: string, exeDir: string): string {
+  let out = line;
+  const cleanDir = (exeDir || "").replace(/[\\/]+$/, "");
+  if (cleanDir) {
+    const posixDir = cleanDir.replace(/\\/g, "/");
+    const winDir = (posixDir.startsWith("/") ? `Z:${posixDir}` : posixDir).replace(/\//g, "\\");
+    // Fold Windows Z:\... path and POSIX /... path to <GameDir>
+    out = out.replace(new RegExp(escapeRe(winDir), "gi"), "<GameDir>");
+    out = out.replace(new RegExp(escapeRe(posixDir), "gi"), "<GameDir>");
+    // Also fold alternate Proton drive letters (e.g. S:\steamapps\common\<Folder>\...)
+    const saIdx = posixDir.toLowerCase().indexOf("/steamapps/common/");
+    if (saIdx >= 0) {
+      const tailWin = posixDir.slice(saIdx + 1).replace(/\//g, "\\");
+      out = out.replace(new RegExp(`[A-Za-z]:\\\\${escapeRe(tailWin)}`, "gi"), "<GameDir>");
+    }
+  }
+  // Fallback shortening for any remaining Steam root paths
+  out = out.replace(/[A-Za-z]:\\home\\[^\\]+\\.local\\share\\Steam\\steamapps\\common\\/gi, "<Steam>\\");
+  out = out.replace(/\/home\/[^/]+\/\.local\/share\/Steam\/steamapps\/common\//gi, "<Steam>/");
+  return out;
+}
 
 function protonCheck(proton: string, L: Strings): CheckItem {
   const p = proton.toLowerCase();
@@ -43,7 +85,7 @@ function buildChecks(d: DiagReport, options: string, L: Strings): CheckItem[] {
         : { tone: "bad", title: L.chkNativeFilesBad, detail: L.chkNativeFilesBadDesc, fixable: true },
     );
     if (d.native_env_var) {
-      const envEsc = d.native_env_var.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const envEsc = escapeRe(d.native_env_var);
       const hasEnv = new RegExp(`(?:^|\\s)${envEsc}=`, "i").test(options || "") && /%command%/.test(options || "");
       out.push(
         hasEnv
@@ -81,14 +123,26 @@ function buildChecks(d: DiagReport, options: string, L: Strings): CheckItem[] {
         : { tone: "good", title: d.opti_build, detail: L.chkOptiBuildDiff(d.opti_current) },
     );
   }
-  const name = d.proxy.replace(/\.dll$/i, "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const name = escapeRe(d.proxy.replace(/\.dll$/i, ""));
   out.push(
     new RegExp(`WINEDLLOVERRIDES=["']?([^\\s"']*[;,])?${name}(,[^;="']*)*=n\\b`, "i").test(options)
       ? { tone: "good", title: L.chkLaunchOk, detail: L.chkLaunchOkDesc }
       : { tone: "bad", title: L.chkLaunchBad, detail: L.chkLaunchBadDesc, fixable: true },
   );
-  if (/mako-run|\blsfg\b/i.test(options || "")) {
-    out.push({ tone: "warn", title: L.chkThirdPartyLayerTitle, detail: L.chkThirdPartyLayerDesc });
+  const conflicts = findConflictTokens(options);
+  if (conflicts.length) {
+    const joined = conflicts.join(L.listSep);
+    out.push({ tone: "warn", title: L.chkConflictTitle(joined), detail: L.chkConflictDesc(joined) });
+  }
+  if (d.luma) {
+    out.push({ tone: "good", title: L.chkLumaOkTitle, detail: L.chkLumaOkDesc });
+  }
+  if (d.unity_bridge) {
+    out.push({
+      tone: "good",
+      title: L.chkUnityOkTitle(d.unity_bridge),
+      detail: L.chkUnityOkDesc(!!d.unity_force_taa),
+    });
   }
   if (d.rdr2_vulkan) {
     out.push({ tone: "bad", title: L.chkRdr2VulkanTitle, detail: L.chkRdr2VulkanDesc });
@@ -102,8 +156,7 @@ function buildChecks(d: DiagReport, options: string, L: Strings): CheckItem[] {
     );
   } else if (d.compat_dx12 === "-dx12" || d.compat_dx12 === "-force-d3d12") {
     const arg = d.compat_dx12;
-    const escaped = arg.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const hasArg = new RegExp(`(?:^|\\s)${escaped}(?:\\s|$)`, "i").test(options || "");
+    const hasArg = new RegExp(`(?:^|\\s)${escapeRe(arg)}(?:\\s|$)`, "i").test(options || "");
     out.push(
       hasArg
         ? { tone: "good", title: L.chkCompatDx12OkTitle(arg), detail: L.chkCompatDx12OkDesc }
@@ -136,6 +189,7 @@ export const CheckPage: React.FC<{ appid: number; onFix: () => Promise<void>; L:
   const [error, setError] = React.useState("");
   const [working, setWorking] = React.useState(false);
   const [saved, setSaved] = React.useState("");
+  const [launchOpen, setLaunchOpen] = React.useState(false);
   const [details, setDetails] = React.useState(false);
 
   const load = React.useCallback(async () => {
@@ -175,36 +229,42 @@ export const CheckPage: React.FC<{ appid: number; onFix: () => Promise<void>; L:
   const list = buildChecks(report, options, L);
   const fixable = report.installed && list.some((c) => c.fixable);
   const issues = list.filter((c) => c.tone !== "good").length;
+  const cardTone = issues === 0 ? "good" : list.some((c) => c.tone === "bad") ? "bad" : "warn";
+  const foldedLogs = report.log_lines.map((line) => foldLogLine(line, report.exe_dir));
 
   return (
     <>
       <DFL.PanelSection>
         <DFL.PanelSectionRow>
-          <div className="sml-card">
-            <div className="sml-cardlabel">{L.currentGameLabel}</div>
-            <div className="sml-game">{report.name}</div>
-            <div className="sml-note" style={{ marginBottom: 10 }}>
-              {issues === 0 ? L.allChecksOk : L.checksNeedAttention(issues)}
+          <div className={`ds4-card ${cardTone}`}>
+            <div className="ds4-nowtop">
+              <div className="ds4-game" style={{ flex: 1, minWidth: 0 }}>{report.name}</div>
+              <span className={`ds4-state ${issues === 0 ? "good" : cardTone}`}>
+                {issues === 0 ? L.allChecksOk : L.checksNeedAttention(issues)}
+              </span>
             </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              {fixable && (
-                <DFL.DialogButton
-                  onGamepadFocus={keepInView}
-                  className="sml-primary"
-                  onClick={async () => {
-                    if (working) return;
-                    setWorking(true);
-                    await onFix();
-                    setWorking(false);
-                    load();
-                  }}
-                >
-                  {working ? L.fixing : L.fixSetupBtn}
-                </DFL.DialogButton>
-              )}
+            {fixable && (
               <DFL.DialogButton
                 onGamepadFocus={keepInView}
-                className="sml-primary quiet"
+                className="ds4-primary next"
+                onClick={async () => {
+                  if (working) return;
+                  setWorking(true);
+                  await onFix();
+                  setWorking(false);
+                  load();
+                }}
+              >
+                {working ? L.fixing : L.fixSetupBtn}
+              </DFL.DialogButton>
+            )}
+            <DFL.Focusable flow-children="horizontal" className="ds4-btn-grid">
+              <DFL.DialogButton onGamepadFocus={keepInView} className="ds4-primary quiet ds4-btn-sm" onClick={load}>
+                {L.recheckBtn}
+              </DFL.DialogButton>
+              <DFL.DialogButton
+                onGamepadFocus={keepInView}
+                className="ds4-primary quiet ds4-btn-sm"
                 onClick={async () => {
                   const r = await saveReport(appid);
                   setSaved(r.ok ? (r.saved ?? "") : (r.error ?? ""));
@@ -212,12 +272,9 @@ export const CheckPage: React.FC<{ appid: number; onFix: () => Promise<void>; L:
               >
                 {L.saveReportBtn}
               </DFL.DialogButton>
-              <DFL.DialogButton onGamepadFocus={keepInView} className="sml-primary quiet" onClick={load}>
-                {L.recheckBtn}
-              </DFL.DialogButton>
-            </div>
+            </DFL.Focusable>
             {saved && (
-              <div className="sml-note">
+              <div className="ds4-note">
                 {L.savedToPrefix}
                 {saved.replace(/^\/home\/[^/]+/, "~")}
               </div>
@@ -225,13 +282,14 @@ export const CheckPage: React.FC<{ appid: number; onFix: () => Promise<void>; L:
           </div>
         </DFL.PanelSectionRow>
       </DFL.PanelSection>
-      <div className="sml-sect">{L.diagDetailsHeader}</div>
+
+      <div className="ds4-sect">{L.diagDetailsHeader}</div>
       <DFL.PanelSection>
         {list.map((c, i) => (
           <DFL.PanelSectionRow key={i}>
             <DFL.Field
               focusable
-              className="sml-inforow"
+              className="ds4-inforow"
               label={
                 <span>
                   <span style={{ color: COLOR[c.tone], fontWeight: 500, marginRight: 8 }}>{ICON[c.tone]}</span>
@@ -242,14 +300,43 @@ export const CheckPage: React.FC<{ appid: number; onFix: () => Promise<void>; L:
             />
           </DFL.PanelSectionRow>
         ))}
+
+        <DFL.PanelSectionRow key="launch-head">
+          <DFL.Field
+            focusable
+            highlightOnFocus
+            className="ds4-linkrow"
+            onActivate={() => setLaunchOpen(!launchOpen)}
+            label={L.launchOptsTitle}
+            description={L.launchOptsDesc}
+            childrenLayout="inline"
+            childrenContainerWidth="min"
+            verticalAlignment="center"
+          >
+            <span className="ds4-chev" style={{ transform: launchOpen ? "rotate(90deg)" : "none" }}>
+              {"\u203A"}
+            </span>
+          </DFL.Field>
+        </DFL.PanelSectionRow>
+        {launchOpen && (
+          <DFL.PanelSectionRow key="launch-body">
+            <DFL.Field
+              focusable
+              className="ds4-logrow"
+              bottomSeparator="none"
+              description={<div className="ds4-logbox">{options.trim() || L.launchOptsEmpty}</div>}
+            />
+          </DFL.PanelSectionRow>
+        )}
       </DFL.PanelSection>
-      {report.log_lines.length > 0 && (
+
+      {foldedLogs.length > 0 && (
         <DFL.PanelSection>
           <DFL.PanelSectionRow key="log-head">
             <DFL.Field
               focusable
               highlightOnFocus
-              className="sml-linkrow"
+              className="ds4-linkrow"
               onActivate={() => setDetails(!details)}
               label={report.native_vk ? L.nativeLogTitle : L.optiLogTitle}
               description={report.native_vk ? L.nativeLogDesc : L.optiLogDesc}
@@ -257,7 +344,7 @@ export const CheckPage: React.FC<{ appid: number; onFix: () => Promise<void>; L:
               childrenContainerWidth="min"
               verticalAlignment="center"
             >
-              <span className="sml-chev" style={{ transform: details ? "rotate(90deg)" : "none" }}>
+              <span className="ds4-chev" style={{ transform: details ? "rotate(90deg)" : "none" }}>
                 {"\u203A"}
               </span>
             </DFL.Field>
@@ -266,9 +353,9 @@ export const CheckPage: React.FC<{ appid: number; onFix: () => Promise<void>; L:
             <DFL.PanelSectionRow key="log-body">
               <DFL.Field
                 focusable
-                className="sml-logrow"
+                className="ds4-logrow"
                 bottomSeparator="none"
-                description={<div className="sml-logbox">{report.log_lines.join("\n")}</div>}
+                description={<div className="ds4-logbox">{foldedLogs.join("\n")}</div>}
               />
             </DFL.PanelSectionRow>
           )}

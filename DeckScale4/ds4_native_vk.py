@@ -20,7 +20,7 @@ import shutil
 import time
 
 import dk_fs
-import sml_i18n
+import ds4_i18n
 
 SO_NAME = "amd_fidelityfx_upscaler_vk.so"
 LOG_ENV = "FSR4UP_LOG"
@@ -162,7 +162,7 @@ def profile_texts(profile_id):
     p = get_profile(profile_id)
     if not p:
         return [], "", "", ""
-    if sml_i18n.is_en():
+    if ds4_i18n.is_en():
         return (
             list(p.get("upscalers_en") or p["upscalers"]),
             p.get("tip_en", p["tip"]),
@@ -477,7 +477,7 @@ def _copy_so_atomic(src, dst, src_hash=None, dst_hash=None):
         except OSError:
             pass
     os.makedirs(os.path.dirname(dst), exist_ok=True)
-    tmp = f"{dst}.fsr4lite-tmp-{os.getpid()}"
+    tmp = f"{dst}.ds4-tmp-{os.getpid()}"
     try:
         shutil.copyfile(src, tmp)
         try:
@@ -511,12 +511,12 @@ def install(game, so_src, data_dir, launch_options, existing_entry=None):
     Returns (registry_entry, new_launch_options)."""
     profile = get_profile(game.get("native_profile"))
     if not profile or not profile["supported"]:
-        raise NativeInstallError(game.get("broken") or sml_i18n.tr(
+        raise NativeInstallError(game.get("broken") or ds4_i18n.tr(
             "此原生 Linux 游戏暂不支持 FSR 4。",
             "This native Linux game does not support external FSR 4 yet.",
         ))
     if not source_ready(so_src):
-        raise NativeInstallError(sml_i18n.tr(
+        raise NativeInstallError(ds4_i18n.tr(
             f"插件内缺少原生库文件 assets/{SO_NAME}，请重新安装完整版（Full）插件包。",
             f"Missing native library assets/{SO_NAME}. Install the Full edition ZIP to enable native Linux games.",
         ))
@@ -562,12 +562,12 @@ def install(game, so_src, data_dir, launch_options, existing_entry=None):
             so_hash = _copy_so_atomic(so_src, target_so, src_hash=src_hash, dst_hash=cur_hash)
             env_map[LOG_ENV] = log_file
         else:
-            raise NativeInstallError(sml_i18n.tr(
+            raise NativeInstallError(ds4_i18n.tr(
                 f"未知的原生部署模式：{profile['deploy']}",
                 f"Unknown native deployment mode: {profile['deploy']}",
             ))
     except OSError as e:
-        raise NativeInstallError(sml_i18n.tr(
+        raise NativeInstallError(ds4_i18n.tr(
             f"无法部署 {SO_NAME}（{dk_fs.shown(e)}）。",
             f"Could not deploy {SO_NAME} ({dk_fs.shown(e)}).",
         )) from e
@@ -610,7 +610,7 @@ def uninstall(entry, launch_options):
             try:
                 cur_hash = dk_fs.sha256_file(target_so) if os.path.isfile(target_so) else ""
             except OSError as e:
-                raise NativeInstallError(sml_i18n.tr(
+                raise NativeInstallError(ds4_i18n.tr(
                     f"无法校验 {SO_NAME}（{dk_fs.shown(e)}）。",
                     f"Could not verify {SO_NAME} ({dk_fs.shown(e)}).",
                 )) from e
@@ -620,7 +620,7 @@ def uninstall(entry, launch_options):
                     os.remove(target_so)
                     removed_ours = True
                 except OSError as e:
-                    raise NativeInstallError(sml_i18n.tr(
+                    raise NativeInstallError(ds4_i18n.tr(
                         f"无法移除 {SO_NAME}（{dk_fs.shown(e)}）。",
                         f"Could not remove {SO_NAME} ({dk_fs.shown(e)}).",
                     )) from e
@@ -636,7 +636,7 @@ def uninstall(entry, launch_options):
                 except OSError:
                     pass
             except OSError as e:
-                raise NativeInstallError(sml_i18n.tr(
+                raise NativeInstallError(ds4_i18n.tr(
                     f"无法恢复原 {SO_NAME} 备份（{dk_fs.shown(e)}）。",
                     f"Could not restore original {SO_NAME} backup ({dk_fs.shown(e)}).",
                 )) from e
@@ -826,7 +826,9 @@ _PRESET_RE = re.compile(
 _DESTROY_RE = re.compile(r"context\s+destroyed(?:\s*\(id\s+(0x[0-9a-f]+)\))?", re.I)
 _MISSING_RE = re.compile(r"no FSR 4\.1\.2 on this device:\s*it lacks\s+(.+)", re.I)
 _MODES = ((1.0, "原生抗锯齿"), (1.5, "质量"), (1.7, "平衡"), (2.0, "性能"), (3.0, "超级性能"))
+_MODES_SHORT = ((1.0, "原生AA"), (1.5, "质量"), (1.7, "平衡"), (2.0, "性能"), (3.0, "极速"))
 _MODES_EN = ((1.0, "Native AA"), (1.5, "Quality"), (1.7, "Balanced"), (2.0, "Performance"), (3.0, "Ultra Performance"))
+_MODES_SHORT_EN = ((1.0, "Native AA"), (1.5, "Quality"), (1.7, "Balanced"), (2.0, "Perf"), (3.0, "Ultra Perf"))
 NATIVE_PAUSED_DETAIL = "游戏已关闭原生 FSR 4.1.2（如需恢复，请在游戏设置中重新开启 FSR 4）。"
 NATIVE_PAUSED_DETAIL_EN = "Native FSR 4.1.2 was turned off in-game (re-enable FSR 4 in graphics settings to resume)."
 _KNOWN_NETS = (
@@ -841,10 +843,13 @@ def _format_native_ctx(ctx, live=False):
     ow_i, oh_i, rw_i, rh_i = ctx["ow"], ctx["oh"], ctx["rw"], ctx["rh"]
     net_desc = ctx["net"]
     ratio = (ow_i / rw_i) if rw_i else 0.0
-    en = sml_i18n.is_en()
+    en = ds4_i18n.is_en()
     modes = _MODES_EN if en else _MODES
+    short_modes = _MODES_SHORT_EN if en else _MODES_SHORT
     mode_name = next((m for r, m in modes if abs(ratio - r) < 0.06), f"{ratio:.2f}x" if ratio else "")
+    mode_short = next((m for r, m in short_modes if abs(ratio - r) < 0.06), f"{ratio:.2f}x" if ratio else "")
     res_part = f"{rw_i}×{rh_i} → {ow_i}×{oh_i}" + (f" ({mode_name})" if mode_name else "")
+    toast_res = f"{rw_i}×{rh_i} → {ow_i}×{oh_i}" + (f" ({mode_short})" if mode_short else "")
     preset = ctx.get("preset") or ""
     preset_note = (f", {preset} preset" if en else f"，{preset} 预设") if preset else ""
 
@@ -856,25 +861,77 @@ def _format_native_ctx(ctx, live=False):
             return (
                 "lite",
                 f"{en_n} {verb} ({res_part}{preset_note}).",
-                f"Native Linux Vulkan → {en_n}, {res_part}",
+                f"Vulkan → FSR4 · {toast_res}",
             )
         verb = "正在运行" if live else "已生效"
         return (
             "lite",
             f"{zh_n}{verb}（{res_part}{preset_note}）。",
-            f"Linux 原生 Vulkan → {en_n}, {res_part}",
+            f"Vulkan → FSR4 · {toast_res}",
         )
     if en:
         return (
             "fsr4",
             f"FSR 4.1.2 running ({net_desc}, {res_part}{preset_note}).",
-            f"Native Linux Vulkan → FSR 4.1.2 ({net_desc}), {res_part}",
+            f"Vulkan → FSR4 · {toast_res}",
         )
     return (
         "fsr4",
         f"已运行 FSR 4.1.2（{net_desc}，{res_part}{preset_note}）。",
-        f"Linux 原生 Vulkan → FSR 4.1.2 ({net_desc}), {res_part}",
+        f"Vulkan → FSR4 · {toast_res}",
     )
+
+
+def _extract_native_telemetry(log_text, live=False):
+    """Structured {source, render, display, mode} telemetry for the active native Vulkan session, or None."""
+    if not (log_text or "").strip():
+        return None
+    active = {}
+    untracked_ctx = None
+    ever_ctx = None
+    for line in log_text.splitlines():
+        m_ctx = _CTX_RE.search(line)
+        if m_ctx:
+            ow, oh, rw, rh, net_desc, cid = m_ctx.groups()
+            ctx = {"ow": int(ow), "oh": int(oh), "rw": int(rw), "rh": int(rh), "net": net_desc}
+            ever_ctx = ctx
+            if cid:
+                active[cid.lower()] = ctx
+                untracked_ctx = None
+            else:
+                untracked_ctx = ctx
+            continue
+        m_pre = _PRESET_RE.search(line)
+        if m_pre:
+            _p, prw, prh, pow_, poh_, pid = m_pre.groups()
+            target = (active.get(pid.lower()) if pid else None) or (
+                active[next(reversed(active))] if active else (untracked_ctx or ever_ctx)
+            )
+            if target is not None and prw and prh and pow_ and poh_:
+                target["rw"], target["rh"] = int(prw), int(prh)
+                target["ow"], target["oh"] = int(pow_), int(poh_)
+                ever_ctx = target
+            continue
+        m_des = _DESTROY_RE.search(line)
+        if m_des:
+            pid = m_des.group(1)
+            if pid:
+                active.pop(pid.lower(), None)
+            else:
+                active.clear()
+                untracked_ctx = None
+    cur = active[next(reversed(active))] if active else (untracked_ctx if untracked_ctx is not None else (None if live else ever_ctx))
+    if not cur:
+        return None
+    ratio = (cur["ow"] / cur["rw"]) if cur["rw"] else 0.0
+    short_modes = _MODES_SHORT_EN if ds4_i18n.is_en() else _MODES_SHORT
+    mode_short = next((m for r, m in short_modes if abs(ratio - r) < 0.06), f"{ratio:.2f}x" if ratio else "")
+    return {
+        "source": "Vulkan",
+        "render": f"{cur['rw']}×{cur['rh']}",
+        "display": f"{cur['ow']}×{cur['oh']}",
+        "mode": mode_short,
+    }
 
 
 def parse_fsr4up_log(log_text, live=False):
@@ -939,7 +996,7 @@ def parse_fsr4up_log(log_text, live=False):
                 return _format_native_ctx(active[next(reversed(active))], live=True)
             if untracked_ctx is not None:
                 return _format_native_ctx(untracked_ctx, live=True)
-            return "paused", sml_i18n.tr(NATIVE_PAUSED_DETAIL, NATIVE_PAUSED_DETAIL_EN), ""
+            return "paused", ds4_i18n.tr(NATIVE_PAUSED_DETAIL, NATIVE_PAUSED_DETAIL_EN), ""
         cur = active[next(reversed(active))] if active else (untracked_ctx or ever_ctx)
         return _format_native_ctx(cur, live=False)
 
@@ -948,7 +1005,7 @@ def parse_fsr4up_log(log_text, live=False):
         miss = missing[-1].strip()
         return (
             "unsupported",
-            sml_i18n.tr(
+            ds4_i18n.tr(
                 f"当前 Vulkan 设备或驱动不支持 FSR 4.1.2（缺少 {miss}）。",
                 f"This Vulkan GPU/driver does not support FSR 4.1.2 (missing {miss}).",
             ),
@@ -958,7 +1015,7 @@ def parse_fsr4up_log(log_text, live=False):
     if "create failed" in low or "was not made" in low or "functions are not all there" in low:
         return (
             "none",
-            sml_i18n.tr(
+            ds4_i18n.tr(
                 "FSR 4.1.2 Vulkan 上下文或着色器管线创建失败，请打开「检查配置」查看日志。",
                 "FSR 4.1.2 Vulkan context or shader pipeline creation failed. Open Check setup for logs.",
             ),
@@ -975,19 +1032,19 @@ def parse_game_log(game_log_text, profile_id=""):
         if key in game_log_text:
             return (
                 "lite",
-                sml_i18n.tr(f"游戏日志确认已运行 {zh_n}。", f"Game log confirmed {en_n} active."),
-                sml_i18n.tr(f"Linux 原生 Vulkan → {en_n}", f"Native Linux Vulkan → {en_n}"),
+                ds4_i18n.tr(f"游戏日志确认已运行 {zh_n}。", f"Game log confirmed {en_n} active."),
+                ds4_i18n.tr(f"Linux 原生 Vulkan → {en_n}", f"Native Linux Vulkan → {en_n}"),
             )
     if "4.1.2 (fsr4up-vk)" in game_log_text:
         return (
             "fsr4",
-            sml_i18n.tr("游戏已加载 fsr4up-vk（4.1.2）。", "Game loaded fsr4up-vk (4.1.2)."),
-            sml_i18n.tr("Linux 原生 Vulkan → FSR 4.1.2 (fsr4up-vk)", "Native Linux Vulkan → FSR 4.1.2 (fsr4up-vk)"),
+            ds4_i18n.tr("游戏已加载 fsr4up-vk（4.1.2）。", "Game loaded fsr4up-vk (4.1.2)."),
+            ds4_i18n.tr("Linux 原生 Vulkan → FSR 4.1.2 (fsr4up-vk)", "Native Linux Vulkan → FSR 4.1.2 (fsr4up-vk)"),
         )
     if re.search(r"fsr4.*(failed|error|unable|missing|not found)", game_log_text, re.I):
         return (
             "none",
-            sml_i18n.tr(
+            ds4_i18n.tr(
                 "游戏日志报告 FSR 4 加载失败，请打开「检查配置」查看日志。",
                 "Game log reported an FSR 4 load failure. Open Check setup for details.",
             ),
@@ -1014,27 +1071,29 @@ def evaluate_session(entry, home_dir, session_offset=0, started=0.0, launch_opti
     if not verdict:
         if not files_ok:
             verdict = "none"
-            detail = sml_i18n.tr(
+            detail = ds4_i18n.tr(
                 f"缺少 {SO_NAME}，请打开「检查配置」点击「修复配置」。",
                 f"Missing {SO_NAME}. Open Check setup and click Fix setup.",
             )
         elif entry.get("native_env_var") and launch_options and not has_env_var(launch_options, entry["native_env_var"]):
             verdict = "none"
-            detail = sml_i18n.tr(
+            detail = ds4_i18n.tr(
                 f"启动选项缺少 {entry['native_env_var']}，请打开「检查配置」点击「修复配置」。",
                 f"Launch options are missing {entry['native_env_var']}. Open Check setup and click Fix setup.",
             )
         else:
             verdict = "waiting"
-            detail = tip or sml_i18n.tr(
+            detail = tip or ds4_i18n.tr(
                 "尚未检测到 FSR 4.1.2 激活，请在游戏设置中启用 FSR 4。",
                 "FSR 4.1.2 has not activated yet. Enable FSR 4 in the game's graphics settings.",
             )
 
+    telemetry = _extract_native_telemetry(fsr_text, live=live) if verdict in ("lite", "fsr4") else None
     return {
         "verdict": verdict,
         "detail": detail,
         "summary": summary,
+        "telemetry": telemetry,
         "log_offset": new_offset,
         "fsr4up_log": fsr_text,
         "game_log": glog_text if glog_fresh else "",

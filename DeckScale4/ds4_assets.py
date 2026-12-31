@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Copyright (c) 2026 Steam Machine Life
 # Copyright (c) 2026 x7c46 (changes)
-"""What FSR4Lite On SteamOS downloads. Nothing from AMD or OptiScaler ships inside the plugin.
+"""What DeckScale 4 downloads. Nothing from AMD or OptiScaler ships inside the plugin.
 - OptiScaler: downloaded on first setup or explicit manual update from optiscaler/OptiScaler-nightly (or pinned
   fallback OPTISCALER), unpacked with bundled 7-Zip (bin/7zz) and verified by SHA-256. Never polled in the background.
-- AMD's FSR 4.1.2 files for DirectX 12 and Vulkan, downloaded from the public db1261/fsr4-files repository on GitLab
-  (AMD-signed, unmodified), strictly verified by exact size and SHA-256.
+- AMD's FSR 4.1.2 files for DirectX 12 and Vulkan, downloaded from the dedicated x7c46/deckscale4-assets GitHub
+  Release (AMD-signed, unmodified), strictly verified by exact size and SHA-256.
 - REFramework: nightly 01481 is bundled for offline setup (bootstrap_reframework) and provisioned on demand without
   network access when a Capcom RE Engine game needs it.
 - OptiPatcher: downloaded on demand (or on explicit manual update) from optiscaler/OptiPatcher (or pinned fallback
@@ -22,21 +22,23 @@ import zipfile
 from datetime import datetime
 
 import dk_net
-import sml_compat
-import sml_i18n
+import ds4_compat
+import ds4_i18n
 
 HOSTS = frozenset({"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"})
 REDIRECTS = HOSTS - {"github.com"}
-MIRRORS = (  # Public GitLab mirror only (exact size & SHA-256 verified)
-    ("https://gitlab.com/db1261/fsr4-files/-/raw/main/", frozenset({"gitlab.com"})),
+MIRRORS = (  # Dedicated GitHub asset release (AMD-signed, exact size & SHA-256 verified)
+    ("https://github.com/x7c46/deckscale4-assets/releases/download/fsr4-4.1.2/", HOSTS, REDIRECTS),
 )
 API_HOSTS = frozenset({"api.github.com"})
-API_HEADERS = {"Accept": "application/vnd.github+json", "User-Agent": "FSR4Lite-On-SteamOS"}
+API_HEADERS = {"Accept": "application/vnd.github+json", "User-Agent": "DeckScale4"}
 OPTI_API = "https://api.github.com/repos/optiscaler/OptiScaler-nightly/releases?per_page=10"
 OPTI_DOWNLOADS = "https://github.com/optiscaler/OptiScaler-nightly/releases/download/"
 OP_API = "https://api.github.com/repos/optiscaler/OptiPatcher/releases?per_page=10"
 OP_DOWNLOADS = "https://github.com/optiscaler/OptiPatcher/releases/download/"
-COMPAT_API_FALLBACK = "https://api.github.com/repos/x7c46/FSR4Lite-On-SteamOS/contents/FSR4Lite/compat.json?ref=main"
+UB_API = "https://api.github.com/repos/cdozdil/UnityUpscalerBridge/releases?per_page=10"
+UB_DOWNLOADS = "https://github.com/cdozdil/UnityUpscalerBridge/releases/download/"
+COMPAT_API_FALLBACK = "https://api.github.com/repos/x7c46/DeckScale4/contents/DeckScale4/compat.json?ref=main"
 MAX_ASI = 16 << 20
 MAX_ARCHIVE = 256 << 20
 LITE_KEYS = ("Fsr4GpuSupport", "Fsr4Model")  # without them OptiScaler can't be told to run the Lite model
@@ -74,6 +76,15 @@ OPTIPATCHER = {
     "url": "https://github.com/optiscaler/OptiPatcher/releases/download/v0.45/OptiPatcher_v0.45.asi",
     "size": 124928,
     "sha256": "55ff83c1f9c22aa2f57ac55d140edbdab7ddd506fa46d988861077407034fc04",
+}
+
+# UnityUpscalerBridge (cdozdil/UnityUpscalerBridge, GPL-3.0): optional ASI plugin fetched on demand to hook Unity
+# 2019.4+ TAA/render pipelines into OptiScaler without bundling GPL binaries into this BSD-3-Clause plugin.
+UNITY_BRIDGE = {
+    "tag": "v0.5.2",
+    "url": "https://github.com/cdozdil/UnityUpscalerBridge/releases/download/v0.5.2/UnityUpscalerBridge-0.5.2-fc63235.zip",
+    "size": 320600,
+    "sha256": "907200e6e9cb5430c0fee8f3e2852a0ffca3bacf6470b80c8864b9d021c20616",
 }
 
 
@@ -116,13 +127,24 @@ def _api(url, cancelled=None):
         return json.loads(dk_net.get(url, 4 << 20, hosts=API_HOSTS, headers=API_HEADERS, deadline=15,
                                      cancel=cancelled))
     except ValueError as e:
-        raise RuntimeError(sml_i18n.tr("GitHub 返回了无效的 JSON 数据。", "GitHub returned invalid JSON data.")) from e
+        raise RuntimeError(ds4_i18n.tr("GitHub 返回了无效的 JSON 数据。", "GitHub returned invalid JSON data.")) from e
 
 
 def _digest(asset):
     """The SHA-256 GitHub publishes for a release file ("sha256:<hex>"), or None."""
     d = str(asset.get("digest") or "")
     return d[7:].lower() if d.lower().startswith("sha256:") and re.fullmatch(r"[0-9a-fA-F]{64}", d[7:]) else None
+
+
+def _require_sha256(spec, component):
+    """Enforce mandatory 64-hex SHA-256 digest on every downloaded binary asset."""
+    sha = str((spec or {}).get("sha256") or "").lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", sha):
+        raise RuntimeError(ds4_i18n.tr(
+            f"{component} 缺少有效的 SHA-256 校验值，已拒绝下载。",
+            f"{component} is missing a trusted SHA-256 digest; download refused.",
+        ))
+    return sha
 
 
 # ---- OptiScaler ----
@@ -193,9 +215,12 @@ def newest_nightly(releases):
                 continue
             if not isinstance(size, int) or not 0 < size <= MAX_ARCHIVE:
                 continue
+            digest = _digest(a)
+            if not digest:
+                continue
             created = str(a.get("created_at", ""))
             if best is None or created > best["created"]:
-                best = {"name": name[:-3], "url": url, "size": size, "sha256": _digest(a), "created": created}
+                best = {"name": name[:-3], "url": url, "size": size, "sha256": digest, "created": created}
     return best
 
 
@@ -212,27 +237,28 @@ def has_lite_settings(package):
 def _unpack_optiscaler(data, sevenzip, spec, progress=None, cancelled=None, base=0):
     """Downloads one OptiScaler build, checks it and makes it the current one. Older builds are removed: set-up games
     keep their own copies."""
+    sha256 = _require_sha256(spec, "OptiScaler")
     sevenzip = runnable(sevenzip, data)
     root = _opti_root(data)
     os.makedirs(root, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         archive = os.path.join(tmp, "optiscaler.7z")
         step = (lambda n: progress(base + n, base + spec["size"])) if progress else None
-        dk_net.download(spec["url"], archive, spec["size"], spec.get("sha256"), hosts=HOSTS, redirects=REDIRECTS,
+        dk_net.download(spec["url"], archive, spec["size"], sha256, hosts=HOSTS, redirects=REDIRECTS,
                         deadline=1800, cancel=cancelled, progress=step)
         if os.path.getsize(archive) != spec["size"]:
-            raise RuntimeError(sml_i18n.tr("OptiScaler 下载文件不完整。", "OptiScaler's download is incomplete."))
+            raise RuntimeError(ds4_i18n.tr("OptiScaler 下载文件不完整。", "OptiScaler's download is incomplete."))
         out = os.path.join(tmp, "x")
         try:
             r = subprocess.run([sevenzip, "x", "-y", "-bd", f"-o{out}", archive], capture_output=True, timeout=600)
         except (OSError, subprocess.TimeoutExpired) as e:
-            raise RuntimeError(sml_i18n.tr(f"无法解压 OptiScaler（{e}）。", f"Couldn't unpack OptiScaler ({e}).")) from e
+            raise RuntimeError(ds4_i18n.tr(f"无法解压 OptiScaler（{e}）。", f"Couldn't unpack OptiScaler ({e}).")) from e
         if r.returncode != 0 or not os.path.isfile(os.path.join(out, "OptiScaler.dll")):
             err_tail = r.stderr.decode("utf-8", "replace")[-200:].strip()
-            raise RuntimeError(sml_i18n.tr(f"无法解压 OptiScaler：{err_tail}", f"Couldn't unpack OptiScaler: {err_tail}"))
+            raise RuntimeError(ds4_i18n.tr(f"无法解压 OptiScaler：{err_tail}", f"Couldn't unpack OptiScaler: {err_tail}"))
         if not has_lite_settings(out):
             lbl = label(spec["name"])
-            raise RuntimeError(sml_i18n.tr(
+            raise RuntimeError(ds4_i18n.tr(
                 f"{lbl} 缺少 FSR 4 Lite 模型配置项，已跳过使用。",
                 f"{lbl} has no setting for FSR 4's Lite model, so it isn't used.",
             ))
@@ -269,12 +295,12 @@ def _extract_reframework(archive, out):
             found = sorted((i for i in z.infolist() if i.filename.replace("\\", "/").split("/")[-1].lower() ==
                             "dinput8.dll" and not i.is_dir()), key=lambda i: i.filename.count("/"))
             if not found or found[0].flag_bits & 1 or found[0].file_size > 64 << 20:
-                raise RuntimeError(sml_i18n.tr("REFramework 压缩包中未找到可用的 dinput8.dll。",
+                raise RuntimeError(ds4_i18n.tr("REFramework 压缩包中未找到可用的 dinput8.dll。",
                                                "REFramework's archive has no usable dinput8.dll."))
             with z.open(found[0]) as src, open(out, "wb") as dst:
                 shutil.copyfileobj(src, dst)
     except zipfile.BadZipFile as e:
-        raise RuntimeError(sml_i18n.tr(f"无法解压 REFramework（{e}）。", f"Couldn't unpack REFramework ({e}).")) from e
+        raise RuntimeError(ds4_i18n.tr(f"无法解压 REFramework（{e}）。", f"Couldn't unpack REFramework ({e}).")) from e
 
 
 def _finish_reframework(data, tag):
@@ -286,11 +312,12 @@ def _finish_reframework(data, tag):
 
 
 def _unpack_reframework(data, spec, cancelled=None):
+    sha256 = _require_sha256(spec, "REFramework")
     folder = _ref_root(data)
     os.makedirs(folder, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         archive = os.path.join(tmp, "REFramework.zip")
-        dk_net.download(spec["url"], archive, spec["size"], spec.get("sha256"), hosts=HOSTS,
+        dk_net.download(spec["url"], archive, spec["size"], sha256, hosts=HOSTS,
                         redirects=REDIRECTS, deadline=600, cancel=cancelled)
         out = os.path.join(tmp, "dinput8.dll")
         _extract_reframework(archive, out)
@@ -312,10 +339,10 @@ def bootstrap_reframework(data, archive):
             for chunk in iter(lambda: f.read(1 << 20), b""):
                 digest.update(chunk)
     except OSError as e:
-        raise RuntimeError(sml_i18n.tr("无法读取内置 REFramework 压缩包。",
+        raise RuntimeError(ds4_i18n.tr("无法读取内置 REFramework 压缩包。",
                                        "The bundled REFramework archive could not be read.")) from e
     if size != REFRAMEWORK["size"] or digest.hexdigest() != REFRAMEWORK["sha256"]:
-        raise RuntimeError(sml_i18n.tr("内置 REFramework 压缩包完整性校验失败。",
+        raise RuntimeError(ds4_i18n.tr("内置 REFramework 压缩包完整性校验失败。",
                                        "The bundled REFramework archive failed its integrity check."))
     folder = _ref_root(data)
     os.makedirs(folder, exist_ok=True)
@@ -377,8 +404,9 @@ def newest_optipatcher(releases):
                 continue
             when = str(a.get("updated_at") or rel_when)
             digest = _digest(a)
-            build_id = (f"{tag}-{digest[:12]}" if tag.lower() == "rolling" and digest
-                        else f"{tag}-{when}" if tag.lower() == "rolling" and when else tag)
+            if not digest:
+                continue
+            build_id = f"{tag}-{digest[:12]}" if tag.lower() == "rolling" else tag
             if build_id and (best is None or when > best["when"]):
                 best = {"tag": build_id, "url": url, "size": size, "sha256": digest, "when": when}
             break
@@ -386,15 +414,16 @@ def newest_optipatcher(releases):
 
 
 def _unpack_optipatcher(data, spec, cancelled=None):
+    sha256 = _require_sha256(spec, "OptiPatcher")
     folder = _op_root(data)
     os.makedirs(folder, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         out = os.path.join(tmp, "OptiPatcher.asi")
-        dk_net.download(spec["url"], out, spec["size"], spec.get("sha256"), hosts=HOSTS, redirects=REDIRECTS,
+        dk_net.download(spec["url"], out, spec["size"], sha256, hosts=HOSTS, redirects=REDIRECTS,
                         deadline=300, cancel=cancelled)
         with open(out, "rb") as f:
             if f.read(2) != b"MZ":
-                raise RuntimeError(sml_i18n.tr("下载的 OptiPatcher 不是有效的 Windows 插件文件。",
+                raise RuntimeError(ds4_i18n.tr("下载的 OptiPatcher 不是有效的 Windows 插件文件。",
                                                "OptiPatcher's download isn't a Windows plugin."))
         os.replace(out, optipatcher_path(data))
     _write(os.path.join(folder, "latest.txt"), spec["tag"])
@@ -410,7 +439,7 @@ def fetch_optipatcher(data, cancelled=None):
     try:
         spec = newest_optipatcher(_api(OP_API, cancelled))
         if not spec:
-            raise RuntimeError(sml_i18n.tr("未在 OptiPatcher 发布列表中找到可用版本。",
+            raise RuntimeError(ds4_i18n.tr("未在 OptiPatcher 发布列表中找到可用版本。",
                                            "No OptiPatcher in OptiPatcher's releases."))
     except (dk_net.NetError, RuntimeError):
         if cancelled and cancelled():
@@ -423,6 +452,183 @@ def fetch_optipatcher(data, cancelled=None):
             raise
         _unpack_optipatcher(data, OPTIPATCHER, cancelled)
     return optipatcher_path(data)
+
+
+# ---- UnityUpscalerBridge (on-demand GPL-3.0 ASI plugin for 64-bit Unity 2019.4+ games) ----
+
+def _ub_root(data):
+    return os.path.join(data, "unity_bridge")
+
+
+def unity_bridge_path(data):
+    return os.path.join(_ub_root(data), "UnityUpscalerBridge.asi")
+
+
+def unity_bridge_ini_path(data):
+    return os.path.join(_ub_root(data), "UnityUpscalerBridge.ini")
+
+
+def unity_bridge_build(data):
+    """The UnityUpscalerBridge release ready to install (its tag), or ""."""
+    tag = _read(os.path.join(_ub_root(data), "latest.txt"))
+    return tag if tag and os.path.isfile(unity_bridge_path(data)) else ""
+
+
+def newest_unity_bridge(releases):
+    """The newest UnityUpscalerBridge .zip release from cdozdil/UnityUpscalerBridge. {tag, url, size, sha256}."""
+    best = None
+    for release in releases if isinstance(releases, list) else []:
+        if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
+            continue
+        tag = str(release.get("tag_name", ""))
+        rel_when = str(release.get("published_at") or "")
+        for a in release.get("assets") or []:
+            if not isinstance(a, dict):
+                continue
+            name, url, size = str(a.get("name", "")), str(a.get("browser_download_url", "")), a.get("size")
+            low = name.lower()
+            if not (low.startswith("unityupscalerbridge") and low.endswith(".zip")) or "/" in name:
+                continue
+            if not url.startswith(UB_DOWNLOADS) or a.get("state", "uploaded") != "uploaded":
+                continue
+            if not isinstance(size, int) or not 0 < size <= MAX_ASI:
+                continue
+            digest = _digest(a)
+            if not digest:
+                continue
+            when = str(a.get("updated_at") or rel_when)
+            if tag and (best is None or when > best["when"]):
+                best = {"tag": tag, "url": url, "size": size, "sha256": digest, "when": when}
+            break
+    return best
+
+
+def _extract_unity_bridge(archive, asi_out, ini_out):
+    try:
+        with zipfile.ZipFile(archive) as z:
+            asi_hit = None
+            ini_hit = None
+            for info in z.infolist():
+                if info.is_dir() or info.flag_bits & 1:
+                    continue
+                base = info.filename.replace("\\", "/").split("/")[-1].lower()
+                if base == "unityupscalerbridge.asi" and info.file_size <= MAX_ASI:
+                    asi_hit = info
+                elif base == "unityupscalerbridge.ini" and info.file_size <= 2 << 20:
+                    ini_hit = info
+            if not asi_hit:
+                raise RuntimeError(ds4_i18n.tr(
+                    "UnityUpscalerBridge 压缩包中未找到可用的 .asi 文件。",
+                    "UnityUpscalerBridge archive has no usable .asi plugin.",
+                ))
+            with z.open(asi_hit) as src, open(asi_out, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            with open(asi_out, "rb") as f:
+                if f.read(2) != b"MZ":
+                    raise RuntimeError(ds4_i18n.tr(
+                        "下载的 UnityUpscalerBridge 不是有效的 Windows 插件文件。",
+                        "Downloaded UnityUpscalerBridge is not a valid Windows plugin.",
+                    ))
+            if ini_hit:
+                with z.open(ini_hit) as src, open(ini_out, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                return True
+            return False
+    except zipfile.BadZipFile as e:
+        raise RuntimeError(ds4_i18n.tr(
+            f"无法解压 UnityUpscalerBridge（{e}）。",
+            f"Couldn't unpack UnityUpscalerBridge ({e}).",
+        )) from e
+
+
+def _unpack_unity_bridge(data, spec, cancelled=None):
+    sha256 = _require_sha256(spec, "UnityUpscalerBridge")
+    folder = _ub_root(data)
+    os.makedirs(folder, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        archive = os.path.join(tmp, "UnityUpscalerBridge.zip")
+        dk_net.download(spec["url"], archive, spec["size"], sha256, hosts=HOSTS, redirects=REDIRECTS,
+                        deadline=300, cancel=cancelled)
+        asi_out = os.path.join(tmp, "UnityUpscalerBridge.asi")
+        ini_out = os.path.join(tmp, "UnityUpscalerBridge.ini")
+        has_ini = _extract_unity_bridge(archive, asi_out, ini_out)
+        os.replace(asi_out, unity_bridge_path(data))
+        if has_ini:
+            os.replace(ini_out, unity_bridge_ini_path(data))
+    _write(os.path.join(folder, "latest.txt"), spec["tag"])
+    return spec["tag"]
+
+
+def fetch_unity_bridge(data, cancelled=None):
+    """Fetch UnityUpscalerBridge.asi (and default .ini when provided) on demand. Returns (asi_path, ini_path_or_none)."""
+    if unity_bridge_build(data):
+        ini = unity_bridge_ini_path(data)
+        return unity_bridge_path(data), ini if os.path.isfile(ini) else None
+    os.makedirs(data, exist_ok=True)
+    try:
+        spec = newest_unity_bridge(_api(UB_API, cancelled))
+        if not spec:
+            raise RuntimeError(ds4_i18n.tr(
+                "未在 UnityUpscalerBridge 发布列表中找到可用版本。",
+                "No release found for UnityUpscalerBridge.",
+            ))
+    except (dk_net.NetError, RuntimeError):
+        if cancelled and cancelled():
+            raise
+        spec = UNITY_BRIDGE
+    try:
+        _unpack_unity_bridge(data, spec, cancelled)
+    except (dk_net.NetError, RuntimeError):
+        if spec is UNITY_BRIDGE or (cancelled and cancelled()):
+            raise
+        _unpack_unity_bridge(data, UNITY_BRIDGE, cancelled)
+    ini = unity_bridge_ini_path(data)
+    return unity_bridge_path(data), ini if os.path.isfile(ini) else None
+
+
+def cleanup_unity_bridge_cache(data):
+    """Remove any stale tmp* folders or leftover files in data/unity_bridge."""
+    root = _ub_root(data)
+    freed = 0
+    removed = 0
+    if os.path.isdir(root):
+        for name in list(os.listdir(root)):
+            if name in ("UnityUpscalerBridge.asi", "UnityUpscalerBridge.ini", "latest.txt"):
+                continue
+            b, ok = _remove_entry(os.path.join(root, name))
+            if ok:
+                freed += b
+                removed += 1
+    return freed, removed
+
+
+def manual_update_unity_bridge(data, cancelled=None, only_if_cached=True):
+    """Manually check GitHub for a newer UnityUpscalerBridge release. When only_if_cached=True and the user has
+    never enabled Unity Bridge, skips without downloading extra files."""
+    prev = unity_bridge_build(data)
+    if only_if_cached and not prev:
+        freed, cleaned = cleanup_unity_bridge_cache(data)
+        return {"updated": False, "previous": "", "current": "", "skipped": True, "freed_bytes": freed, "cleaned": cleaned}
+    spec = newest_unity_bridge(_api(UB_API, cancelled))
+    if spec is None:
+        raise RuntimeError(ds4_i18n.tr(
+            "未找到可用的 UnityUpscalerBridge 发布版本。",
+            "No UnityUpscalerBridge release found.",
+        ))
+    updated = False
+    cur = prev
+    if spec["tag"] != prev or not os.path.isfile(unity_bridge_path(data)):
+        cur = _unpack_unity_bridge(data, spec, cancelled)
+        updated = True
+    freed, cleaned = cleanup_unity_bridge_cache(data)
+    return {
+        "updated": updated,
+        "previous": prev,
+        "current": cur,
+        "skipped": False,
+        "freed_bytes": freed,
+        "cleaned": cleaned,
+    }
 
 
 # ---- first download ----
@@ -446,7 +652,7 @@ def runnable(sevenzip, data):
 
 def _fetch_fsr4(name, spec, path, cancelled, progress):
     """One of AMD's files from each of MIRRORS in turn. Raises the last source's error when none works."""
-    sources = [(base + name, hosts, hosts) for base, hosts in MIRRORS]
+    sources = [(base + name, hosts, redirects) for base, hosts, redirects in MIRRORS]
     for i, (url, hosts, redirects) in enumerate(sources):
         try:
             dk_net.download(url, path, spec["size"], spec["sha256"], hosts=hosts, redirects=redirects,
@@ -476,7 +682,7 @@ def fetch(data, sevenzip, progress=None, cancelled=None):
         try:
             spec = newest_nightly(_api(OPTI_API, cancelled))
             if spec is None:
-                raise RuntimeError(sml_i18n.tr("近期 nightly 发布中未找到可用的 OptiScaler 版本。",
+                raise RuntimeError(ds4_i18n.tr("近期 nightly 发布中未找到可用的 OptiScaler 版本。",
                                                "No OptiScaler build in the recent nightly releases."))
         except (dk_net.NetError, RuntimeError):
             if cancelled and cancelled():
@@ -572,7 +778,7 @@ def manual_update_optiscaler(data, sevenzip, cancelled=None):
     prev = current(data)
     spec = newest_nightly(_api(OPTI_API, cancelled))
     if spec is None:
-        raise RuntimeError(sml_i18n.tr("近期 nightly 发布中未找到可用的 OptiScaler 版本。",
+        raise RuntimeError(ds4_i18n.tr("近期 nightly 发布中未找到可用的 OptiScaler 版本。",
                                        "No OptiScaler build in the recent nightly releases."))
     updated = False
     cur = prev
@@ -596,7 +802,7 @@ def manual_update_optipatcher(data, cancelled=None):
     prev = optipatcher_build(data)
     spec = newest_optipatcher(_api(OP_API, cancelled))
     if spec is None:
-        raise RuntimeError(sml_i18n.tr("未找到可用的 OptiPatcher 发布版本。", "No OptiPatcher release found."))
+        raise RuntimeError(ds4_i18n.tr("未找到可用的 OptiPatcher 发布版本。", "No OptiPatcher release found."))
     updated = False
     cur = prev
     if spec["tag"] != prev or not os.path.isfile(optipatcher_path(data)):
@@ -631,18 +837,18 @@ def _fetch_compat_fallback(cancelled=None):
     is unreachable or blocked."""
     obj = _api(COMPAT_API_FALLBACK, cancelled)
     if not isinstance(obj, dict) or obj.get("encoding") != "base64" or not isinstance(obj.get("content"), str):
-        raise RuntimeError(sml_i18n.tr("GitHub Contents API 返回的 compat.json 格式无效。",
+        raise RuntimeError(ds4_i18n.tr("GitHub Contents API 返回的 compat.json 格式无效。",
                                        "Invalid GitHub Contents API response for compat.json."))
     try:
         decoded = base64.b64decode(obj["content"]).decode("utf-8")
         data = json.loads(decoded)
     except (ValueError, TypeError) as e:
-        raise RuntimeError(sml_i18n.tr("备选兼容库 compat.json 解码失败。",
+        raise RuntimeError(ds4_i18n.tr("备选兼容库 compat.json 解码失败。",
                                        "Fallback compat.json payload could not be decoded.")) from e
     if (not isinstance(data, dict) or not isinstance(data.get("games"), list)
-            or len(data["games"]) < sml_compat.MIN_GAMES
-            or int(data.get("schema", 1) or 1) < sml_compat.SCHEMA_VERSION):
-        raise RuntimeError(sml_i18n.tr("备选兼容库 compat.json 结构校验失败。",
+            or len(data["games"]) < ds4_compat.MIN_GAMES
+            or int(data.get("schema", 1) or 1) < ds4_compat.SCHEMA_VERSION):
+        raise RuntimeError(ds4_i18n.tr("备选兼容库 compat.json 结构校验失败。",
                                        "Fallback compat.json failed schema validation."))
     return data
 
@@ -656,16 +862,16 @@ def manual_update_compat(data, bundled_compat_path, cancelled=None):
     source = "wiki"
     try:
         raw = dk_net.get(
-            sml_compat.WIKI_RAW_URL,
-            sml_compat.MAX_WIKI_BYTES,
-            hosts=sml_compat.WIKI_HOSTS,
+            ds4_compat.WIKI_RAW_URL,
+            ds4_compat.MAX_WIKI_BYTES,
+            hosts=ds4_compat.WIKI_HOSTS,
             redirects=False,
             headers={"User-Agent": API_HEADERS["User-Agent"]},
             deadline=20,
             cancel=cancelled,
         )
         md_text = raw.decode("utf-8", errors="replace")
-        new_data = sml_compat.parse_wiki_markdown(md_text)
+        new_data = ds4_compat.parse_wiki_markdown(md_text)
     except (dk_net.NetError, ValueError, RuntimeError) as primary_err:
         if cancelled and cancelled():
             raise
@@ -674,22 +880,23 @@ def manual_update_compat(data, bundled_compat_path, cancelled=None):
             source = "api_fallback"
         except (dk_net.NetError, ValueError, RuntimeError):
             raise primary_err
-    new_hash = sml_compat.canonical_games_sha256(new_data["games"])
+    new_hash = ds4_compat.canonical_compat_sha256(new_data)
 
-    cur_path = sml_compat.pick_best_compat_path(bundled_compat_path, data)
-    cur_data = sml_compat.load_compat_file(cur_path)
-    cur_hash = sml_compat.canonical_games_sha256(cur_data["games"]) if cur_data else ""
+    cur_path = ds4_compat.pick_best_compat_path(bundled_compat_path, data)
+    cur_data = ds4_compat.load_compat_file(cur_path)
+    cur_hash = ds4_compat.canonical_compat_sha256(cur_data) if cur_data else ""
     cur_schema = int((cur_data or {}).get("schema", 1) or 1)
     old_names = {g[0] for g in (cur_data or {}).get("games", []) if isinstance(g, list) and g}
     new_names = {g[0] for g in new_data["games"]}
     rules_count = sum(1 for g in new_data["games"] if len(g) >= 5 and g[4])
+    bridges_count = len(new_data.get("bridges", []) if isinstance(new_data.get("bridges"), list) else [])
 
     user_path = os.path.join(data, "compat.json")
     updated = False
     active_path = cur_path
     date_out = str((cur_data or {}).get("date") or new_data["date"])
     added = 0
-    if new_hash != cur_hash or cur_schema < sml_compat.SCHEMA_VERSION:
+    if new_hash != cur_hash or cur_schema < ds4_compat.SCHEMA_VERSION:
         payload = json.dumps(new_data, ensure_ascii=False, separators=(",", ":")) + "\n"
         _write(user_path, payload)
         updated = True
@@ -700,6 +907,7 @@ def manual_update_compat(data, bundled_compat_path, cancelled=None):
     return {
         "updated": updated,
         "count": len(new_data["games"]),
+        "bridges_count": bridges_count,
         "date": date_out,
         "rules_count": rules_count,
         "added": added,

@@ -16,8 +16,8 @@ import shutil
 import threading
 import unicodedata
 
-import sml_compat
-import sml_i18n
+import ds4_compat
+import ds4_i18n
 
 # ---- what the widget writes into OptiScaler.ini (InstallConfig.Base) ----
 INI_BASE = [
@@ -181,7 +181,7 @@ NOT_GAME_EXE = ("crashreport", "crashhandler", "crashpad", "unrealcefsubprocess"
                 "uninst", "setup", "vc_redist", "vcredist", "dxsetup", "ue4prereq", "ueprereq", "easyanticheat",
                 "start_protected_game", "redist", "installer", "dotnet", "battleye", "beservice", "launcher")
 SKIP_DIRS = {"_commonredist", "__redist", "redist", "redistributables", "directx", "support", "prerequisites",
-             "optiscaler", ".fsr4lite", "paks", "movies", "content"}
+             "optiscaler", ".deckscale4", ".fsr4lite", "paks", "movies", "content"}
 MAX_DEPTH = 8
 # Unreal keeps DLSS, Streamline and FSR plugin DLLs deep in Plugins folders, e.g.
 # Engine/Plugins/Marketplace/Nvidia/DLSS/Source/Binaries/ThirdParty/Win64 (Phantom Blade Zero). Like the widget's
@@ -249,11 +249,23 @@ OPTIPATCHER_EXTRA_TIP = "插件已一并配置 OptiPatcher 以在 AMD 上解锁 
 OPTIPATCHER_EXTRA_TIP_EN = "OptiPatcher was also added to expose DLSS on AMD, or you can pick the game's {pick}—both run FSR 4.1 Lite."
 RESHADE_DLL, SPECIALK_DLL = "ReShade64.dll", "SpecialK64.dll"
 RESHADE_MARK, SPECIALK_MARK = b"crosire's ReShade", b"Kaldaien"
-RESHADE_INI = [("Plugins", "LoadReshade", "true")]
+RESHADE_INI = [("Plugins", "LoadReShade", "true")]
+LUMA_INI = [
+    ("Plugins", "LoadReShade", "true"),
+    ("Hotfix", "CreateD3D12DeviceForLuma", "false"),
+    ("Dx11withDx12", "DontUseNTShared", "true"),
+]
 RESHADE_TIP = "检测到此游戏装有 ReShade（HDR Mod），FSR 4.1 Lite 会由 OptiScaler 串联加载以保持两者共存，卸载后会自动恢复原名。"
 RESHADE_TIP_EN = "ReShade (HDR mod) detected: OptiScaler chains ReShade64.dll so both work together, and uninstall restores its original name."
+LUMA_TIP = "检测到此游戏装有 Luma Mod（*.addon64），已通过 ReShade64.dll 自动串联并写入 OptiScaler v10 安全参数（LoadReShade=true、CreateD3D12DeviceForLuma=false、DontUseNTShared=true）；请确认在 DX11 模式运行并在 Luma 菜单选择 DLSS。"
+LUMA_TIP_EN = "Luma Mod (*.addon64) detected: OptiScaler chains ReShade64.dll with v10-safe settings (LoadReShade=true, CreateD3D12DeviceForLuma=false, DontUseNTShared=true). Run in DX11 mode and select DLSS in the Luma overlay."
 SPECIALK_TIP = "检测到此游戏装有 Special K（HDR Mod），FSR 4.1 Lite 会使用另一个代理文件名与其共存。"
 SPECIALK_TIP_EN = "Special K (HDR mod) detected: FSR 4.1 Lite uses a separate proxy DLL name so both coexist."
+UNITY_BRIDGE_REL = os.path.join("OptiScaler", "plugins", "UnityUpscalerBridge.asi")
+UNITY_BRIDGE_INI_REL = os.path.join("OptiScaler", "plugins", "UnityUpscalerBridge.ini")
+UNITY_BRIDGE_SECTION = "Plugin.UnityUpscalerBridge"
+UNITY_BRIDGE_TIP = "检测到 64 位 Unity 游戏（支持 UnityUpscalerBridge），可在下方按需开启实验性 Unity 桥接器接管 TAA 管线。"
+UNITY_BRIDGE_TIP_EN = "64-bit Unity game detected (UnityUpscalerBridge eligible). Enable the experimental Unity Bridge toggle below to hook TAA into OptiScaler."
 NO_UPSCALER_TIP = "未检测到独立超分 DLL（很多游戏将 FSR 2/3 内置在主程序中）。插件已启用特征扫描（启动会稍慢几秒），安装并重启后在游戏内开启 FSR 即可（FSR 1 无法升级）。"
 NO_UPSCALER_TIP_EN = "No standalone upscaler DLL detected (many games build FSR 2/3 into the exe). Pattern scanning is enabled (slightly slower launch); pick FSR in-game (FSR 1 cannot be upgraded)."
 # Names OptiScaler can load under, in order of preference (OptiScaler's own setup script order)
@@ -262,7 +274,7 @@ HDR_LOADER_NAMES = PROXY_NAMES + ("d3d11.dll", "dinput8.dll")  # where ReShade o
 SKIP_PACKAGE_FILES = {"setup_windows.bat", "setup_linux.sh", "remove optiscaler.bat", "remove_optiscaler.bat",
                       "streamlined_fetcher_windows.bat"}
 SUBFOLDER = "OptiScaler"  # v10 reads the FSR 4 files from here, next to the exe
-META = ".fsr4lite"  # next to the exe: backups of anything an install replaced
+META = ".deckscale4"  # next to the exe: backups of anything an install replaced
 OPTIPATCHER_REL = os.path.join(SUBFOLDER, "plugins", "OptiPatcher.asi")
 OLD_OPTIPATCHER_REL = os.path.join("plugins", "OptiPatcher.asi")
 DX12_FSR4, VK_FSR4 = "amdxcffx64.dll", "amdvkffx64.dll"
@@ -328,12 +340,87 @@ BITS32_EN = "This is a 32-bit game; OptiScaler only supports 64-bit games, so in
 
 
 def bits32_text():
-    return sml_i18n.tr(BITS32, BITS32_EN)
+    return ds4_i18n.tr(BITS32, BITS32_EN)
 # Mods that do a game's upscaling in their own 64-bit program, in a folder next to the game's exe: OptiScaler goes next
 # to that program instead. DLSS-IV (GTA IV with FusionFix, 2026-11-09 on the Steam Machine): GTAIV.exe is 32-bit, the
 # mod's DLSSIV/dlssiv-helper.exe is a 64-bit DirectX 12 program that upscales for it. With OptiScaler next to it, the
 # helper picks DLSS and OptiScaler turns that into FSR 4.1.2 Lite.
 UPSCALE_HOSTS = [(os.path.join("DLSSIV", "dlssiv-helper.exe"), "DLSS-IV")]
+
+
+def _pe_file_version(path):
+    """Extract (major, minor) from a Windows PE VS_FIXEDFILEINFO block inside .rsrc (bounded read), or None."""
+    sig = b"\xbd\x04\xef\xfe"  # 0xFEEF04BD little-endian
+    try:
+        with open(path, "rb") as f:
+            head = f.read(64)
+            if len(head) < 64 or head[:2] != b"MZ":
+                return None
+            pe = int.from_bytes(head[0x3C:0x40], "little")
+            f.seek(pe)
+            hdr = f.read(24)
+            if len(hdr) < 24 or hdr[:4] != b"PE\0\0":
+                return None
+            sections = int.from_bytes(hdr[6:8], "little")
+            opt_size = int.from_bytes(hdr[20:22], "little")
+            f.seek(pe + 24 + opt_size)
+            table = f.read(40 * min(sections, 96))
+            chunks = []
+            for i in range(0, len(table) - 39, 40):
+                sec = table[i:i + 40]
+                if sec[:5] == b".rsrc":
+                    raw_size = int.from_bytes(sec[16:20], "little")
+                    raw_ptr = int.from_bytes(sec[20:24], "little")
+                    if raw_ptr and raw_size:
+                        f.seek(raw_ptr)
+                        chunks.append(f.read(min(raw_size, 2 << 20)))
+                        break
+            if not chunks:
+                f.seek(0, os.SEEK_END)
+                size = f.tell()
+                f.seek(max(0, size - (512 << 10)))
+                chunks.append(f.read(512 << 10))
+            for blob in chunks:
+                pos = 0
+                while True:
+                    idx = blob.find(sig, pos)
+                    if idx < 0 or idx + 16 > len(blob):
+                        break
+                    ms = int.from_bytes(blob[idx + 8:idx + 12], "little")
+                    major = (ms >> 16) & 0xFFFF
+                    minor = ms & 0xFFFF
+                    if (4 <= major <= 6) or (2017 <= major <= 2040) or (6000 <= major <= 6999):
+                        return (major, minor)
+                    pos = idx + 4
+    except (OSError, ValueError, OverflowError):
+        return None
+    return None
+
+
+def detect_unity(exe_dir):
+    """Detect a 64-bit Windows Unity 2019.4+ game (eligible for UnityUpscalerBridge).
+    Returns version string like '2022.3' / '6000.0' / '64-bit', or '' if not eligible (non-Unity, 32-bit, or < 2019.4)."""
+    try:
+        by_lower = {n.lower(): n for n in os.listdir(exe_dir)}
+    except OSError:
+        return ""
+    player = by_lower.get("unityplayer.dll")
+    if not player:
+        return ""
+    path = os.path.join(exe_dir, player)
+    if not os.path.isfile(path) or is_32bit(path):
+        return ""
+    ver = _pe_file_version(path)
+    if ver is None:
+        return "64-bit"
+    major, minor = ver
+    if major >= 6000 or (major, minor) >= (2019, 4):
+        return f"{major}.{minor}"
+    return ""
+
+
+def _has_luma_addon(by_lower):
+    return any(low.endswith(".addon64") and "luma" in low for low in by_lower)
 
 
 def is_32bit(path):
@@ -363,14 +450,14 @@ def upscale_host(exe_dir):
 def not_working(exe_name):
     """Why OptiScaler can't run in this game on SteamOS (NOT_WORKING), or ""."""
     key = (exe_name or "").lower()
-    if sml_i18n.is_en():
+    if ds4_i18n.is_en():
         return NOT_WORKING_EN.get(key, "")
     return NOT_WORKING.get(key, "")
 
 
 def blocked_message(anticheat):
     """The FSR 4.1 Lite widget's words for a game with anti-cheat."""
-    return sml_i18n.tr(
+    return ds4_i18n.tr(
         f"检测到 {anticheat} 反作弊。注入 OptiScaler 可能导致封号，已自动阻止安装。",
         f"{anticheat} anti-cheat detected. Injecting OptiScaler could trigger a ban, so installs are blocked.",
     )
@@ -429,6 +516,7 @@ def analyze(install_dir, exe_path=None):
         exe_dir, exe_name = host[0], host[1]
     parts = exe_dir.lower().split(os.sep)
     manual, hdr = _scan_manual_and_hdr(exe_dir)
+    unity = detect_unity(exe_dir)
     return {
         "exe_dir": exe_dir, "exe_name": exe_name,
         "unreal": parts[-2:] in (["binaries", "win64"], ["binaries", "wingdk"]),
@@ -438,6 +526,7 @@ def analyze(install_dir, exe_path=None):
         "bits32": is_32bit(os.path.join(exe_dir, exe_name)),
         "host": host[2] if host else "",
         "hdr": hdr,
+        "unity": unity,
     }
 
 
@@ -448,11 +537,11 @@ LINUX_BUILD_EN = "This Steam game is installed as its native Linux build. For Op
 
 
 def elsewhere_text():
-    return sml_i18n.tr(ELSEWHERE, ELSEWHERE_EN)
+    return ds4_i18n.tr(ELSEWHERE, ELSEWHERE_EN)
 
 
 def linux_build_text():
-    return sml_i18n.tr(LINUX_BUILD, LINUX_BUILD_EN)
+    return ds4_i18n.tr(LINUX_BUILD, LINUX_BUILD_EN)
 
 
 def linux_build(install_dir, limit=400):
@@ -560,8 +649,10 @@ def _scan_manual_and_hdr(exe_dir):
         if need_fake:
             marks.append(("fakenvapi", b"fakenvapi"))
         hit = _find_marks(path, marks)
-        if hit in ("specialk", "reshade"):
-            hdr = hit
+        if hit == "specialk":
+            hdr = "specialk"
+        elif hit == "reshade":
+            hdr = "luma" if _has_luma_addon(by_lower) else "reshade"
         elif hit in ("opti", "fakenvapi"):
             manual = True
         if hdr and (has_manifest or manual):
@@ -633,13 +724,14 @@ def manual_files(exe_dir):
 
 
 def hdr_tool(exe_dir):
-    """("reshade" or "specialk", file name) for an HDR mod in exe_dir: ReShade or Special K under a loader name, or
-    already named ReShade64.dll / SpecialK64.dll. None when there's neither. Our own OptiScaler DLL isn't read."""
+    """("luma", "reshade", or "specialk", file name) for an HDR/Luma mod in exe_dir: ReShade (or Luma + ReShade)
+    or Special K under a loader name, or already named ReShade64.dll / SpecialK64.dll. None when there's neither."""
     ours = ((load_manifest(exe_dir) or {}).get("proxy") or "").lower()
     try:
         by_lower = {n.lower(): n for n in os.listdir(exe_dir)}
     except OSError:
         return None
+    luma_present = _has_luma_addon(by_lower)
     marks = (("specialk", SPECIALK_MARK), ("reshade", RESHADE_MARK))
     for want in HDR_LOADER_NAMES + (RESHADE_DLL.lower(), SPECIALK_DLL.lower()):
         n = by_lower.get(want)
@@ -647,6 +739,8 @@ def hdr_tool(exe_dir):
             continue
         hit = _find_marks(os.path.join(exe_dir, n), marks)
         if hit:
+            if hit == "reshade" and luma_present:
+                return ("luma", n)
             return (hit, n)
     return None
 
@@ -656,7 +750,7 @@ def remove_manual(exe_dir, backup_dir):
     came from). Returns the moved names; raises InstallError for our own setup or when nothing is found."""
     found = manual_files(exe_dir)
     if not found:
-        raise InstallError(sml_i18n.tr(
+        raise InstallError(ds4_i18n.tr(
             "此游戏目录中未找到其他来源安装的 OptiScaler。",
             "No OptiScaler from another install was found in this game's folder.",
         ))
@@ -667,7 +761,7 @@ def remove_manual(exe_dir, backup_dir):
             shutil.move(os.path.join(exe_dir, name), os.path.join(backup_dir, name))
         except OSError as e:
             err = e.strerror or e
-            raise InstallError(sml_i18n.tr(
+            raise InstallError(ds4_i18n.tr(
                 f"无法从游戏目录移出 {name}（{err}）。此前已有 {len(moved)} 个文件移至 {backup_dir}。",
                 f"Couldn't move {name} out of the game's folder ({err}). {len(moved)} other file(s) are already in {backup_dir}.",
             )) from e
@@ -761,16 +855,17 @@ def set_compat_path(path=None):
 
 
 def compat_info(path=None):
-    return sml_compat.compat_info(path or active_compat_path())
+    return ds4_compat.compat_info(path or active_compat_path())
 
 
 @functools.lru_cache(maxsize=4)
 def _compat_load(path):
-    """{list name: (status, inputs, optipatcher, meta)} and the names as a tuple; empty when unreadable.
-    Supports legacy 3/4-element rows and schema v2 5-element rows ([name, status, inputs, optipatcher, meta])."""
+    """(games_table, game_names, bridges_table, bridge_names) from compat.json; empty when unreadable.
+    Supports legacy 3/4-element rows, schema v2 5-element rows, and schema v3 'bridges' list."""
     try:
         with open(path, encoding="utf-8") as f:
-            games = json.load(f).get("games", [])
+            raw = json.load(f)
+        games = raw.get("games", [])
         table = {}
         for g in games:
             if not (isinstance(g, list) and len(g) >= 3 and isinstance(g[0], str) and isinstance(g[2], list)):
@@ -778,13 +873,30 @@ def _compat_load(path):
             op = len(g) > 3 and g[3] is True
             meta = g[4] if len(g) > 4 and isinstance(g[4], dict) else {}
             table[g[0]] = (g[1], tuple(g[2]), op, meta)
+        btable = {}
+        for b in raw.get("bridges", []) if isinstance(raw.get("bridges"), list) else []:
+            if not (isinstance(b, list) and len(b) >= 2 and isinstance(b[0], str) and isinstance(b[1], str)):
+                continue
+            info = b[2] if len(b) > 2 and isinstance(b[2], dict) else {}
+            btable.setdefault(b[0], (b[1], info))
     except (OSError, ValueError, AttributeError, TypeError):
-        table = {}
-    return table, tuple(table)
+        table, btable = {}, {}
+    return table, tuple(table), btable, tuple(btable)
 
 
 def _compat(path=None):
-    return _compat_load(path or active_compat_path())
+    table, names, _, _ = _compat_load(path or active_compat_path())
+    return table, names
+
+
+def compat_bridge(game_name, exe_name=None, path=None):
+    """Lookup a game in the Wiki's 3 bridge/mod tables ('unity', 'luma_ue', 'mod'). Returns {kind, info} or {}."""
+    _, _, btable, bnames = _compat_load(path or active_compat_path())
+    name = find_name(bnames, game_name, exe_name) if bnames else None
+    if not name:
+        return {}
+    kind, info = btable[name]
+    return {"kind": kind, "info": dict(info)}
 
 
 def compat_meta(game_name, exe_name=None, path=None):
@@ -821,12 +933,12 @@ def compat_text(game_name, exe_name, path=None):
         return ""
     state, inputs, _optipatcher, _meta = table[name]
     if state == "not_working":
-        return sml_i18n.tr("OptiScaler 社区反馈：此游戏目前无法运行。", "OptiScaler community list: reported as not working.")
+        return ds4_i18n.tr("OptiScaler 社区反馈：此游戏目前无法运行。", "OptiScaler community list: reported as not working.")
     if state == "mixed":
-        return sml_i18n.tr("OptiScaler 社区反馈：此游戏兼容性表现不一。", "OptiScaler community list: mixed compatibility.")
+        return ds4_i18n.tr("OptiScaler 社区反馈：此游戏兼容性表现不一。", "OptiScaler community list: mixed compatibility.")
     if not inputs:
         return ""
-    return sml_i18n.tr("社区实测可用超分：" + "、".join(inputs), "Community-tested inputs: " + ", ".join(inputs))
+    return ds4_i18n.tr("社区实测可用超分：" + "、".join(inputs), "Community-tested inputs: " + ", ".join(inputs))
 
 
 # Games Steam Machine Life saw run FSR 4.1.2 Lite on a Steam Machine (its OptiScaler log, 2026-11-07 to 11-12; the
@@ -851,7 +963,7 @@ def tested_text(game_name, exe_name=None):
     if name is None:
         return ""
     pick = TESTED[name]
-    return sml_i18n.tr(
+    return ds4_i18n.tr(
         "实测可运行 FSR 4.1 Lite" + (f"（游戏内选择 {pick}）。" if pick else "。"),
         "Verified working with FSR 4.1 Lite" + (f" (pick {pick} in-game)." if pick else "."),
     )
@@ -882,17 +994,31 @@ def ubisoft_connect(exe_dir):
         return False
 
 
-def tips(exe_name, upscalers, game_name="", ubisoft=False, hdr="", path=None):
-    """The widget's game card lines: no upscaler files, REFramework, OptiPatcher, SteamOS/FSR 4 compat hints, and
-    the game's own rule, plus an HDR mod in the same game (hdr: "reshade" or "specialk", from hdr_tool)."""
-    en = sml_i18n.is_en()
+def tips(exe_name, upscalers, game_name="", ubisoft=False, hdr="", path=None, unity=""):
+    """The widget's game card lines: no upscaler files, REFramework, OptiPatcher, SteamOS/FSR 4 compat hints,
+    Wiki bridge hints (Unity/Luma UE/3rd-party mods), and HDR/Luma coexistence tips."""
+    en = ds4_i18n.is_en()
     parts = []
     if hdr == "specialk":
         parts.append(SPECIALK_TIP_EN if en else SPECIALK_TIP)
+    elif hdr == "luma":
+        parts.append(LUMA_TIP_EN if en else LUMA_TIP)
     elif hdr == "reshade":
         parts.append(RESHADE_TIP_EN if en else RESHADE_TIP)
+    bridge = compat_bridge(game_name, exe_name, path) if game_name else {}
     if not upscalers:
-        parts.append(NO_UPSCALER_TIP_EN if en else NO_UPSCALER_TIP)
+        if bridge:
+            bt = ds4_compat.format_bridge_tip(bridge["kind"], bridge.get("info"))
+            if bt:
+                parts.append(bt)
+        elif unity:
+            parts.append(UNITY_BRIDGE_TIP_EN if en else UNITY_BRIDGE_TIP)
+        else:
+            parts.append(NO_UPSCALER_TIP_EN if en else NO_UPSCALER_TIP)
+    elif bridge and bridge["kind"] == "unity" and unity:
+        bt = ds4_compat.format_bridge_tip("unity", bridge.get("info"))
+        if bt:
+            parts.append(bt)
     if needs_reframework(game_name, exe_name, path):
         parts.append(REFRAMEWORK_TIP_EN if en else REFRAMEWORK_TIP)
     if needs_optipatcher(game_name, exe_name, path):
@@ -908,7 +1034,7 @@ def tips(exe_name, upscalers, game_name="", ubisoft=False, hdr="", path=None):
         parts.append(gtip)
     meta = compat_meta(game_name, exe_name, path)
     if meta:
-        parts.extend(sml_compat.format_meta_tips(
+        parts.extend(ds4_compat.format_meta_tips(
             meta,
             skip_ini_note=exe_low in GAME_TIPS,
             skip_proxy_note=exe_low in LOADER_RULES,
@@ -1034,7 +1160,7 @@ def set_ini(path, values):
     new = nl.join(lines) + nl
     if new == text:
         return  # nothing changed: no write (every game's ini is refreshed each time the plugin loads)
-    tmp = path + ".fsr4lite-tmp"
+    tmp = path + ".ds4-tmp"
     try:
         with open(tmp, "w", encoding="utf-8", newline="") as f:
             f.write(new)
@@ -1064,10 +1190,11 @@ def install(exe_dir, exe_name, package_dir, fsr4_files, settings, proxy=None, up
     it ("reshade_from" in the manifest, put back at uninstall). Special K keeps its name and OptiScaler takes the next
     free one (pick_proxy skips names that are taken). Rolls back on failure."""
     tool = hdr_tool(exe_dir)
-    reshade = bool(tool and tool[0] == "reshade")
+    luma = bool(tool and tool[0] == "luma")
+    reshade = bool(tool and tool[0] in ("reshade", "luma"))
     reshade_from = tool[1] if reshade and tool[1].lower() != RESHADE_DLL.lower() else None
     if reshade_from and os.path.lexists(os.path.join(exe_dir, RESHADE_DLL)):
-        raise InstallError(sml_i18n.tr(
+        raise InstallError(ds4_i18n.tr(
             f"此游戏目录存在两份 ReShade（{reshade_from} 与 {RESHADE_DLL}），请保留其中一份后重试。",
             f"ReShade is in this game twice ({reshade_from} and {RESHADE_DLL}). Keep one and try again.",
         ))
@@ -1076,13 +1203,13 @@ def install(exe_dir, exe_name, package_dir, fsr4_files, settings, proxy=None, up
         proxy = reshade_from.lower()  # the name the launch options already load
     proxy = proxy or pick_proxy(exe_dir, exe_name, remembered=remembered, game_name=game_name)
     if not proxy:
-        raise InstallError(sml_i18n.tr(
+        raise InstallError(ds4_i18n.tr(
             "此游戏目录中所有可用的代理 DLL 文件名均已被占用。",
             "Every name OptiScaler can load under is already taken in this game's folder.",
         ))
     meta = os.path.join(exe_dir, META)
     manifest = {"proxy": proxy, "created": [], "backups": [], "exe_name": exe_name, "opti_build": build,
-                "reshade": reshade}
+                "reshade": reshade, "luma": luma}
     if game_name:
         manifest["game_name"] = game_name
     plan = []
@@ -1122,7 +1249,7 @@ def install(exe_dir, exe_name, package_dir, fsr4_files, settings, proxy=None, up
             manifest["created"].append("OptiScaler.ini")
         set_ini(ini, ini_settings(**settings, font_known=overlay_font_known(exe_dir)) + game_values(exe_dir, exe_name, game_name) + (
             game_inputs(exe_dir, exe_name, upscalers) if upscalers is not None else []) + (
-            RESHADE_INI if manifest["reshade"] else []))
+            LUMA_INI if manifest.get("luma") else RESHADE_INI if manifest["reshade"] else []))
         if manifest.get("reframework") and REFRAMEWORK_CONFIG not in manifest["reframework_preexisting"]:
             # REFramework opens its menu on every launch; with RememberMenuState it starts closed (Insert opens it)
             _set_lines(os.path.join(exe_dir, REFRAMEWORK_CONFIG), {"REFrameworkConfig_RememberMenuState": "true",
@@ -1133,7 +1260,7 @@ def install(exe_dir, exe_name, package_dir, fsr4_files, settings, proxy=None, up
             uninstall(exe_dir, manifest)
         except OSError:
             pass
-        raise InstallError(sml_i18n.tr(
+        raise InstallError(ds4_i18n.tr(
             f"无法将 OptiScaler 复制到游戏目录（{e.strerror or e}）。",
             f"Couldn't copy OptiScaler into the game folder ({e.strerror or e}).",
         )) from e
@@ -1156,7 +1283,7 @@ def _place(exe_dir, meta, manifest, src, rel):
     if changed_meta:
         _save(meta, manifest)  # persisted before writing so a mid-update failure never orphans a backup
     os.makedirs(os.path.dirname(dst), exist_ok=True)
-    tmp = dst + ".fsr4lite-new"
+    tmp = dst + ".ds4-new"
     try:
         shutil.copyfile(src, tmp)
         os.replace(tmp, dst)
@@ -1169,7 +1296,7 @@ def _place(exe_dir, meta, manifest, src, rel):
 
 
 def repair(exe_dir, package_dir, fsr4_files, settings, reframework=None, optipatcher=None, upscalers=None,
-           game_name=""):
+           game_name="", unity_bridge_asi=None, unity_bridge_ini=None):
     """What a game update or Steam's file check undid, put back: each file the setup made that's gone, and the loader
     DLL when Steam put the game's own file of that name back over it (a different size than OptiScaler's). Leaves a
     game whose folder is gone (uninstalled) alone. Returns the files put back."""
@@ -1206,6 +1333,10 @@ def repair(exe_dir, package_dir, fsr4_files, settings, reframework=None, optipat
         sources["dinput8.dll"] = reframework
     if manifest.get("optipatcher") and optipatcher and os.path.isfile(optipatcher):
         sources[OPTIPATCHER_REL] = optipatcher
+    if manifest.get("unity_bridge") and unity_bridge_asi and os.path.isfile(unity_bridge_asi):
+        sources[UNITY_BRIDGE_REL] = unity_bridge_asi
+    if manifest.get("unity_bridge") and unity_bridge_ini and os.path.isfile(unity_bridge_ini):
+        sources[UNITY_BRIDGE_INI_REL] = unity_bridge_ini
     put_back = []
     for rel in manifest.get("created", []):
         dst = os.path.join(exe_dir, rel)
@@ -1220,16 +1351,23 @@ def repair(exe_dir, package_dir, fsr4_files, settings, reframework=None, optipat
                 set_ini(dst, ini_settings(**settings, font_known=overlay_font_known(exe_dir)) +
                         game_values(exe_dir, exe_name, gname) +
                         (game_inputs(exe_dir, exe_name, upscalers) if upscalers is not None else []) +
-                        (OPTIPATCHER_INI if manifest.get("optipatcher") else []) +
-                        (RESHADE_INI if manifest.get("reshade") else []))
+                        (OPTIPATCHER_INI if (manifest.get("optipatcher") or manifest.get("unity_bridge")) else []) +
+                        (LUMA_INI if manifest.get("luma") else RESHADE_INI if manifest.get("reshade") else []))
                 put_back.append(rel)
+            continue
+        if rel == UNITY_BRIDGE_INI_REL and not os.path.isfile(dst) and manifest.get("unity_bridge"):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if src and os.path.isfile(src):
+                shutil.copyfile(src, dst)
+            set_ini(dst, [(UNITY_BRIDGE_SECTION, "ForceTaa", "true" if manifest.get("unity_force_taa") else "false")])
+            put_back.append(rel)
             continue
         if not src or not os.path.isfile(src):
             continue
         replaced = rel == manifest["proxy"] and os.path.isfile(dst) and os.path.getsize(dst) != os.path.getsize(src)
         if not os.path.lexists(dst) or replaced:
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            tmp = dst + ".fsr4lite-new"
+            tmp = dst + ".ds4-new"
             shutil.copyfile(src, tmp)
             os.replace(tmp, dst)
             put_back.append(rel)
@@ -1287,8 +1425,115 @@ def add_optipatcher(exe_dir, asi, tag):
     return True
 
 
+def _track_existing_for_edit(exe_dir, meta, manifest, rel):
+    """Ensure rel is tracked in manifest['created'] before modifying it in place.
+    If rel already exists on disk and wasn't created by this plugin yet, copy the untouched original to
+    .deckscale4/backup/<rel> first so remove_unity_bridge() / uninstall() can restore it losslessly."""
+    if rel in manifest["created"]:
+        return
+    dst = os.path.join(exe_dir, rel)
+    if os.path.lexists(dst):
+        backup = os.path.join(meta, "backup", rel)
+        os.makedirs(os.path.dirname(backup), exist_ok=True)
+        shutil.copy2(dst, backup, follow_symlinks=False)
+        if rel not in manifest["backups"]:
+            manifest["backups"].append(rel)
+    manifest["created"].append(rel)
+    _save(meta, manifest)
+
+
+def add_unity_bridge(exe_dir, asi, ini_src, tag, force_taa=False):
+    """Place UnityUpscalerBridge.asi (+ UnityUpscalerBridge.ini) into OptiScaler/plugins/ and enable LoadAsiPlugins.
+    Tracked in manifest.json (backing up any pre-existing user .asi/.ini before touching them) so remove_unity_bridge()
+    and uninstall() restore originals cleanly. Returns True when changed."""
+    manifest = load_manifest(exe_dir)
+    if not manifest or not manifest.get("proxy") or not tag or not os.path.isfile(asi):
+        return False
+    meta = os.path.join(exe_dir, META)
+    asi_dst = os.path.join(exe_dir, UNITY_BRIDGE_REL)
+    ini_dst = os.path.join(exe_dir, UNITY_BRIDGE_INI_REL)
+    changed = False
+    if manifest.get("unity_bridge") != tag or not os.path.isfile(asi_dst):
+        _place(exe_dir, meta, manifest, asi, UNITY_BRIDGE_REL)
+        manifest["unity_bridge"] = tag
+        changed = True
+    if not os.path.isfile(ini_dst):
+        if ini_src and os.path.isfile(ini_src):
+            _place(exe_dir, meta, manifest, ini_src, UNITY_BRIDGE_INI_REL)
+        else:
+            os.makedirs(os.path.dirname(ini_dst), exist_ok=True)
+            _track_existing_for_edit(exe_dir, meta, manifest, UNITY_BRIDGE_INI_REL)
+        changed = True
+    else:
+        # User already has UnityUpscalerBridge.ini (not created by us): back up untouched original BEFORE editing.
+        _track_existing_for_edit(exe_dir, meta, manifest, UNITY_BRIDGE_INI_REL)
+    set_ini(ini_dst, [(UNITY_BRIDGE_SECTION, "ForceTaa", "true" if force_taa else "false")])
+    set_ini(os.path.join(exe_dir, "OptiScaler.ini"), OPTIPATCHER_INI)
+    if manifest.get("unity_force_taa") != bool(force_taa):
+        manifest["unity_force_taa"] = bool(force_taa)
+        changed = True
+    _save(meta, manifest)
+    return changed
+
+
+def set_unity_bridge_ini(exe_dir, force_taa):
+    """Update ForceTaa in OptiScaler/plugins/UnityUpscalerBridge.ini for an installed game."""
+    manifest = load_manifest(exe_dir)
+    if not manifest or not manifest.get("unity_bridge"):
+        return False
+    meta = os.path.join(exe_dir, META)
+    ini_dst = os.path.join(exe_dir, UNITY_BRIDGE_INI_REL)
+    os.makedirs(os.path.dirname(ini_dst), exist_ok=True)
+    _track_existing_for_edit(exe_dir, meta, manifest, UNITY_BRIDGE_INI_REL)
+    set_ini(ini_dst, [(UNITY_BRIDGE_SECTION, "ForceTaa", "true" if force_taa else "false")])
+    manifest["unity_force_taa"] = bool(force_taa)
+    _save(meta, manifest)
+    return True
+
+
+def remove_unity_bridge(exe_dir):
+    """Remove only plugin-tracked UnityUpscalerBridge.asi/.ini and restore any backed-up user originals."""
+    manifest = load_manifest(exe_dir)
+    if not manifest or not manifest.get("unity_bridge"):
+        return False
+    meta = os.path.join(exe_dir, META)
+    created = set(manifest.get("created", []))
+    backups = set(manifest.get("backups", []))
+    for rel in (UNITY_BRIDGE_REL, UNITY_BRIDGE_INI_REL):
+        path = os.path.join(exe_dir, rel)
+        bk = os.path.join(meta, "backup", rel)
+        if rel in backups:
+            if not os.path.lexists(bk):
+                # Never delete the live file if its original backup is unexpectedly missing
+                continue
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            try:
+                os.replace(bk, path)
+            except OSError:
+                if os.path.isfile(path) or os.path.islink(path):
+                    os.remove(path)
+                shutil.move(bk, path)
+            manifest["backups"] = [r for r in manifest["backups"] if r != rel]
+            manifest["created"] = [r for r in manifest.get("created", []) if r != rel]
+        elif rel in created:
+            try:
+                if os.path.isfile(path) or os.path.islink(path):
+                    os.remove(path)
+            except OSError:
+                pass
+            manifest["created"] = [r for r in manifest.get("created", []) if r != rel]
+        # Else: untracked user file not created or backed up by this plugin -> leave strictly untouched.
+    manifest.pop("unity_bridge", None)
+    manifest.pop("unity_force_taa", None)
+    if not manifest.get("optipatcher"):
+        set_ini(os.path.join(exe_dir, "OptiScaler.ini"), [("Plugins", "LoadAsiPlugins", "auto")])
+    _save(meta, manifest)
+    return True
+
+
 def sync_game_components(exe_dir, package_dir, fsr4_files, settings, optipatcher_asi=None, optipatcher_tag=None,
-                         upscalers=None, build="", game_name="", ensure_optipatcher=False, refresh_ini=False):
+                         upscalers=None, build="", game_name="", ensure_optipatcher=False, refresh_ini=False,
+                         unity_bridge_asi=None, unity_bridge_ini=None, unity_bridge_tag=None):
     """Update an already-installed game's OptiScaler (and OptiPatcher when used) to the current local cache,
     preserving OptiScaler.ini user settings and backups while removing orphaned files from older OptiScaler builds.
     When ensure_optipatcher=True (e.g. compat.json newly marks the game), provisions OptiPatcher.asi as well.
@@ -1322,9 +1567,12 @@ def sync_game_components(exe_dir, package_dir, fsr4_files, settings, optipatcher
                     continue  # Preserve existing OptiScaler.ini (re-applied below)
                 new_plan.append((os.path.join(dirpath, f), target_rel))
 
-        # Keep FSR 4 files, REFramework, OptiPatcher, OptiScaler.ini, and any backed-up originals untouched
+        # Keep FSR 4 files, REFramework, OptiPatcher, UnityUpscalerBridge, OptiScaler.ini, and backed-up originals
         fsr4_rels = {os.path.join(SUBFOLDER, os.path.basename(s)).lower() for s in (fsr4_files or [])}
-        keep_rels = new_rels | fsr4_rels | {"optiscaler.ini", "dinput8.dll", OPTIPATCHER_REL.lower()}
+        keep_rels = new_rels | fsr4_rels | {
+            "optiscaler.ini", "dinput8.dll", OPTIPATCHER_REL.lower(),
+            UNITY_BRIDGE_REL.lower(), UNITY_BRIDGE_INI_REL.lower(),
+        }
         backups_low = {r.lower() for r in manifest.get("backups", [])}
 
         for src, rel in new_plan:
@@ -1365,8 +1613,8 @@ def sync_game_components(exe_dir, package_dir, fsr4_files, settings, optipatcher
             ini_settings(**settings, font_known=overlay_font_known(exe_dir))
             + game_values(exe_dir, exe_name, gname)
             + (game_inputs(exe_dir, exe_name, upscalers) if upscalers is not None else [])
-            + (RESHADE_INI if manifest.get("reshade") else [])
-            + (OPTIPATCHER_INI if manifest.get("optipatcher") else []),
+            + (LUMA_INI if manifest.get("luma") else RESHADE_INI if manifest.get("reshade") else [])
+            + (OPTIPATCHER_INI if (manifest.get("optipatcher") or manifest.get("unity_bridge")) else []),
         )
         changed = True
     elif refresh_ini and os.path.isfile(os.path.join(exe_dir, "OptiScaler.ini")):
@@ -1377,8 +1625,8 @@ def sync_game_components(exe_dir, package_dir, fsr4_files, settings, optipatcher
             ini,
             ini_settings(**settings, font_known=overlay_font_known(exe_dir))
             + game_values(exe_dir, exe_name, gname)
-            + (RESHADE_INI if manifest.get("reshade") else [])
-            + (OPTIPATCHER_INI if manifest.get("optipatcher") else []),
+            + (LUMA_INI if manifest.get("luma") else RESHADE_INI if manifest.get("reshade") else [])
+            + (OPTIPATCHER_INI if (manifest.get("optipatcher") or manifest.get("unity_bridge")) else []),
         )
         with open(ini, encoding="utf-8-sig", errors="replace") as f:
             after = f.read()
@@ -1387,6 +1635,11 @@ def sync_game_components(exe_dir, package_dir, fsr4_files, settings, optipatcher
 
     if optipatcher_asi and optipatcher_tag and (manifest.get("optipatcher") or ensure_optipatcher):
         if add_optipatcher(exe_dir, optipatcher_asi, optipatcher_tag):
+            changed = True
+
+    if unity_bridge_asi and unity_bridge_tag and manifest.get("unity_bridge"):
+        if add_unity_bridge(exe_dir, unity_bridge_asi, unity_bridge_ini, unity_bridge_tag,
+                            force_taa=bool(manifest.get("unity_force_taa"))):
             changed = True
 
     return changed, freed
@@ -1405,7 +1658,7 @@ def _set_lines(path, values):
             lines.append(f"{key}={value}")
         else:
             lines[i] = f"{key}={value}"
-    tmp = path + ".fsr4lite-tmp"
+    tmp = path + ".ds4-tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
@@ -1436,10 +1689,20 @@ def load_manifest(exe_dir):
 
 def _cleanup_error(e):
     err = e.strerror or e
-    return InstallError(sml_i18n.tr(
+    return InstallError(ds4_i18n.tr(
         f"未能移除全部已安装文件（{err}）。安装记录和剩余备份已保留，请修复文件权限后重试。",
         f"Couldn't remove all installed files ({err}). The setup record and remaining backups were kept. Fix the file access problem and try again.",
     ))
+
+
+def _prune_empty_dirs(root):
+    """Remove only empty directories under root (bottom-up, never following symlinks and never deleting any files).
+    Protects user-installed mods placed inside reframework/ after plugin installation."""
+    for dirpath, _dirs, _files in os.walk(root, topdown=False, followlinks=False):
+        try:
+            os.rmdir(dirpath)
+        except OSError:
+            pass
 
 
 def uninstall(exe_dir, manifest=None):
@@ -1448,19 +1711,20 @@ def uninstall(exe_dir, manifest=None):
     if manifest is None:
         manifest = load_manifest(exe_dir)
         if manifest is None:
-            raise InstallError(sml_i18n.tr(
+            raise InstallError(ds4_i18n.tr(
                 "安装记录丢失或已损坏，已保留游戏文件与备份。请先打开「检查配置」确认后再试。",
                 "The setup record is missing or damaged. Installed files and backups were left in place. Use Check setup before trying again.",
             ))
     meta = os.path.join(exe_dir, META)
     for rel in manifest.get("backups", []):
         if not os.path.lexists(os.path.join(meta, "backup", rel)):
-            raise InstallError(sml_i18n.tr(
+            raise InstallError(ds4_i18n.tr(
                 f"缺少 {rel} 的原始备份文件，已保留当前文件与安装记录。请先恢复备份后再试。",
                 f"A backup of {rel} is missing. Installed files and the setup record were left in place. Restore the backup before trying again.",
             ))
     if manifest.get("reframework"):
-        # what REFramework made while it ran (its folder, config, logs), unless the game had it before
+        # Clean up REFramework's root config/log files when they didn't pre-exist, and only prune empty folders inside
+        # reframework/ (never shutil.rmtree) so any third-party mods the user added later are strictly preserved.
         keep = set(manifest.get("reframework_preexisting", []))
         for name in reframework_artifacts(exe_dir):
             if name in keep:
@@ -1468,7 +1732,7 @@ def uninstall(exe_dir, manifest=None):
             path = os.path.join(exe_dir, name)
             try:
                 if os.path.isdir(path) and not os.path.islink(path):
-                    shutil.rmtree(path)
+                    _prune_empty_dirs(path)
                 else:
                     os.remove(path)
             except OSError as e:
@@ -1522,17 +1786,17 @@ def uninstall(exe_dir, manifest=None):
 
 def apply_settings(exe_dir, settings, game_name=None):
     ini = os.path.join(exe_dir, "OptiScaler.ini")
-    if game_name:
-        manifest = load_manifest(exe_dir)
-        if manifest and manifest.get("game_name") != game_name:
-            manifest["game_name"] = game_name
-            try:
-                _save(os.path.join(exe_dir, META), manifest)
-            except OSError:
-                pass
+    manifest = load_manifest(exe_dir)
+    if game_name and manifest and manifest.get("game_name") != game_name:
+        manifest["game_name"] = game_name
+        try:
+            _save(os.path.join(exe_dir, META), manifest)
+        except OSError:
+            pass
     if os.path.isfile(ini):
+        extra = (LUMA_INI if (manifest or {}).get("luma") else RESHADE_INI if (manifest or {}).get("reshade") else [])
         set_ini(ini, ini_settings(**settings, font_known=overlay_font_known(exe_dir)) +
-                game_values(exe_dir, game_name=game_name))
+                game_values(exe_dir, game_name=game_name) + extra)
 
 
 # ---- launch options ----
@@ -1570,11 +1834,11 @@ SKIPPED_PROVEN_EN = "OptiScaler did not load this session, but this loader name 
 
 
 def skipped_no_override_text():
-    return sml_i18n.tr(SKIPPED_NO_OVERRIDE, SKIPPED_NO_OVERRIDE_EN)
+    return ds4_i18n.tr(SKIPPED_NO_OVERRIDE, SKIPPED_NO_OVERRIDE_EN)
 
 
 def skipped_proven_text():
-    return sml_i18n.tr(SKIPPED_PROVEN, SKIPPED_PROVEN_EN)
+    return ds4_i18n.tr(SKIPPED_PROVEN, SKIPPED_PROVEN_EN)
 
 
 def with_override(options, proxy):
@@ -1664,7 +1928,7 @@ PAUSED_DETAIL_EN = "Upscaling was turned off in-game (if you turned it back on a
 
 
 def paused_detail_text():
-    return sml_i18n.tr(PAUSED_DETAIL, PAUSED_DETAIL_EN)
+    return ds4_i18n.tr(PAUSED_DETAIL, PAUSED_DETAIL_EN)
 
 
 class _LiveTracker:
@@ -1798,12 +2062,15 @@ class _LiveTracker:
         return False, False, self.last_res, self.source()
 
 
-def _format_res_mode(res):
+def _format_res_mode(res, short=False):
     if not res:
         return "", ""
     rw, rh, dw, dh = res
     ratio = dw / rw if rw else 0
-    modes = MODES_EN if sml_i18n.is_en() else MODES
+    if short:
+        modes = MODES_SHORT_EN if ds4_i18n.is_en() else MODES_SHORT
+    else:
+        modes = MODES_EN if ds4_i18n.is_en() else MODES
     mode = next((m for r, m in modes if abs(ratio - r) < 0.06), f"{ratio:.2f}x")
     return f"{rw}×{rh} → {dw}×{dh}", mode
 
@@ -1811,7 +2078,7 @@ def _format_res_mode(res):
 def format_live_detail(source, res):
     res_str, mode = _format_res_mode(res)
     parts = [p for p in (source, res_str, mode) if p]
-    if sml_i18n.is_en():
+    if ds4_i18n.is_en():
         if parts:
             return f"FSR 4.1.2 Lite active ({', '.join(parts)})."
         return "FSR 4.1.2 Lite active."
@@ -1821,11 +2088,39 @@ def format_live_detail(source, res):
 
 
 def format_live_summary(source, res):
-    parts = [f"{source} → FSR 4.1.2 Lite" if source else "FSR 4.1.2 Lite"]
-    res_str, mode = _format_res_mode(res)
+    """Compact single-line toast body that never truncates on SteamOS's narrow notification banner."""
+    head = f"{source} → FSR4" if source else "FSR4"
+    res_str, mode = _format_res_mode(res, short=True)
     if res_str:
-        parts.append(f"{res_str} ({mode})")
-    return ", ".join(parts)
+        return f"{head} · {res_str} ({mode})"
+    return head
+
+
+def format_live_telemetry(source, res):
+    """Structured {source, render, display, mode} dict for the 2-line stacked telemetry card."""
+    if not res:
+        return {"source": source or "", "render": "", "display": "", "mode": ""} if source else None
+    rw, rh, dw, dh = res
+    _, mode = _format_res_mode(res, short=True)
+    return {
+        "source": source or "",
+        "render": f"{rw}×{rh}",
+        "display": f"{dw}×{dh}",
+        "mode": mode,
+    }
+
+
+def live_telemetry(exe_dir):
+    """O(1) lookup of current live telemetry {source, render, display, mode} from the cached _LogState."""
+    path = os.path.join(exe_dir, "OptiScaler.log")
+    with _log_lock:
+        state = _logs.get(path)
+        if state is None:
+            return None
+        active, _paused, res, source = state.live.state()
+    if not active:
+        return None
+    return format_live_telemetry(source, res)
 
 
 class _LogState:
@@ -1956,7 +2251,7 @@ def log_status(exe_dir):
     """Cached (mtime, verdict, detail, lite, summary) for OptiScaler.log.
     When no new bytes arrived since the last poll, returns cached results in O(1) without re-joining or re-scanning."""
     path = os.path.join(exe_dir, "OptiScaler.log")
-    lang = sml_i18n.get_lang()
+    lang = ds4_i18n.get_lang()
     mtime = log_time(exe_dir)
     if not mtime:
         return 0.0, "none", _none_detail(), False, ""
@@ -2003,7 +2298,7 @@ def live_log_status(exe_dir):
     """Cached real-time (mtime, status, detail, summary) for a running game's OptiScaler.log.
     Uses incremental _LiveTracker on _LogState (immune to LOG_REPEATS suppression & trim_log), O(1) when unchanged."""
     path = os.path.join(exe_dir, "OptiScaler.log")
-    lang = sml_i18n.get_lang()
+    lang = ds4_i18n.get_lang()
     mtime = log_time(exe_dir)
     if not mtime:
         return 0.0, "none", _none_detail(), ""
@@ -2084,11 +2379,11 @@ NO_FSR4_FILE_EN = "OptiScaler could not load AMD's FSR 4 file and fell back to F
 
 
 def no_fsr4_file_text():
-    return sml_i18n.tr(NO_FSR4_FILE, NO_FSR4_FILE_EN)
+    return ds4_i18n.tr(NO_FSR4_FILE, NO_FSR4_FILE_EN)
 
 
 def _none_detail():
-    return sml_i18n.tr(
+    return ds4_i18n.tr(
         "OptiScaler 未加载。此游戏可能需要换一个代理文件名，请再试一次。",
         "OptiScaler did not load. This game may need a different proxy DLL name—try launching once more.",
     )
@@ -2405,7 +2700,9 @@ def game_values(exe_dir, exe_name=None, game_name=None):
 
 
 MODES = ((1.0, "原生抗锯齿"), (1.5, "质量"), (1.7, "平衡"), (2.0, "性能"), (3.0, "超级性能"))
+MODES_SHORT = ((1.0, "原生AA"), (1.5, "质量"), (1.7, "平衡"), (2.0, "性能"), (3.0, "极速"))
 MODES_EN = ((1.0, "Native AA"), (1.5, "Quality"), (1.7, "Balanced"), (2.0, "Performance"), (3.0, "Ultra Performance"))
+MODES_SHORT_EN = ((1.0, "Native AA"), (1.5, "Quality"), (1.7, "Balanced"), (2.0, "Perf"), (3.0, "Ultra Perf"))
 
 
 def upscaler_input(log):
@@ -2426,20 +2723,11 @@ def upscaler_input(log):
 
 
 def summary(log):
-    """What OptiScaler is doing, for the notification: "DLSS → FSR 4.1.2 Lite, 1280×720 → 3840×2160 (Ultra
-    Performance)". The game's upscaler input is named only from the calls OptiScaler logs for it (DLSS's
-    CreateFeature, the FidelityFX API's ffxCreateContext, XeSS's CreateContext); the resolutions are the last ones
-    OptiScaler set up. "" when the log has neither."""
+    """Compact single-line toast body for SteamOS's narrow banner: 'DLSS → FSR4 · 640×360 → 1280×720 (极速)'."""
     source = upscaler_input(log)
     found = re.findall(r"Render Resolution:\s*(\d+)x(\d+),\s*Display Resolution\s*(\d+)x(\d+)", log)
-    parts = [f"{source} → FSR 4.1.2 Lite" if source else "FSR 4.1.2 Lite"]
-    if found:
-        rw, rh, dw, dh = (int(v) for v in found[-1])
-        ratio = dw / rw if rw else 0
-        modes = MODES_EN if sml_i18n.is_en() else MODES
-        mode = next((m for r, m in modes if abs(ratio - r) < 0.06), f"{ratio:.2f}x")
-        parts.append(f"{rw}×{rh} → {dw}×{dh} ({mode})")
-    return ", ".join(parts)
+    res = tuple(int(v) for v in found[-1]) if found else None
+    return format_live_summary(source, res)
 
 
 def lite_ran(log):
@@ -2470,9 +2758,9 @@ def verdict(log):
     if not log:
         return "none", _none_detail()
     if lite_ran(log):
-        return "lite", sml_i18n.tr("上次游玩已成功运行 FSR 4.1 Lite。", "FSR 4.1 Lite ran in your last session.")
+        return "lite", ds4_i18n.tr("上次游玩已成功运行 FSR 4.1 Lite。", "FSR 4.1 Lite ran in your last session.")
     if "can't run any FSR 4 model" in log or "doesn't support FSR 4" in log:
-        return "unsupported", sml_i18n.tr(
+        return "unsupported", ds4_i18n.tr(
             "OptiScaler 报告当前环境无法运行 FSR 4。",
             "OptiScaler reported that this GPU/driver cannot run FSR 4.",
         )
@@ -2480,16 +2768,16 @@ def verdict(log):
     if f"failed to load {DX12_FSR4}" in low or f"failed to load {VK_FSR4}" in low:
         return "fsr3", no_fsr4_file_text()
     if DX12_FSR4 in low or VK_FSR4 in low:
-        return "fsr4", sml_i18n.tr(
+        return "fsr4", ds4_i18n.tr(
             "已加载 FSR 4，但日志未确认运行的是 Lite 模型。",
             "FSR 4 loaded, but the log did not confirm the Lite model.",
         )
     if re.search(r"(render|output|display).{0,40}\d{3,5}\s*x\s*\d{3,5}", low):
-        return "fsr3", sml_i18n.tr(
+        return "fsr3", ds4_i18n.tr(
             "当前运行的是 FSR 3 而非 FSR 4。请在游戏画面设置中选择 FSR、DLSS 或 XeSS。",
             "The game ran FSR 3 instead of FSR 4. Pick FSR, DLSS, or XeSS in the game's graphics settings.",
         )
-    return "waiting", sml_i18n.tr(
+    return "waiting", ds4_i18n.tr(
         "OptiScaler 已加载，但游戏尚未启用超分。请在游戏画面设置中打开超分选项。",
         "OptiScaler loaded, but no upscaler started yet. Enable upscaling in the game's graphics settings.",
     )

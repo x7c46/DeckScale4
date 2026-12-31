@@ -22,6 +22,18 @@ export interface DownloadState {
   error: string;
 }
 
+export interface BridgeInfo {
+  mod?: string;
+  dx11?: boolean;
+  engine_ini?: boolean;
+  in_game_aa?: boolean;
+  upscaling?: "yes" | "dlaa" | string;
+  force_taa?: boolean;
+  not_rec?: boolean;
+  online?: string;
+  motion_fix?: boolean;
+}
+
 export interface GameView {
   appid: number;
   name: string;
@@ -34,6 +46,13 @@ export interface GameView {
   sharpness: number | null;
   fsr4_nl?: string;
   non_linear?: boolean;
+  hdr?: string;
+  unity?: string;
+  unity_bridge?: boolean;
+  unity_force_taa?: boolean;
+  bridge_kind?: "" | "unity" | "luma_ue" | "mod";
+  bridge_info?: BridgeInfo;
+  bridge_tip?: string;
   broken: string;
   tip: string;
   install_tip?: string;
@@ -66,15 +85,27 @@ export interface AppState {
   linux_note: string;
   optiscaler: string;
   optipatcher: string;
+  unity_bridge?: string;
+  unity_bridge_cached?: boolean;
   compat_count?: number;
+  compat_bridges?: number;
+  compat_total?: number;
   compat_date?: string;
   compat_rules?: number;
+}
+
+export interface LiveTelemetry {
+  source: string;
+  render: string;
+  display: string;
+  mode: string;
 }
 
 export interface LiveStatus {
   appid: number;
   status: string;
   detail: string;
+  telemetry?: LiveTelemetry | null;
 }
 
 export interface DiagReport {
@@ -96,6 +127,11 @@ export interface DiagReport {
   compat_dx12?: string;
   compat_fsr4_nl?: string;
   non_linear?: boolean;
+  hdr?: string;
+  luma?: boolean;
+  unity?: string;
+  unity_bridge?: string;
+  unity_force_taa?: boolean;
   native_vk?: boolean;
   native_profile?: string;
   native_deploy?: string;

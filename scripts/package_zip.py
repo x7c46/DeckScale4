@@ -10,12 +10,13 @@ import urllib.request
 import zipfile
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
-BUILD_DIR = os.path.abspath(os.path.join(SCRIPTS_DIR, "..", "FSR4Lite"))
+BUILD_DIR = os.path.abspath(os.path.join(SCRIPTS_DIR, "..", "DeckScale4"))
 OUT_DIR = os.path.abspath(os.path.join(SCRIPTS_DIR, "..", ".."))
-ASSET_PREFIX = "FSR4Lite-On-SteamOS"
+ASSET_PREFIX = "DeckScale4"
+ZIP_FOLDER = "DeckScale4"
 
 sys.path.insert(0, BUILD_DIR)
-import sml_assets  # noqa: E402
+import ds4_assets  # noqa: E402
 
 NATIVE_ONLY_FILES = {
     "assets/amd_fidelityfx_upscaler_vk.so",
@@ -31,14 +32,14 @@ EXCLUDE_FILES = {"rollup.config.mjs", "tsconfig.json", "package-lock.json"}
 def ensure_reframework():
     """Ensure assets/REFramework.zip exists and matches pinned size + SHA-256 (downloads automatically in clean CI)."""
     target = os.path.join(BUILD_DIR, "assets", "REFramework.zip")
-    spec = sml_assets.REFRAMEWORK
+    spec = ds4_assets.REFRAMEWORK
     if os.path.isfile(target) and os.path.getsize(target) == spec["size"]:
         h = hashlib.sha256(open(target, "rb").read()).hexdigest()
         if h == spec["sha256"]:
             return
     os.makedirs(os.path.dirname(target), exist_ok=True)
     print(f"Downloading REFramework {spec['tag']}...")
-    req = urllib.request.Request(spec["url"], headers={"User-Agent": "FSR4Lite-On-SteamOS"})
+    req = urllib.request.Request(spec["url"], headers={"User-Agent": "DeckScale4"})
     with urllib.request.urlopen(req, timeout=180) as resp:
         data = resp.read()
     if len(data) != spec["size"] or hashlib.sha256(data).hexdigest() != spec["sha256"]:
@@ -98,7 +99,7 @@ def package_variant(variant, out_dir):
                 for pat in forbidden:
                     if pat.search(rel):
                         raise RuntimeError(f"Forbidden file matched ({pat.pattern}): {rel}")
-                arcname = f"FSR4Lite/{rel}"
+                arcname = f"{ZIP_FOLDER}/{rel}"
                 zi = zipfile.ZipInfo(arcname)
                 zi.create_system = 3  # Unix
                 mode = 0o100755 if rel in ("bin/7zz", "assets/amd_fidelityfx_upscaler_vk.so") else 0o100644
@@ -128,7 +129,7 @@ def package_variant(variant, out_dir):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Package FSR4Lite On SteamOS Decky ZIP(s)")
+    parser = argparse.ArgumentParser(description="Package DeckScale 4 Decky ZIP(s)")
     parser.add_argument("--variant", choices=("full", "lite", "both"), default="both")
     parser.add_argument("--out-dir", default=OUT_DIR)
     args = parser.parse_args()

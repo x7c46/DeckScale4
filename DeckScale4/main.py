@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Copyright (c) 2026 Rayekkk
 # Copyright (c) 2026 Steam Machine Life (changes)
-# Copyright (c) 2026 x7c46 (FSR4Lite On SteamOS changes)
+# Copyright (c) 2026 x7c46 (DeckScale 4 changes)
 
-"""FSR4Lite On SteamOS: AMD FSR 4.1.2 Lite for SteamOS / Steam Deck games via OptiScaler (Windows/Proton)
+"""DeckScale 4: AMD FSR 4.1.2 Lite for SteamOS / Steam Deck games via OptiScaler (Windows/Proton)
 and fsr4up-vk (native Linux Vulkan recompilation games).
 
 Launch options are applied by the frontend through SteamClient; this backend computes them so they come off exactly.
@@ -27,20 +27,20 @@ import dk_fs  # noqa: E402
 import dk_net  # noqa: E402
 import dk_rpc  # noqa: E402
 import dk_update  # noqa: E402
-import fsr4_games  # noqa: E402  (Steam library and shortcut parsing)
-import sml_assets  # noqa: E402
-import sml_compat  # noqa: E402
-import sml_i18n  # noqa: E402
-import sml_native_vk  # noqa: E402  (native Linux Vulkan FSR 4.1.2 via fsr4up-vk)
-import sml_opti  # noqa: E402
-import sml_watch  # noqa: E402  (catches Steam's interface freezing)
+import ds4_games  # noqa: E402  (Steam library and shortcut parsing)
+import ds4_assets  # noqa: E402
+import ds4_compat  # noqa: E402
+import ds4_i18n  # noqa: E402
+import ds4_native_vk  # noqa: E402  (native Linux Vulkan FSR 4.1.2 via fsr4up-vk)
+import ds4_opti  # noqa: E402
+import ds4_watch  # noqa: E402  (catches Steam's interface freezing)
 
-REPOSITORY = "x7c46/FSR4Lite-On-SteamOS"
-PLUGIN_NAME = "FSR4Lite On SteamOS"
-ASSET_PREFIX = "FSR4Lite-On-SteamOS"
+REPOSITORY = "x7c46/DeckScale4"
+PLUGIN_NAME = "DeckScale 4"
+ASSET_PREFIX = "DeckScale4"
 SEVENZIP = os.path.join(PLUGIN_DIR, "bin", "7zz")
 REFRAMEWORK_ARCHIVE = os.path.join(PLUGIN_DIR, "assets", "REFramework.zip")
-NATIVE_VK_SO = os.path.join(PLUGIN_DIR, "assets", sml_native_vk.SO_NAME)
+NATIVE_VK_SO = os.path.join(PLUGIN_DIR, "assets", ds4_native_vk.SO_NAME)
 try:
     with open(os.path.join(PLUGIN_DIR, "plugin.json"), encoding="utf-8") as _f:
         _PLUGIN_META = json.load(_f)
@@ -56,14 +56,16 @@ DEFAULT_SETTINGS = {"session_toast": True, "watermark": False, "overlay": False,
 NOT_INI = ("session_toast", "freeze_catcher", "language")  # settings that don't go into OptiScaler.ini
 QUICK_EXIT = 90  # a session this short, with OptiScaler loaded and no Lite, counts as the game closing at launch
 QUICK_EXITS_OFF = 2  # that many in a row and FSR 4.1 Lite is turned off for the game
-LOG_LOOK_EVERY = 30  # a running game's OptiScaler.log checked for its size (sml_opti.trim_log)
-FREEZE_LOOK_EVERY = 15  # how often Steam's interface is asked whether it still answers (sml_watch.ping)
+LOG_LOOK_EVERY = 30  # a running game's OptiScaler.log checked for its size (ds4_opti.trim_log)
+FREEZE_LOOK_EVERY = 15  # how often Steam's interface is asked whether it still answers (ds4_watch.ping)
 FREEZE_WAIT = 10  # seconds without an answer that count as a freeze
 REPAIR_LOOK_EVERY = 1800  # how often idle games are checked locally for missing files after a Steam game update (30 min; session_started also checks on launch)
+OVERLAY_SIZE_CHOICES = ("small", "medium", "large", "max")
+_LEGACY_OVERLAY_SIZE = {"xlarge": "large", "huge": "max"}
 CHOICES = {
-    "overlay_size": tuple(sml_opti.OVERLAY_SIZES),
-    "overlay_pos": tuple(sml_opti.OVERLAY_POSITIONS),
-    "language": sml_i18n.VALID_SETTINGS,
+    "overlay_size": OVERLAY_SIZE_CHOICES,
+    "overlay_pos": tuple(ds4_opti.OVERLAY_POSITIONS),
+    "language": ds4_i18n.VALID_SETTINGS,
 }
 _ready = asyncio.Event()
 rpc = dk_rpc.boundary(decky.logger, _ready)
@@ -72,11 +74,11 @@ rpc = dk_rpc.boundary(decky.logger, _ready)
 def _detect_variant():
     if _MANIFEST_VARIANT in ("full", "lite"):
         return _MANIFEST_VARIANT
-    return "full" if sml_native_vk.source_ready(NATIVE_VK_SO) else "lite"
+    return "full" if ds4_native_vk.source_ready(NATIVE_VK_SO) else "lite"
 
 
 def _tr(zh, en):
-    return sml_i18n.tr(zh, en)
+    return ds4_i18n.tr(zh, en)
 
 
 def _data_dir():
@@ -124,8 +126,8 @@ def _is_opti_entry(entry):
 
 def _with_overrides(options, manifest, story_mode=False):
     """Steam launch options with OptiScaler's loader name, REFramework when used, and GTA's Story Mode switch."""
-    options = sml_opti.with_override(options, manifest["proxy"])
-    options = sml_opti.with_override(options, "dinput8.dll") if manifest.get("reframework") else options
+    options = ds4_opti.with_override(options, manifest["proxy"])
+    options = ds4_opti.with_override(options, "dinput8.dll") if manifest.get("reframework") else options
     if story_mode and GTA_STORY_ARG not in options.split():
         options = f"{options} {GTA_STORY_ARG}".strip()
     return options
@@ -138,9 +140,9 @@ def scan_library(steam_root, exes=None, linux=None):
     used instead of the folder guess. linux: a list that gets the app id of every Steam game installed as its native
     Linux version (no Windows exe), so the card can say to force Proton instead of "Not found"."""
     games = []
-    listed = fsr4_games.library_apps(steam_root)
+    listed = ds4_games.library_apps(steam_root)
     found = {}  # appid -> (Steam lists it in this library, the game's index in games)
-    for lib in fsr4_games.libraries(steam_root):
+    for lib in ds4_games.libraries(steam_root):
         apps = os.path.join(lib, "steamapps")
         try:
             names = [n for n in os.listdir(apps) if n.startswith("appmanifest_") and n.endswith(".acf")]
@@ -152,7 +154,7 @@ def scan_library(steam_root, exes=None, linux=None):
                     text = f.read()
             except OSError:
                 continue
-            appid, title, installdir = (fsr4_games._values(text, k) for k in ("appid", "name", "installdir"))
+            appid, title, installdir = (ds4_games._values(text, k) for k in ("appid", "name", "installdir"))
             if not (appid and installdir) or not appid[0].isdigit():
                 continue
             if installdir[0] in ("", ".", "..") or "/" in installdir[0] or "\\" in installdir[0]:
@@ -174,25 +176,25 @@ def scan_library(steam_root, exes=None, linux=None):
                     continue
                 found[appid[0]] = (here, len(games))
                 games.append(entry)
-    for appid, name, exe in fsr4_games.shortcuts(steam_root):
+    for appid, name, exe in ds4_games.shortcuts(steam_root):
         root = os.path.dirname(exe)
         if os.path.isdir(root):
             games.append((appid, name, root, exe, True))
     out = []
     seen_ids = set()
     for appid, name, root, exe, nonsteam in games:
-        info = sml_opti.analyze(root, exe)
+        info = ds4_opti.analyze(root, exe)
         if not info:
-            if linux is not None and not nonsteam and sml_opti.linux_build(root):
+            if linux is not None and not nonsteam and ds4_opti.linux_build(root):
                 linux.append(appid)
             continue
         seen_ids.add(appid)
         out.append({"appid": appid, "name": name, "install_dir": root, "nonsteam": nonsteam, **info,
                     **({"launch_exe": exe} if nonsteam else {})})
-    for appid, name, exe, startdir, launchopts in fsr4_games.native_shortcuts(steam_root):
+    for appid, name, exe, startdir, launchopts in ds4_games.native_shortcuts(steam_root):
         if appid in seen_ids:
             continue
-        info = sml_native_vk.analyze(exe, name, startdir, launchopts)
+        info = ds4_native_vk.analyze(exe, name, startdir, launchopts)
         if not info:
             continue
         seen_ids.add(appid)
@@ -219,6 +221,8 @@ class Plugin:
             self.sharpness_path = os.path.join(settings_dir, "sharpness.json")
             # str(appid) -> bool for per-game FSR 4 Non-Linear Color Space anti-flicker toggle.
             self.nonlinear_path = os.path.join(settings_dir, "nonlinear.json")
+            # str(appid) -> {"enabled": bool, "force_taa": bool} for per-game UnityUpscalerBridge opt-in preferences.
+            self.unity_path = os.path.join(settings_dir, "unity_bridge.json")
             self.exes, self._watchers = {}, {}
             self.launchers = {}  # str(appid) -> exes OptiScaler showed never draw, never picked again
             self.seen = {}  # appid -> the game's processes the last watch saw, for the support report
@@ -236,9 +240,10 @@ class Plugin:
             self.loaders = {}
             self.sharpness = {}
             self.nonlinear = {}
+            self.unity_prefs = {}
             self.games, self.scanned, self._scan_task = [], False, None
             self.linux = []  # app ids of games installed as their Linux version (scan_library)
-            self.download = {"state": "idle", "done": 0, "total": sml_assets.TOTAL, "error": ""}
+            self.download = {"state": "idle", "done": 0, "total": ds4_assets.TOTAL, "error": ""}
             self.assets_ok = False
             self.lock = asyncio.Lock()
             self._cancel = False
@@ -252,15 +257,15 @@ class Plugin:
             is_full = self.variant == "full"
             self.updates = dk_update.Updates(
                 repo=REPOSITORY,
-                folder="FSR4Lite",
+                folder="DeckScale4",
                 asset_prefix=ASSET_PREFIX,
                 variant=self.variant,
                 plugin_name=PLUGIN_NAME,
-                package_name="fsr4-lite",
+                package_name="deckscale4",
                 current=VERSION,
                 home=_home(),
-                required=(*dk_update.REQUIRED, "bin/7zz", *((f"assets/{sml_native_vk.SO_NAME}",) if is_full else ())),
-                forbidden_paths=() if is_full else (f"assets/{sml_native_vk.SO_NAME}",),
+                required=(*dk_update.REQUIRED, "bin/7zz", *((f"assets/{ds4_native_vk.SO_NAME}",) if is_full else ())),
+                forbidden_paths=() if is_full else (f"assets/{ds4_native_vk.SO_NAME}",),
                 max_download=96 << 20 if is_full else 32 << 20,
                 max_expanded=192 << 20 if is_full else 64 << 20,
                 max_members=512,
@@ -268,10 +273,12 @@ class Plugin:
                 logger=decky.logger,
             )
             os.makedirs(_data_dir(), exist_ok=True)
-            sml_opti.set_compat_path(
-                sml_compat.pick_best_compat_path(sml_opti.BUNDLED_COMPAT_PATH, _data_dir())
+            ds4_opti.set_compat_path(
+                ds4_compat.pick_best_compat_path(ds4_opti.BUNDLED_COMPAT_PATH, _data_dir())
             )
             saved = await asyncio.to_thread(_read, self.settings_path, {})
+            if isinstance(saved.get("overlay_size"), str) and saved["overlay_size"] in _LEGACY_OVERLAY_SIZE:
+                saved["overlay_size"] = _LEGACY_OVERLAY_SIZE[saved["overlay_size"]]
             self.settings = {k: saved[k] if (isinstance(saved.get(k), bool) and isinstance(v, bool)) or
                              saved.get(k) in CHOICES.get(k, ()) else v for k, v in DEFAULT_SETTINGS.items()}
             self._apply_lang()
@@ -279,19 +286,24 @@ class Plugin:
             self.registry = {k: v for k, v in reg.items() if isinstance(v, dict) and isinstance(v.get("exe_dir"), str)}
             if any(e.get("reframework") for e in self.registry.values()):
                 try:
-                    bundled = await asyncio.to_thread(sml_assets.bootstrap_reframework, _data_dir(),
+                    bundled = await asyncio.to_thread(ds4_assets.bootstrap_reframework, _data_dir(),
                                                       REFRAMEWORK_ARCHIVE)
-                    if bundled == sml_assets.REFRAMEWORK["tag"]:
+                    if bundled == ds4_assets.REFRAMEWORK["tag"]:
                         decky.logger.info(f"REFramework ready offline: {bundled}")
                 except (OSError, RuntimeError) as e:
                     decky.logger.warning(f"bundled REFramework: {e}")
             loaders = await asyncio.to_thread(_read, self.loaders_path, {})
-            self.loaders = {k: v for k, v in loaders.items() if v in sml_opti.PROXY_NAMES}
+            self.loaders = {k: v for k, v in loaders.items() if v in ds4_opti.PROXY_NAMES}
             sharp = await asyncio.to_thread(_read, self.sharpness_path, {})
-            self.sharpness = {k: sml_opti.clean_sharpness(v) for k, v in sharp.items()
-                              if k.isdigit() and sml_opti.clean_sharpness(v) is not None}
+            self.sharpness = {k: ds4_opti.clean_sharpness(v) for k, v in sharp.items()
+                              if k.isdigit() and ds4_opti.clean_sharpness(v) is not None}
             nl_saved = await asyncio.to_thread(_read, self.nonlinear_path, {})
             self.nonlinear = {k: bool(v) for k, v in nl_saved.items() if k.isdigit() and isinstance(v, bool)}
+            ub_saved = await asyncio.to_thread(_read, self.unity_path, {})
+            self.unity_prefs = {
+                k: {"enabled": bool(v.get("enabled")), "force_taa": bool(v.get("force_taa"))}
+                for k, v in ub_saved.items() if k.isdigit() and isinstance(v, dict)
+            }
             exes = await asyncio.to_thread(_read, self.exes_path, {})
 
             def _rel_ok(v):
@@ -304,7 +316,7 @@ class Plugin:
                 os.chmod(SEVENZIP, 0o755)
             except OSError:
                 pass
-            self.assets_ok = await asyncio.to_thread(sml_assets.ready, _data_dir())
+            self.assets_ok = await asyncio.to_thread(ds4_assets.ready, _data_dir())
             await asyncio.to_thread(self._sync_native_so)
             self.legacy = await asyncio.to_thread(self._legacy_entries)
             self._scan_task = asyncio.create_task(self._initial_scan())
@@ -330,9 +342,9 @@ class Plugin:
     def _apply_lang(self, client_locale=None):
         if client_locale is not None:
             self._client_locale = str(client_locale or "")
-        new_lang = sml_i18n.resolve_lang(self.settings.get("language", "auto"), self._client_locale)
-        if sml_i18n.get_lang() != new_lang:
-            sml_i18n.set_lang(new_lang)
+        new_lang = ds4_i18n.resolve_lang(self.settings.get("language", "auto"), self._client_locale)
+        if ds4_i18n.get_lang() != new_lang:
+            ds4_i18n.set_lang(new_lang)
             for g in getattr(self, "games", []):
                 g.pop("_view_static", None)
         return new_lang
@@ -341,7 +353,7 @@ class Plugin:
         """Refresh deployed native .so copies if the plugin's bundled assets/amd_fidelityfx_upscaler_vk.so was updated."""
         if not any(_is_native_entry(e) for e in self.registry.values()):
             return
-        if not sml_native_vk.source_ready(NATIVE_VK_SO):
+        if not ds4_native_vk.source_ready(NATIVE_VK_SO):
             return
         changed = False
         for key, entry in self.registry.items():
@@ -350,9 +362,9 @@ class Plugin:
             appid = int(key) if key.isdigit() else None
             if appid in self.sessions:
                 continue
-            if sml_native_vk.sync_installed_so(entry, NATIVE_VK_SO):
+            if ds4_native_vk.sync_installed_so(entry, NATIVE_VK_SO):
                 changed = True
-                decky.logger.info(f"{key}: refreshed native {sml_native_vk.SO_NAME}")
+                decky.logger.info(f"{key}: refreshed native {ds4_native_vk.SO_NAME}")
         if changed:
             self._save_registry()
 
@@ -372,13 +384,29 @@ class Plugin:
             cache[key] = result
         return result
 
+    def _unity_pref(self, appid, game):
+        """Effective (enabled, force_taa) for UnityUpscalerBridge on one 64-bit Unity game.
+        Wiki-verified Unity bridge games without built-in upscalers default to enabled=True (and Wiki force_taa);
+        unlisted Unity games remain strictly opt-in (enabled=False)."""
+        if not game or game.get("mode") == "native_vk" or not game.get("unity"):
+            return False, False
+        key = str(appid)
+        bridge = ds4_opti.compat_bridge(game.get("name", ""), game.get("exe_name", ""))
+        is_wiki_unity = bridge.get("kind") == "unity"
+        default_en = bool(is_wiki_unity and not game.get("upscalers"))
+        default_ft = bool(is_wiki_unity and (bridge.get("info") or {}).get("force_taa"))
+        saved = self.unity_prefs.get(key)
+        if saved is not None:
+            return bool(saved.get("enabled")), bool(saved.get("force_taa"))
+        return default_en, default_ft
+
     def _view(self, g, native_ready=None):
         entry = self.registry.get(str(g["appid"]))
         if g.get("mode") == "native_vk":
             installed = _is_native_entry(entry)
             if native_ready is None:
-                native_ready = sml_native_vk.source_ready(NATIVE_VK_SO)
-            upscalers, tip, install_tip, broken = sml_native_vk.profile_texts(g.get("native_profile", ""))
+                native_ready = ds4_native_vk.source_ready(NATIVE_VK_SO)
+            upscalers, tip, install_tip, broken = ds4_native_vk.profile_texts(g.get("native_profile", ""))
             view = {
                 "appid": g["appid"], "name": g["name"], "exe_name": g["exe_name"],
                 "upscalers": upscalers or g["upscalers"], "anticheat": "", "nonsteam": True,
@@ -386,6 +414,8 @@ class Plugin:
                 "broken": broken, "tip": tip,
                 "install_tip": install_tip, "compat": "",
                 "verdict": "", "detail": "", "turned_off": "",
+                "hdr": "", "unity": "", "unity_bridge": False, "unity_force_taa": False,
+                "bridge_kind": "", "bridge_info": {}, "bridge_tip": "",
                 "native_vk": True, "native_profile": g.get("native_profile", ""),
                 "native_deploy": g.get("native_deploy", ""),
                 "native_env_var": g.get("native_env_var", ""),
@@ -403,49 +433,70 @@ class Plugin:
         if story_mode:
             view["anticheat"] = ""
         view["installed"] = _is_opti_entry(entry)
+        view["hdr"] = g.get("hdr", "")
+        view["unity"] = g.get("unity", "")
+        ub_en, ub_ft = self._unity_pref(g["appid"], g)
+        if view["installed"] and entry.get("unity_bridge") is not None:
+            ub_en = bool(entry.get("unity_bridge"))
+            ub_ft = bool(entry.get("unity_force_taa", ub_ft))
+        view["unity_bridge"] = ub_en
+        view["unity_force_taa"] = ub_ft
         view["sharpness"] = self.sharpness.get(str(g["appid"]))
         view["non_linear"] = bool(self.nonlinear.get(str(g["appid"]), False))
-        lang = sml_i18n.get_lang()
+        lang = ds4_i18n.get_lang()
         cache_key = (lang, g["name"], g["exe_name"], tuple(g["upscalers"]), g["anticheat"],
-                     g.get("ubisoft", False), g.get("hdr", ""), g.get("bits32", False), story_mode)
+                     g.get("ubisoft", False), g.get("hdr", ""), g.get("unity", ""), g.get("bits32", False), story_mode)
         cached = g.get("_view_static")
         if cached and cached[0] == cache_key:
-            view["broken"], view["tip"], view["compat"], view["fsr4_nl"] = cached[1]
+            (view["broken"], view["tip"], view["compat"], view["fsr4_nl"],
+             view["bridge_kind"], view["bridge_info"], view["bridge_tip"]) = cached[1]
         else:
-            broken = sml_opti.not_working(g["exe_name"]) or (sml_opti.bits32_text() if g.get("bits32") else "")
+            broken = ds4_opti.not_working(g["exe_name"]) or (ds4_opti.bits32_text() if g.get("bits32") else "")
             blocked = broken or (g["anticheat"] and not story_mode)
             tip = " ".join(filter(None, [
-                _gta_story_tip() if story_mode else "" if blocked else sml_opti.tested_text(g["name"], g["exe_name"]),
-                sml_opti.tips(g["exe_name"], g["upscalers"], g["name"], g.get("ubisoft", False), g.get("hdr", ""))]))
-            compat = sml_opti.compat_text(g["name"], g["exe_name"])
-            fsr4_nl = sml_opti.compat_meta(g["name"], g["exe_name"]).get("fsr4_nl", "")
-            g["_view_static"] = (cache_key, (broken, tip, compat, fsr4_nl))
-            view["broken"], view["tip"], view["compat"], view["fsr4_nl"] = broken, tip, compat, fsr4_nl
+                _gta_story_tip() if story_mode else "" if blocked else ds4_opti.tested_text(g["name"], g["exe_name"]),
+                ds4_opti.tips(g["exe_name"], g["upscalers"], g["name"], g.get("ubisoft", False),
+                              g.get("hdr", ""), unity=g.get("unity", ""))]))
+            compat = ds4_opti.compat_text(g["name"], g["exe_name"])
+            fsr4_nl = ds4_opti.compat_meta(g["name"], g["exe_name"]).get("fsr4_nl", "")
+            bridge = ds4_opti.compat_bridge(g["name"], g["exe_name"])
+            bkind = bridge.get("kind", "")
+            binfo = bridge.get("info", {}) if bkind else {}
+            btip = ds4_compat.format_bridge_tip(bkind, binfo) if bkind else ""
+            g["_view_static"] = (cache_key, (broken, tip, compat, fsr4_nl, bkind, binfo, btip))
+            (view["broken"], view["tip"], view["compat"], view["fsr4_nl"],
+             view["bridge_kind"], view["bridge_info"], view["bridge_tip"]) = (
+                broken, tip, compat, fsr4_nl, bkind, binfo, btip)
         view["verdict"], view["detail"] = ("", "")
         view["turned_off"] = (entry or {}).get("turned_off", "")
         if view["installed"]:
             view["verdict"], view["detail"] = entry.get("verdict", "unplayed"), entry.get("detail", "")
             view["proxy"] = entry.get("proxy", "")
             if self._elsewhere(g, entry):
-                view["verdict"], view["detail"] = "none", sml_opti.elsewhere_text()
+                view["verdict"], view["detail"] = "none", ds4_opti.elsewhere_text()
         return view
 
     async def _state(self):
         data = _data_dir()
-        build = await asyncio.to_thread(sml_assets.current, data)
-        op_tag = await asyncio.to_thread(sml_assets.optipatcher_build, data)
-        cinfo = sml_opti.compat_info()
-        native_ready = sml_native_vk.source_ready(NATIVE_VK_SO)
+        build = await asyncio.to_thread(ds4_assets.current, data)
+        op_tag = await asyncio.to_thread(ds4_assets.optipatcher_build, data)
+        ub_tag = await asyncio.to_thread(ds4_assets.unity_bridge_build, data)
+        cinfo = ds4_opti.compat_info()
+        native_ready = ds4_native_vk.source_ready(NATIVE_VK_SO)
         return {
-            "version": VERSION, "variant": self.variant, "lang": sml_i18n.get_lang(),
+            "version": VERSION, "variant": self.variant, "lang": ds4_i18n.get_lang(),
             "home": _home(), "assets_ready": self.assets_ok,
             "native_vk_ready": native_ready,
             "download": dict(self.download), "settings": dict(self.settings), "scanned": self.scanned,
             "games": [self._view(g, native_ready=native_ready) for g in self.games], "legacy": list(self.legacy),
-            "linux": list(self.linux), "linux_note": sml_opti.linux_build_text(),
-            "optiscaler": sml_assets.label(build or sml_assets.OPTISCALER["name"]),
-            "optipatcher": op_tag or sml_assets.OPTIPATCHER["tag"],
+            "linux": list(self.linux), "linux_note": ds4_opti.linux_build_text(),
+            "optiscaler": ds4_assets.label(build or ds4_assets.OPTISCALER["name"]),
+            "optipatcher": op_tag or ds4_assets.OPTIPATCHER["tag"],
+            "unity_bridge": ub_tag or ds4_assets.UNITY_BRIDGE["tag"],
+            "unity_bridge_cached": bool(ub_tag),
             "compat_count": cinfo["count"],
+            "compat_bridges": cinfo["bridges_count"],
+            "compat_total": cinfo["total_count"],
             "compat_date": cinfo["date"],
             "compat_rules": cinfo["rules_count"],
         }
@@ -454,7 +505,7 @@ class Plugin:
 
     def _builds(self):
         """The local builds an install copies, recorded in the game's manifest."""
-        return {"build": sml_assets.current(_data_dir()), "ref_build": sml_assets.reframework_build(_data_dir())}
+        return {"build": ds4_assets.current(_data_dir()), "ref_build": ds4_assets.reframework_build(_data_dir())}
 
     async def _repair_loop(self):
         """Every few minutes (when no game is running): puts back local files if a game update or Steam file check
@@ -492,9 +543,9 @@ class Plugin:
         """One check. frozen: (report path, since) while a freeze is reported, else None; returns the new value. A
         freeze is reported once, right away (a minute later even the debugger can stop answering), and the report
         gets one more line when Steam answers again."""
-        state = await asyncio.to_thread(sml_watch.ping, FREEZE_WAIT)
+        state = await asyncio.to_thread(ds4_watch.ping, FREEZE_WAIT)
         if state in ("hung", "debugger hung") and frozen is None:
-            where = (await asyncio.to_thread(sml_watch.stack, FREEZE_WAIT) if state == "hung" else
+            where = (await asyncio.to_thread(ds4_watch.stack, FREEZE_WAIT) if state == "hung" else
                      ["(Steam's debugger didn't answer either, so no script can be named: Steam's process itself was "
                       "stuck)"])
             path = await asyncio.to_thread(self._save_freeze, state, where)
@@ -527,11 +578,11 @@ class Plugin:
             *where,
             "", "== What FSR 4.1 Lite did last ==", *(events or ["(nothing since the plugin loaded)"]),
             "", "== Games running ==", *(running or ["(none)"]),
-            "", *sml_watch.system_lines(_home()),
+            "", *ds4_watch.system_lines(_home()),
         ])
         downloads = os.path.join(_home(), "Downloads")
         os.makedirs(downloads, exist_ok=True)
-        path = os.path.join(downloads, f"fsr4lite-freeze-{time.strftime('%Y%m%d-%H%M%S', time.localtime(now))}.txt")
+        path = os.path.join(downloads, f"deckscale4-freeze-{time.strftime('%Y%m%d-%H%M%S', time.localtime(now))}.txt")
         with open(path, "w", encoding="utf-8") as f:
             f.write(text + "\n")
         dk_fs.write_json(self.freeze_path, {"path": path, "at": now, "told": False})
@@ -548,8 +599,8 @@ class Plugin:
             "freeze_report",
             _tr("上次检测到 Steam 界面卡死", "Steam froze last time"),
             _tr(
-                f"FSR4Lite On SteamOS 已将卡死现场（{when}）保存至 Downloads/{os.path.basename(seen['path'])}，可在 GitHub Issues 提交反馈。",
-                f"FSR4Lite On SteamOS saved what was running when Steam stopped answering ({when}) to "
+                f"{PLUGIN_NAME} 已将卡死现场（{when}）保存至 Downloads/{os.path.basename(seen['path'])}，可在 GitHub Issues 提交反馈。",
+                f"{PLUGIN_NAME} saved what was running when Steam stopped answering ({when}) to "
                 f"Downloads/{os.path.basename(seen['path'])}. You can attach it on GitHub Issues ({REPOSITORY}).",
             ),
         )
@@ -569,7 +620,7 @@ class Plugin:
         return dk_rpc.ok()
 
     async def _log_loop(self):
-        """While set-up games run: an OptiScaler.log past sml_opti.LOG_TRIM is emptied. Sleeps idle when no game runs."""
+        """While set-up games run: an OptiScaler.log past ds4_opti.LOG_TRIM is emptied. Sleeps idle when no game runs."""
         while True:
             await self._session_event.wait()
             await asyncio.sleep(LOG_LOOK_EVERY)
@@ -580,8 +631,8 @@ class Plugin:
             for appid in active:
                 entry = self.registry.get(str(appid)) or {}
                 try:
-                    if await asyncio.to_thread(sml_opti.trim_log, entry["exe_dir"]):
-                        decky.logger.info(f"app {appid}: OptiScaler.log passed {sml_opti.LOG_TRIM} bytes, emptied")
+                    if await asyncio.to_thread(ds4_opti.trim_log, entry["exe_dir"]):
+                        decky.logger.info(f"app {appid}: OptiScaler.log passed {ds4_opti.LOG_TRIM} bytes, emptied")
                 except Exception as e:  # noqa: BLE001 - the loop must survive anything
                     decky.logger.warning(f"log trim: {e!r}")
 
@@ -591,16 +642,20 @@ class Plugin:
         if not _is_opti_entry(entry):
             return False
         data = _data_dir()
-        manifest = await asyncio.to_thread(sml_opti.load_manifest, entry["exe_dir"])
+        manifest = await asyncio.to_thread(ds4_opti.load_manifest, entry["exe_dir"])
         if not manifest:
             return False
         game = self._game(appid) or {}
         try:
+            ub_asi = ds4_assets.unity_bridge_path(data)
+            ub_ini = ds4_assets.unity_bridge_ini_path(data)
             fixed = await asyncio.to_thread(
-                sml_opti.repair, entry["exe_dir"], sml_assets.package_dir(data), sml_assets.fsr4_paths(data),
-                self._settings_for_ini(entry.get("height"), appid), sml_assets.reframework_path(data),
-                sml_assets.optipatcher_path(data), game.get("upscalers") if game else None,
-                game.get("name", "") if game else "")
+                ds4_opti.repair, entry["exe_dir"], ds4_assets.package_dir(data), ds4_assets.fsr4_paths(data),
+                self._settings_for_ini(entry.get("height"), appid), ds4_assets.reframework_path(data),
+                ds4_assets.optipatcher_path(data), game.get("upscalers") if game else None,
+                game.get("name", "") if game else "",
+                ub_asi if os.path.isfile(ub_asi) else None,
+                ub_ini if os.path.isfile(ub_ini) else None)
         except OSError as e:
             decky.logger.warning(f"repair failed in {entry['exe_dir']} ({dk_fs.shown(e)})")
             return False
@@ -637,7 +692,7 @@ class Plugin:
                     continue
                 if game and not game["nonsteam"]:
                     if running is None:
-                        running = await asyncio.to_thread(sml_opti.running_folders)
+                        running = await asyncio.to_thread(ds4_opti.running_folders)
                     if os.path.basename(game["install_dir"].rstrip("/\\")).lower() in running:
                         continue
                 await self._repair(appid, entry, running=False)
@@ -670,13 +725,13 @@ class Plugin:
     async def download_assets(self) -> dict:
         if self.download["state"] == "running":
             return dk_rpc.ok(await self._state())
-        self.download.update(state="running", done=0, total=sml_assets.TOTAL, error="")
+        self.download.update(state="running", done=0, total=ds4_assets.TOTAL, error="")
         self._cancel = False
 
         def progress(done, total):
             self.download.update(done=done, total=total)
         try:
-            await asyncio.to_thread(sml_assets.fetch, _data_dir(), SEVENZIP, progress, lambda: self._cancel)
+            await asyncio.to_thread(ds4_assets.fetch, _data_dir(), SEVENZIP, progress, lambda: self._cancel)
             self.download["state"] = "done"
         except Exception as e:  # noqa: BLE001 - every failure is shown in the panel
             self.download.update(
@@ -684,7 +739,7 @@ class Plugin:
                 error=_tr("已取消下载。", "Download cancelled.") if self._cancel else str(e) or type(e).__name__,
             )
             decky.logger.warning(f"download: {e!r}")
-        self.assets_ok = await asyncio.to_thread(sml_assets.ready, _data_dir())
+        self.assets_ok = await asyncio.to_thread(ds4_assets.ready, _data_dir())
         if self.download["state"] == "error":
             return dk_rpc.fail(self.download["error"], await self._state())
         return dk_rpc.ok(await self._state())
@@ -711,7 +766,7 @@ class Plugin:
         rel = os.path.relpath(path, game["install_dir"]).replace(os.sep, "/")
         if rel in self.launchers.get(str(appid), []):
             return  # seen running, but OptiScaler showed it never draws: a launcher
-        info = await asyncio.to_thread(sml_opti.analyze, game["install_dir"], path)
+        info = await asyncio.to_thread(ds4_opti.analyze, game["install_dir"], path)
         if not info:
             return
         game.update(info)
@@ -721,7 +776,7 @@ class Plugin:
 
     async def _not_the_game(self, appid, helper):
         """helper ran a whole session with OptiScaler and never drew: a launcher. Never picked again; the game is an
-        exe of the same name in Binaries/Win64, else the folder guess (sml_opti.game_besides)."""
+        exe of the same name in Binaries/Win64, else the folder guess (ds4_opti.game_besides)."""
         game = self._game(appid)
         rel = os.path.relpath(helper, game["install_dir"]).replace(os.sep, "/")
         marked = self.launchers.setdefault(str(appid), [])
@@ -731,7 +786,7 @@ class Plugin:
             del self.exes[str(appid)]
         await asyncio.to_thread(dk_fs.write_json, self.exes_path, {**self.exes, "launchers": self.launchers})
         decky.logger.info(f"{appid}: {rel} is a launcher (OptiScaler saw it never draw)")
-        alt = await asyncio.to_thread(sml_opti.game_besides, game["install_dir"], helper)
+        alt = await asyncio.to_thread(ds4_opti.game_besides, game["install_dir"], helper)
         if alt:
             await self._use_exe(appid, alt)
 
@@ -745,11 +800,11 @@ class Plugin:
                 game = self._game(appid)
                 if self.sessions.get(appid) != started or not game or game["nonsteam"]:
                     return
-                seen = await asyncio.to_thread(sml_opti.running_processes, game["install_dir"])
+                seen = await asyncio.to_thread(ds4_opti.running_processes, game["install_dir"])
                 if seen:
                     self.seen[appid] = seen  # for the support report
-                path, mb = sml_opti.pick_game(seen)
-                if path and mb >= sml_opti.GAME_MEMORY_MB and mb > best:
+                path, mb = ds4_opti.pick_game(seen)
+                if path and mb >= ds4_opti.GAME_MEMORY_MB and mb > best:
                     best = mb
                     await self._use_exe(appid, path)
                     return
@@ -763,7 +818,7 @@ class Plugin:
                 appid = int(key) if key.isdigit() else None
                 gname = (self._game(appid) or {}).get("name", "") if appid is not None else ""
                 try:
-                    sml_opti.apply_settings(entry["exe_dir"], self._settings_for_ini(entry.get("height"), key),
+                    ds4_opti.apply_settings(entry["exe_dir"], self._settings_for_ini(entry.get("height"), key),
                                             game_name=gname or None)
                 except OSError as e:
                     decky.logger.warning(f"settings not refreshed in {entry['exe_dir']} ({dk_fs.shown(e)})")
@@ -775,35 +830,35 @@ class Plugin:
         game = self._game(appid)
         if not game or game["nonsteam"]:
             return None
-        log = await asyncio.to_thread(sml_opti.read_log, entry["exe_dir"])
-        if sml_opti.lite_ran(log):
+        log = await asyncio.to_thread(ds4_opti.read_log, entry["exe_dir"])
+        if ds4_opti.lite_ran(log):
             return None  # Lite runs from where it is: never move a working setup
         # a whole session (a minute or more) with OptiScaler loaded and no device, swapchain or upscaler: a launcher.
         # Only a small exe: a game that crashes at start leaves the same log (GTA SA's 89 MB SanAndreas.exe closed at
         # launch with OptiScaler and ReShade, 2026-11-10, and was taken for a launcher); launchers are tiny (Phantom
         # Blade Zero's steam/PBZ.exe is 1 MB).
-        if (started and time.time() - started >= 60 and log and not sml_opti.renders(log)
-                and sml_opti.log_time(entry["exe_dir"]) >= started - 2
+        if (started and time.time() - started >= 60 and log and not ds4_opti.renders(log)
+                and ds4_opti.log_time(entry["exe_dir"]) >= started - 2
                 and os.path.normpath(game["exe_dir"]) == os.path.normpath(entry["exe_dir"])
-                and sml_opti.small_exe(os.path.join(game["exe_dir"], game["exe_name"]))):
+                and ds4_opti.small_exe(os.path.join(game["exe_dir"], game["exe_name"]))):
             await self._not_the_game(appid, os.path.join(game["exe_dir"], game["exe_name"]))
-        logged = sml_opti.logged_exe(log)
+        logged = ds4_opti.logged_exe(log)
         if logged and logged.lower() != game["exe_name"].lower():
-            path = await asyncio.to_thread(sml_opti.find_exe, game["install_dir"], logged)
+            path = await asyncio.to_thread(ds4_opti.find_exe, game["install_dir"], logged)
             if path:
                 await self._use_exe(appid, path)
         if os.path.normpath(game["exe_dir"]) == os.path.normpath(entry["exe_dir"]):
             return None
         key, proxy = str(appid), entry["proxy"]
         restored = await self._disable(appid, launch_options, keep_retry=True)
-        ref = sml_assets.reframework_path(_data_dir())
+        ref = ds4_assets.reframework_path(_data_dir())
         try:
             manifest = await asyncio.to_thread(
-                sml_opti.install, game["exe_dir"], game["exe_name"], sml_assets.package_dir(_data_dir()),
-                sml_assets.fsr4_paths(_data_dir()), self._settings_for_ini(appid=appid), proxy, game["upscalers"], None,
+                ds4_opti.install, game["exe_dir"], game["exe_name"], ds4_assets.package_dir(_data_dir()),
+                ds4_assets.fsr4_paths(_data_dir()), self._settings_for_ini(appid=appid), proxy, game["upscalers"], None,
                 ref if entry.get("reframework") and os.path.isfile(ref) else None, **self._builds(),
                 game_name=game["name"])
-        except sml_opti.InstallError as e:
+        except ds4_opti.InstallError as e:
             await asyncio.to_thread(self._save_registry)
             return {"managed": True, "verdict": "none", "detail": str(e), "launch_options": restored}
         await self._add_optipatcher(game, game["exe_dir"])
@@ -825,13 +880,13 @@ class Plugin:
     async def _add_optipatcher(self, game, exe_dir):
         """OptiPatcher next to OptiScaler in a game the Compatibility List marks for it (DLSS shown on AMD without
         spoofing). A failed download leaves the game set up without it. True when it was added or updated."""
-        if not game or not sml_opti.needs_optipatcher(game["name"], game["exe_name"]):
+        if not game or not ds4_opti.needs_optipatcher(game["name"], game["exe_name"]):
             return False
         data = _data_dir()
         try:
-            asi = await asyncio.to_thread(sml_assets.fetch_optipatcher, data)
-            return await asyncio.to_thread(sml_opti.add_optipatcher, exe_dir, asi,
-                                           sml_assets.optipatcher_build(data) or sml_assets.OPTIPATCHER["tag"])
+            asi = await asyncio.to_thread(ds4_assets.fetch_optipatcher, data)
+            return await asyncio.to_thread(ds4_opti.add_optipatcher, exe_dir, asi,
+                                           ds4_assets.optipatcher_build(data) or ds4_assets.OPTIPATCHER["tag"])
         except (dk_net.NetError, OSError, RuntimeError) as e:
             decky.logger.warning(f"OptiPatcher not added in {exe_dir} ({e})")
             return False
@@ -845,7 +900,7 @@ class Plugin:
             return None
         aid = int(appid) if str(appid).isdigit() else None
         game = self._game(aid) if aid is not None else None
-        mode = sml_opti.compat_meta(game["name"], game["exe_name"]).get("fsr4_nl", "") if game else ""
+        mode = ds4_opti.compat_meta(game["name"], game["exe_name"]).get("fsr4_nl", "") if game else ""
         return (mode or "auto", bool(self.nonlinear[key]))
 
     def _settings_for_ini(self, height=None, appid=None):
@@ -884,9 +939,9 @@ class Plugin:
                 key = str(appid)
                 try:
                     entry, new_opts = await asyncio.to_thread(
-                        sml_native_vk.install, game, NATIVE_VK_SO, _data_dir(), launch_options,
+                        ds4_native_vk.install, game, NATIVE_VK_SO, _data_dir(), launch_options,
                         self.registry.get(key) if _is_native_entry(self.registry.get(key)) else None)
-                except sml_native_vk.NativeInstallError as e:
+                except ds4_native_vk.NativeInstallError as e:
                     return dk_rpc.fail(str(e), await self._state())
                 self.registry[key] = entry
                 await asyncio.to_thread(self._save_registry)
@@ -895,30 +950,41 @@ class Plugin:
         if not self.assets_ok:
             return dk_rpc.fail(need_assets_err, await self._state())
         if game["anticheat"] and not _gta_story(appid, game):
-            return dk_rpc.fail(sml_opti.blocked_message(game["anticheat"]), await self._state())
-        if sml_opti.not_working(game["exe_name"]):
-            return dk_rpc.fail(sml_opti.not_working(game["exe_name"]), await self._state())
+            return dk_rpc.fail(ds4_opti.blocked_message(game["anticheat"]), await self._state())
+        if ds4_opti.not_working(game["exe_name"]):
+            return dk_rpc.fail(ds4_opti.not_working(game["exe_name"]), await self._state())
         if game.get("bits32"):
-            return dk_rpc.fail(sml_opti.bits32_text(), await self._state())
+            return dk_rpc.fail(ds4_opti.bits32_text(), await self._state())
         if game["manual_optiscaler"]:
             return dk_rpc.fail(manual_err, await self._state())
         data = _data_dir()
         reframework = None
-        if sml_opti.needs_reframework(game["name"], game["exe_name"]):
+        if ds4_opti.needs_reframework(game["name"], game["exe_name"]):
             try:
-                reframework = await asyncio.to_thread(sml_assets.fetch_reframework, data, None, REFRAMEWORK_ARCHIVE)
+                reframework = await asyncio.to_thread(ds4_assets.fetch_reframework, data, None, REFRAMEWORK_ARCHIVE)
             except (dk_net.NetError, OSError, RuntimeError) as e:
                 return dk_rpc.fail(_tr(
                     f"无法获取此游戏所需的 REFramework（{e}），请重试。",
                     f"Couldn't obtain REFramework, which this game needs ({e}). Try again.",
                 ), await self._state())
         optipatcher_asi = optipatcher_tag = None
-        if sml_opti.needs_optipatcher(game["name"], game["exe_name"]):
+        if ds4_opti.needs_optipatcher(game["name"], game["exe_name"]):
             try:
-                optipatcher_asi = await asyncio.to_thread(sml_assets.fetch_optipatcher, data)
-                optipatcher_tag = await asyncio.to_thread(sml_assets.optipatcher_build, data) or sml_assets.OPTIPATCHER["tag"]
+                optipatcher_asi = await asyncio.to_thread(ds4_assets.fetch_optipatcher, data)
+                optipatcher_tag = await asyncio.to_thread(ds4_assets.optipatcher_build, data) or ds4_assets.OPTIPATCHER["tag"]
             except (dk_net.NetError, OSError, RuntimeError) as e:
                 decky.logger.warning(f"OptiPatcher fetch skipped ({e})")
+        ub_enabled, ub_force_taa = self._unity_pref(appid, game)
+        ub_asi = ub_ini = ub_tag = None
+        if ub_enabled:
+            try:
+                ub_asi, ub_ini = await asyncio.to_thread(ds4_assets.fetch_unity_bridge, data)
+                ub_tag = await asyncio.to_thread(ds4_assets.unity_bridge_build, data) or ds4_assets.UNITY_BRIDGE["tag"]
+            except (dk_net.NetError, OSError, RuntimeError) as e:
+                return dk_rpc.fail(_tr(
+                    f"无法获取 UnityUpscalerBridge（{e}），请检查网络后重试，或先关闭 Unity 桥接开关。",
+                    f"Couldn't fetch UnityUpscalerBridge ({e}). Check your network or turn off the Unity Bridge toggle.",
+                ), await self._state())
 
         async with self.lock:
             game = self._game(appid)
@@ -927,11 +993,11 @@ class Plugin:
             if not self.assets_ok:
                 return dk_rpc.fail(need_assets_err, await self._state())
             if game["anticheat"] and not _gta_story(appid, game):
-                return dk_rpc.fail(sml_opti.blocked_message(game["anticheat"]), await self._state())
-            if sml_opti.not_working(game["exe_name"]):
-                return dk_rpc.fail(sml_opti.not_working(game["exe_name"]), await self._state())
+                return dk_rpc.fail(ds4_opti.blocked_message(game["anticheat"]), await self._state())
+            if ds4_opti.not_working(game["exe_name"]):
+                return dk_rpc.fail(ds4_opti.not_working(game["exe_name"]), await self._state())
             if game.get("bits32"):
-                return dk_rpc.fail(sml_opti.bits32_text(), await self._state())
+                return dk_rpc.fail(ds4_opti.bits32_text(), await self._state())
             if game["manual_optiscaler"]:
                 return dk_rpc.fail(manual_err, await self._state())
             key = str(appid)
@@ -941,12 +1007,12 @@ class Plugin:
                 # loaded, game-sized memory), not the folder guess. Only something small running yet (a launcher, a
                 # game still starting): wait, as the widget only installs into the game on screen. Nothing seen at
                 # all: the folder guess, as before.
-                seen = await asyncio.to_thread(sml_opti.running_processes, game["install_dir"])
+                seen = await asyncio.to_thread(ds4_opti.running_processes, game["install_dir"])
                 if seen:
                     self.seen[appid] = seen
-                path, mb = sml_opti.pick_game(seen)
+                path, mb = ds4_opti.pick_game(seen)
                 starting = time.time() - self.sessions[appid] < 90
-                if path and (mb >= sml_opti.GAME_MEMORY_MB or not starting):
+                if path and (mb >= ds4_opti.GAME_MEMORY_MB or not starting):
                     await self._use_exe(appid, path)  # after 90 s a small game's own process counts too
                     game = self._game(appid)
                 elif path and starting:
@@ -956,9 +1022,9 @@ class Plugin:
                         "游戏仍在启动中，请等待进入主菜单后再点「安装」。",
                         "The game is still starting. Wait until it reaches the main menu before clicking Install.",
                     ), await self._state())
-            if sml_opti.needs_reframework(game["name"], game["exe_name"]) and not reframework:
+            if ds4_opti.needs_reframework(game["name"], game["exe_name"]) and not reframework:
                 try:
-                    reframework = await asyncio.to_thread(sml_assets.fetch_reframework, data, None, REFRAMEWORK_ARCHIVE)
+                    reframework = await asyncio.to_thread(ds4_assets.fetch_reframework, data, None, REFRAMEWORK_ARCHIVE)
                 except (dk_net.NetError, OSError, RuntimeError) as e:
                     return dk_rpc.fail(_tr(
                         f"无法获取此游戏所需的 REFramework（{e}），请重试。",
@@ -966,17 +1032,25 @@ class Plugin:
                     ), await self._state())
             try:
                 manifest = await asyncio.to_thread(
-                    sml_opti.install, game["exe_dir"], game["exe_name"], sml_assets.package_dir(data),
-                    sml_assets.fsr4_paths(data), self._settings_for_ini(appid=appid), entry.get("next_proxy"),
+                    ds4_opti.install, game["exe_dir"], game["exe_name"], ds4_assets.package_dir(data),
+                    ds4_assets.fsr4_paths(data), self._settings_for_ini(appid=appid), entry.get("next_proxy"),
                     game["upscalers"], self.loaders.get(game["exe_name"].lower()), reframework, **self._builds(),
                     game_name=game["name"])
-            except sml_opti.InstallError as e:
+            except ds4_opti.InstallError as e:
                 return dk_rpc.fail(str(e), await self._state())
             if optipatcher_asi and optipatcher_tag:
                 try:
-                    await asyncio.to_thread(sml_opti.add_optipatcher, game["exe_dir"], optipatcher_asi, optipatcher_tag)
+                    await asyncio.to_thread(ds4_opti.add_optipatcher, game["exe_dir"], optipatcher_asi, optipatcher_tag)
                 except OSError as e:
                     decky.logger.warning(f"OptiPatcher not added in {game['exe_dir']} ({dk_fs.shown(e)})")
+            ub_added = False
+            if ub_enabled and ub_asi and ub_tag:
+                try:
+                    await asyncio.to_thread(
+                        ds4_opti.add_unity_bridge, game["exe_dir"], ub_asi, ub_ini, ub_tag, ub_force_taa)
+                    ub_added = True
+                except OSError as e:
+                    decky.logger.warning(f"UnityUpscalerBridge not added in {game['exe_dir']} ({dk_fs.shown(e)})")
             original = entry.get("launch_original", launch_options)
             story_mode = _gta_story(appid, game)
             new = _with_overrides(launch_options, manifest, story_mode)
@@ -984,6 +1058,7 @@ class Plugin:
                                   "tried": sorted(set(entry.get("tried", [])) | {manifest["proxy"]}),
                                   "launch_original": original, "launch_applied": new,
                                   "reframework": bool(manifest.get("reframework")), "story_mode": story_mode,
+                                  "unity_bridge": ub_added, "unity_force_taa": bool(ub_force_taa) if ub_added else False,
                                   "installed_at": time.time(), "verdict": "unplayed", "detail": ""}
             await asyncio.to_thread(self._save_registry)
             self._event(f"enabled {appid} in {game['exe_dir']} as {manifest['proxy']}")
@@ -995,21 +1070,21 @@ class Plugin:
         if not entry:
             return launch_options
         if _is_native_entry(entry):
-            restored = await asyncio.to_thread(sml_native_vk.uninstall, entry, launch_options)
+            restored = await asyncio.to_thread(ds4_native_vk.uninstall, entry, launch_options)
             del self.registry[key]
             await asyncio.to_thread(self._save_registry)
             self._event(f"disabled native_vk {appid} ({entry.get('native_profile', '')})")
             return restored
-        await asyncio.to_thread(sml_opti.uninstall, entry["exe_dir"])
+        await asyncio.to_thread(ds4_opti.uninstall, entry["exe_dir"])
         if entry.get("reframework"):
-            launch_options = sml_opti.without_override(launch_options, "dinput8.dll")
-        hdr = await asyncio.to_thread(sml_opti.hdr_tool, entry["exe_dir"])
+            launch_options = ds4_opti.without_override(launch_options, "dinput8.dll")
+        hdr = await asyncio.to_thread(ds4_opti.hdr_tool, entry["exe_dir"])
         if hdr and hdr[1].lower() == entry["proxy"].lower():
             restored = launch_options  # ReShade got the name back and loads through the same override
         else:
-            restored = sml_opti.without_override(launch_options, entry["proxy"], entry.get("launch_original"))
+            restored = ds4_opti.without_override(launch_options, entry["proxy"], entry.get("launch_original"))
         if entry.get("story_mode"):
-            restored = sml_opti.without_argument(restored, GTA_STORY_ARG, entry.get("launch_original"))
+            restored = ds4_opti.without_argument(restored, GTA_STORY_ARG, entry.get("launch_original"))
         if keep_retry:
             self.registry[key] = {"tried": entry.get("tried", []), "launch_original": entry.get("launch_original"),
                                   "exe_dir": entry["exe_dir"], "reframework": entry.get("reframework", False),
@@ -1038,10 +1113,10 @@ class Plugin:
             stamp = time.strftime("%Y%m%d-%H%M%S")
             backup = os.path.join(_data_dir(), "old-optiscaler", f"{appid}-{stamp}")
             try:
-                moved = await asyncio.to_thread(sml_opti.remove_manual, game["exe_dir"], backup)
-            except sml_opti.InstallError as e:
+                moved = await asyncio.to_thread(ds4_opti.remove_manual, game["exe_dir"], backup)
+            except ds4_opti.InstallError as e:
                 return dk_rpc.fail(str(e), await self._state())
-            game["manual_optiscaler"] = await asyncio.to_thread(sml_opti._manual_optiscaler, game["exe_dir"])
+            game["manual_optiscaler"] = await asyncio.to_thread(ds4_opti._manual_optiscaler, game["exe_dir"])
             decky.logger.info(f"{appid}: moved a manual OptiScaler ({', '.join(moved)}) to {backup}")
             return dk_rpc.ok(await self._state(), moved=moved, backup=backup)
 
@@ -1050,7 +1125,7 @@ class Plugin:
         async with self.lock:
             try:
                 restored = await self._disable(appid, launch_options)
-            except (sml_opti.InstallError, sml_native_vk.NativeInstallError) as e:
+            except (ds4_opti.InstallError, ds4_native_vk.NativeInstallError) as e:
                 return dk_rpc.fail(str(e), await self._state(), launch_options=launch_options)
             if str(appid) in self.registry and "proxy" not in self.registry[str(appid)]:
                 del self.registry[str(appid)]
@@ -1073,7 +1148,7 @@ class Plugin:
                     if _is_opti_entry(entry):
                         aid = int(k) if k.isdigit() else None
                         gname = (self._game(aid) or {}).get("name", "") if aid is not None else ""
-                        await asyncio.to_thread(sml_opti.apply_settings, entry["exe_dir"],
+                        await asyncio.to_thread(ds4_opti.apply_settings, entry["exe_dir"],
                                                 self._settings_for_ini(entry.get("height"), k), gname or None)
         return dk_rpc.ok(await self._state())
 
@@ -1081,7 +1156,7 @@ class Plugin:
     async def set_sharpness(self, appid: int, value=None) -> dict:
         """One game's sharpness: a number from 0 to 1, or None for the game's own. Written into its OptiScaler.ini
         right away; OptiScaler reads it when the game starts."""
-        if value is not None and sml_opti.clean_sharpness(value) is None:
+        if value is not None and ds4_opti.clean_sharpness(value) is None:
             return dk_rpc.fail(_tr("无效的锐化值。", "Invalid sharpness value."), await self._state())
         async with self.lock:
             key = str(appid)
@@ -1095,11 +1170,11 @@ class Plugin:
             if value is None:
                 self.sharpness.pop(key, None)
             else:
-                self.sharpness[key] = sml_opti.clean_sharpness(value)
+                self.sharpness[key] = ds4_opti.clean_sharpness(value)
             await asyncio.to_thread(dk_fs.write_json, self.sharpness_path, self.sharpness)
             if _is_opti_entry(entry):
                 try:
-                    await asyncio.to_thread(sml_opti.apply_settings, entry["exe_dir"],
+                    await asyncio.to_thread(ds4_opti.apply_settings, entry["exe_dir"],
                                             self._settings_for_ini(entry.get("height"), key),
                                             (game or {}).get("name", "") or None)
                 except OSError as e:
@@ -1127,13 +1202,90 @@ class Plugin:
             await asyncio.to_thread(dk_fs.write_json, self.nonlinear_path, self.nonlinear)
             if _is_opti_entry(entry):
                 try:
-                    await asyncio.to_thread(sml_opti.apply_settings, entry["exe_dir"],
+                    await asyncio.to_thread(ds4_opti.apply_settings, entry["exe_dir"],
                                             self._settings_for_ini(entry.get("height"), key),
                                             (game or {}).get("name", "") or None)
                 except OSError as e:
                     return dk_rpc.fail(_tr(
                         f"无法修改游戏设置（{dk_fs.shown(e)}）。",
                         f"Could not update game settings ({dk_fs.shown(e)}).",
+                    ), await self._state())
+        return dk_rpc.ok(await self._state())
+
+    @rpc
+    async def set_unity_bridge(self, appid: int, enabled: bool) -> dict:
+        """Toggle experimental UnityUpscalerBridge (.asi) per Unity game. Works both before and after install."""
+        if not isinstance(enabled, bool):
+            return dk_rpc.fail(_tr("无效的开关值。", "Invalid toggle value."), await self._state())
+        game = self._game(appid)
+        if not game or not game.get("unity"):
+            return dk_rpc.fail(_tr(
+                "此游戏不是受支持的 64 位 Unity 2019.4+ 游戏。",
+                "This game is not an eligible 64-bit Unity 2019.4+ title.",
+            ), await self._state())
+        data = _data_dir()
+        entry = self.registry.get(str(appid), {})
+        ub_asi = ub_ini = ub_tag = None
+        if enabled and _is_opti_entry(entry):
+            try:
+                ub_asi, ub_ini = await asyncio.to_thread(ds4_assets.fetch_unity_bridge, data)
+                ub_tag = await asyncio.to_thread(ds4_assets.unity_bridge_build, data) or ds4_assets.UNITY_BRIDGE["tag"]
+            except (dk_net.NetError, OSError, RuntimeError) as e:
+                return dk_rpc.fail(_tr(
+                    f"无法下载 UnityUpscalerBridge（{e}）。",
+                    f"Could not download UnityUpscalerBridge ({e}).",
+                ), await self._state())
+        async with self.lock:
+            key = str(appid)
+            _cur_en, cur_ft = self._unity_pref(appid, game)
+            self.unity_prefs[key] = {"enabled": enabled, "force_taa": cur_ft}
+            await asyncio.to_thread(dk_fs.write_json, self.unity_path, self.unity_prefs)
+            entry = self.registry.get(key)
+            if _is_opti_entry(entry):
+                try:
+                    if enabled and ub_asi and ub_tag:
+                        await asyncio.to_thread(
+                            ds4_opti.add_unity_bridge, entry["exe_dir"], ub_asi, ub_ini, ub_tag, cur_ft)
+                        entry["unity_bridge"] = True
+                        entry["unity_force_taa"] = cur_ft
+                    elif not enabled:
+                        await asyncio.to_thread(ds4_opti.remove_unity_bridge, entry["exe_dir"])
+                        entry["unity_bridge"] = False
+                        entry["unity_force_taa"] = False
+                    await asyncio.to_thread(self._save_registry)
+                except OSError as e:
+                    return dk_rpc.fail(_tr(
+                        f"无法更新 Unity 桥接配置（{dk_fs.shown(e)}）。",
+                        f"Could not update Unity Bridge files ({dk_fs.shown(e)}).",
+                    ), await self._state())
+        return dk_rpc.ok(await self._state())
+
+    @rpc
+    async def set_unity_force_taa(self, appid: int, enabled: bool) -> dict:
+        """Toggle ForceTaa in UnityUpscalerBridge.ini for one 64-bit Unity game."""
+        if not isinstance(enabled, bool):
+            return dk_rpc.fail(_tr("无效的开关值。", "Invalid toggle value."), await self._state())
+        game = self._game(appid)
+        if not game or not game.get("unity"):
+            return dk_rpc.fail(_tr(
+                "此游戏不是受支持的 64 位 Unity 2019.4+ 游戏。",
+                "This game is not an eligible 64-bit Unity 2019.4+ title.",
+            ), await self._state())
+        async with self.lock:
+            key = str(appid)
+            cur_en, _cur_ft = self._unity_pref(appid, game)
+            self.unity_prefs[key] = {"enabled": cur_en, "force_taa": enabled}
+            await asyncio.to_thread(dk_fs.write_json, self.unity_path, self.unity_prefs)
+            entry = self.registry.get(key)
+            if _is_opti_entry(entry) and entry.get("unity_bridge"):
+                try:
+                    await asyncio.to_thread(ds4_opti.set_unity_bridge_ini, entry["exe_dir"], enabled)
+                    entry["unity_force_taa"] = enabled
+                    await asyncio.to_thread(self._save_registry)
+                except OSError as e:
+                    return dk_rpc.fail(_tr(
+                        f"无法写入 UnityUpscalerBridge.ini（{dk_fs.shown(e)}）。",
+                        f"Could not update UnityUpscalerBridge.ini ({dk_fs.shown(e)}).",
                     ), await self._state())
         return dk_rpc.ok(await self._state())
 
@@ -1150,9 +1302,9 @@ class Plugin:
             exe = g.get("launch_exe") or os.path.join(g["exe_dir"], g["exe_name"])
             if not g["nonsteam"]:
                 continue
-            running = (await asyncio.to_thread(sml_native_vk.process_running, exe)
+            running = (await asyncio.to_thread(ds4_native_vk.process_running, exe)
                        if g.get("mode") == "native_vk"
-                       else await asyncio.to_thread(sml_opti.exe_running, exe))
+                       else await asyncio.to_thread(ds4_opti.exe_running, exe))
             if running:
                 self.aliases[appid] = g["appid"]
                 decky.logger.info(f"app {appid} is the non-Steam shortcut {g['appid']} ({g['name']})")
@@ -1211,9 +1363,9 @@ class Plugin:
                 ))
             off = self.native_offsets.get(appid, entry.get("log_offset", 0))
             res = await asyncio.to_thread(
-                sml_native_vk.evaluate_session, entry, _home(), off, started, entry.get("launch_applied", ""), True)
+                ds4_native_vk.evaluate_session, entry, _home(), off, started, entry.get("launch_applied", ""), True)
             if res["verdict"] == "lite":
-                return dk_rpc.ok(status="active", detail=res["detail"])
+                return dk_rpc.ok(status="active", detail=res["detail"], telemetry=res.get("telemetry"))
             if res["verdict"] == "paused":
                 return dk_rpc.ok(status="paused", detail=res["detail"])
             if res["verdict"] == "waiting" and time.time() - started < 60:
@@ -1231,9 +1383,9 @@ class Plugin:
             ))
         game = self._game(appid)
         if game and self._elsewhere(game, entry):
-            return dk_rpc.ok(status="inactive", detail=sml_opti.elsewhere_text())
+            return dk_rpc.ok(status="inactive", detail=ds4_opti.elsewhere_text())
         exe_dir = entry["exe_dir"]
-        mtime, live_v, detail, _summ = await asyncio.to_thread(sml_opti.live_log_status, exe_dir)
+        mtime, live_v, detail, _summ = await asyncio.to_thread(ds4_opti.live_log_status, exe_dir)
         if mtime < started - 2:
             waited = time.time() - started
             return dk_rpc.ok(status="inactive" if waited > 90 else "starting",
@@ -1242,7 +1394,8 @@ class Plugin:
                                  "OptiScaler has not loaded yet; the plugin will check loader settings after exit.",
                              ) if waited > 90 else _tr("正在等待游戏启动超分器…", "Waiting for the game's upscaler…"))
         if live_v == "active":
-            return dk_rpc.ok(status="active", detail=detail)
+            tel = await asyncio.to_thread(ds4_opti.live_telemetry, exe_dir)
+            return dk_rpc.ok(status="active", detail=detail, telemetry=tel)
         if live_v == "paused":
             return dk_rpc.ok(status="paused", detail=detail)
         if live_v == "waiting" and time.time() - started < 120:
@@ -1263,14 +1416,14 @@ class Plugin:
             waited = time.time() - started
             off = self.native_offsets.get(appid, entry.get("log_offset", 0))
             res = await asyncio.to_thread(
-                sml_native_vk.evaluate_session, entry, _home(), off, started, entry.get("launch_applied", ""))
+                ds4_native_vk.evaluate_session, entry, _home(), off, started, entry.get("launch_applied", ""))
             if res["verdict"] == "lite":
                 return dk_rpc.ok(lite=True, done=False, summary=res["summary"], minutes=int(waited // 60))
             return dk_rpc.ok(lite=False, done=False, hint=res["detail"] if waited > 90 and res["verdict"] != "fsr4" else "")
         if not _is_opti_entry(entry) or not started or entry.get("installed_at", 0) > started:
             return dk_rpc.ok(lite=False, done=True)
         waited = time.time() - started
-        mtime, verdict, detail, is_lite, summ = await asyncio.to_thread(sml_opti.log_status, entry["exe_dir"])
+        mtime, verdict, detail, is_lite, summ = await asyncio.to_thread(ds4_opti.log_status, entry["exe_dir"])
         if mtime < started - 2:
             return dk_rpc.ok(lite=False, done=False, hint=_tr(
                 "OptiScaler 尚未加载，退出后插件将检查代理配置。",
@@ -1300,11 +1453,11 @@ class Plugin:
                         "Installed during this session; takes effect on next launch.",
                     ))
                 res = await asyncio.to_thread(
-                    sml_native_vk.evaluate_session, entry, _home(), off,
+                    ds4_native_vk.evaluate_session, entry, _home(), off,
                     started or entry.get("installed_at", 0),
                     opts if options_ok else entry.get("launch_applied", ""))
                 entry["verdict"], entry["detail"] = res["verdict"], res["detail"]
-                trimmed = await asyncio.to_thread(sml_native_vk.trim_log_if_huge, entry.get("log_path", ""))
+                trimmed = await asyncio.to_thread(ds4_native_vk.trim_log_if_huge, entry.get("log_path", ""))
                 entry["log_offset"] = 0 if trimmed else res["log_offset"]
                 await asyncio.to_thread(self._save_registry)
                 return dk_rpc.ok(managed=True, verdict=res["verdict"], detail=res["detail"])
@@ -1321,19 +1474,19 @@ class Plugin:
                     "Installed during this session; takes effect on next launch.",
                 ))
             exe_dir = entry["exe_dir"]
-            fresh = sml_opti.log_time(exe_dir) >= (started or entry.get("installed_at", 0)) - 2
-            log = await asyncio.to_thread(sml_opti.read_log, exe_dir) if fresh else ""
-            verdict, detail = sml_opti.verdict(log)
+            fresh = ds4_opti.log_time(exe_dir) >= (started or entry.get("installed_at", 0)) - 2
+            log = await asyncio.to_thread(ds4_opti.read_log, exe_dir) if fresh else ""
+            verdict, detail = ds4_opti.verdict(log)
             game = self._game(appid)
             exe_key = (game or {}).get("exe_name", "").lower()
             if verdict == "none" and started:
                 # OptiScaler didn't load. Keep the current loader when our launch option wasn't used, when this loader
                 # already worked before, or when this game has a pinned LOADER_RULES proxy (e.g. RDR2 -> winmm.dll)
                 # so a launcher-stage exit never switches RDR2 onto unstable dxgi.dll.
-                pinned = sml_opti.LOADER_RULES.get(exe_key) == entry["proxy"]
+                pinned = ds4_opti.LOADER_RULES.get(exe_key) == entry["proxy"]
                 skipped = (
-                    sml_opti.skipped_no_override_text() if (options_ok and not sml_opti.has_override(opts, entry["proxy"]))
-                    else sml_opti.skipped_proven_text() if entry.get("loaded") or self.loaders.get(exe_key) == entry["proxy"]
+                    ds4_opti.skipped_no_override_text() if (options_ok and not ds4_opti.has_override(opts, entry["proxy"]))
+                    else ds4_opti.skipped_proven_text() if entry.get("loaded") or self.loaders.get(exe_key) == entry["proxy"]
                     else _tr(
                         f"本次 OptiScaler 未加载（可能是在启动器阶段退出）。该游戏固定使用 {entry['proxy']}，已保留原配置，请正常进入游戏后再试。",
                         f"OptiScaler did not load (possibly exited at the launcher). This game is pinned to {entry['proxy']}, so your setup was kept.",
@@ -1347,10 +1500,10 @@ class Plugin:
             if verdict != "none":
                 entry["loaded"] = True  # OptiScaler loaded under this name in this game: never moved off it again
             entry["verdict"], entry["detail"] = verdict, detail
-            height = sml_opti.display_height(log) if log else None
+            height = ds4_opti.display_height(log) if log else None
             if height and height != entry.get("height"):
                 entry["height"] = height  # the overlay is sized for what the game really draws at
-                await asyncio.to_thread(sml_opti.apply_settings, exe_dir, self._settings_for_ini(height, appid),
+                await asyncio.to_thread(ds4_opti.apply_settings, exe_dir, self._settings_for_ini(height, appid),
                                         (game or {}).get("name", "") or None)
             result = {"managed": True, "verdict": verdict, "detail": detail}
             if options_ok:
@@ -1363,10 +1516,10 @@ class Plugin:
                 await asyncio.to_thread(dk_fs.write_json, self.loaders_path, self.loaders)
             # OptiScaler loaded but looked for AMD's FSR 4 file in another folder (its DllPath, the folder Steam starts
             # some games in): the files go there too, and the next session can run Lite
-            if detail == sml_opti.NO_FSR4_FILE and game:
-                target = sml_opti.local_dir(game["install_dir"], sml_opti.logged_dll_dir(log))
+            if detail == ds4_opti.NO_FSR4_FILE and game:
+                target = ds4_opti.local_dir(game["install_dir"], ds4_opti.logged_dll_dir(log))
                 if target and os.path.normpath(target) != os.path.normpath(exe_dir) and await asyncio.to_thread(
-                        sml_opti.add_fsr4_copy, exe_dir, target, sml_assets.fsr4_paths(_data_dir())):
+                        ds4_opti.add_fsr4_copy, exe_dir, target, ds4_assets.fsr4_paths(_data_dir())):
                     where = os.path.relpath(target, game["install_dir"]).replace(os.sep, "/")
                     detail = _tr(
                         f"已同步将 AMD FSR 4 文件补放到 {where}，请再次启动游戏。",
@@ -1378,28 +1531,43 @@ class Plugin:
                     decky.logger.info(f"{appid}: FSR 4 files added to {target}")
             # OptiScaler never loaded: the game skipped that file name. Next name, like the widget's game watcher.
             if verdict == "none" and started and options_ok:
-                ref = sml_assets.reframework_path(_data_dir()) if entry.get("reframework") else None
-                nxt = game and sml_opti.pick_proxy(exe_dir, game["exe_name"], entry.get("tried", []) +
+                ref = ds4_assets.reframework_path(_data_dir()) if entry.get("reframework") else None
+                nxt = game and ds4_opti.pick_proxy(exe_dir, game["exe_name"], entry.get("tried", []) +
                                                    [entry["proxy"]], game_name=game["name"])
                 if nxt:
                     restored = await self._disable(appid, opts, keep_retry=True)
                     self.registry[key]["next_proxy"] = nxt
                     try:
                         manifest = await asyncio.to_thread(
-                            sml_opti.install, exe_dir, game["exe_name"], sml_assets.package_dir(_data_dir()),
-                            sml_assets.fsr4_paths(_data_dir()), self._settings_for_ini(appid=appid), nxt,
+                            ds4_opti.install, exe_dir, game["exe_name"], ds4_assets.package_dir(_data_dir()),
+                            ds4_assets.fsr4_paths(_data_dir()), self._settings_for_ini(appid=appid), nxt,
                             game["upscalers"], None, ref if ref and os.path.isfile(ref) else None, **self._builds(),
                             game_name=game["name"])
-                    except sml_opti.InstallError as e:
+                    except ds4_opti.InstallError as e:
                         await asyncio.to_thread(self._save_registry)
                         return dk_rpc.ok(managed=True, verdict="none", detail=str(e), launch_options=restored)
                     await self._add_optipatcher(game, exe_dir)
+                    if entry.get("unity_bridge"):
+                        ub_asi = ds4_assets.unity_bridge_path(_data_dir())
+                        ub_ini = ds4_assets.unity_bridge_ini_path(_data_dir())
+                        ub_tag = ds4_assets.unity_bridge_build(_data_dir()) or ds4_assets.UNITY_BRIDGE["tag"]
+                        if os.path.isfile(ub_asi):
+                            try:
+                                await asyncio.to_thread(
+                                    ds4_opti.add_unity_bridge, exe_dir, ub_asi,
+                                    ub_ini if os.path.isfile(ub_ini) else None, ub_tag,
+                                    bool(entry.get("unity_force_taa")),
+                                )
+                            except OSError:
+                                pass
                     story_mode = entry.get("story_mode", False)
                     new = _with_overrides(restored, manifest, story_mode)
                     self.registry[key] = {"exe_dir": exe_dir, "proxy": manifest["proxy"],
                                           "tried": sorted(set(self.registry[key].get("tried", [])) |
                                                           {manifest["proxy"]}),
                                           "reframework": bool(manifest.get("reframework")), "story_mode": story_mode,
+                                          "unity_bridge": bool(entry.get("unity_bridge")),
+                                          "unity_force_taa": bool(entry.get("unity_force_taa")),
                                           "launch_original": entry.get("launch_original"), "launch_applied": new,
                                           "installed_at": time.time(), "verdict": "unplayed",
                                           "detail": _tr(
@@ -1482,7 +1650,7 @@ class Plugin:
         if game.get("mode") == "native_vk" or _is_native_entry(entry):
             installed = _is_native_entry(entry)
             exe_dir = entry.get("exe_dir") or game.get("exe_dir", "")
-            files_ok, missing = sml_native_vk.files_status(entry) if installed else (False, [])
+            files_ok, missing = ds4_native_vk.files_status(entry) if installed else (False, [])
             return {
                 "name": game.get("name", f"App {appid}"), "installed": installed,
                 "exe_dir": exe_dir, "exe_name": game.get("exe_name") or entry.get("exe_name", ""),
@@ -1497,14 +1665,14 @@ class Plugin:
                 "native_env_var": entry.get("native_env_var") or game.get("native_env_var", ""),
                 "native_target_so": entry.get("target_so", ""),
                 "native_log_path": entry.get("log_path", ""),
-                "native_game_log": sml_native_vk.game_log_path(entry, _home()) if installed else "",
-                "log_lines": sml_native_vk.collect_diag_lines(entry, _home()) if installed else [],
+                "native_game_log": ds4_native_vk.game_log_path(entry, _home()) if installed else "",
+                "log_lines": ds4_native_vk.collect_diag_lines(entry, _home()) if installed else [],
             }
         exe_dir = entry.get("exe_dir") or game.get("exe_dir", "")
-        manifest = sml_opti.load_manifest(exe_dir) if exe_dir else None
+        manifest = ds4_opti.load_manifest(exe_dir) if exe_dir else None
         missing = [r for r in (manifest or {}).get("created", []) if not os.path.exists(os.path.join(exe_dir, r))]
-        log = sml_opti.read_log(exe_dir) if exe_dir else ""
-        cmeta = sml_opti.compat_meta(game.get("name", ""), game.get("exe_name", "")) if game else {}
+        log = ds4_opti.read_log(exe_dir) if exe_dir else ""
+        cmeta = ds4_opti.compat_meta(game.get("name", ""), game.get("exe_name", "")) if game else {}
         return {
             "name": game.get("name", f"App {appid}"), "installed": _is_opti_entry(entry),
             "exe_dir": exe_dir, "exe_name": game.get("exe_name", ""), "proxy": entry.get("proxy", ""),
@@ -1513,9 +1681,13 @@ class Plugin:
             "proton": self._proton(game) if game else "", "rdr2_vulkan": self._rdr2_vulkan(game),
             "compat_dx12": cmeta.get("dx12", ""), "compat_fsr4_nl": cmeta.get("fsr4_nl", ""),
             "non_linear": bool(self.nonlinear.get(str(appid), False)),
+            "hdr": game.get("hdr", ""), "luma": bool((manifest or {}).get("luma") or game.get("hdr") == "luma"),
+            "unity": game.get("unity", ""),
+            "unity_bridge": str((manifest or {}).get("unity_bridge") or ""),
+            "unity_force_taa": bool((manifest or {}).get("unity_force_taa", False)),
             "verdict": entry.get("verdict", ""), "detail": entry.get("detail", ""),
-            "opti_build": sml_assets.label((manifest or {}).get("opti_build", "")),
-            "opti_current": sml_assets.label(sml_assets.current(_data_dir())),
+            "opti_build": ds4_assets.label((manifest or {}).get("opti_build", "")),
+            "opti_current": ds4_assets.label(ds4_assets.current(_data_dir())),
             "log_lines": [l for l in log.splitlines() if any(k in l for k in (
                 "FSR4", "Fsr4", "amdxcffx64", "amdvkffx64", "Lite", "upscaler", "Upscaler", "error", "Error"))][-12:],
         }
@@ -1526,7 +1698,7 @@ class Plugin:
         game = self._game(appid) or {}
         root = game.get("install_dir", "")
         rel = (lambda p: os.path.relpath(p, root).replace(os.sep, "/")) if root else (lambda p: p)
-        guess = sml_opti.analyze(root) if root and os.path.isdir(root) else None
+        guess = ds4_opti.analyze(root) if root and os.path.isdir(root) else None
         seen = self.seen.get(appid, [])
         entry = self.registry.get(str(appid)) or {}
         return ["== How the plugin found the game ==",
@@ -1542,9 +1714,9 @@ class Plugin:
                 "At the last check in the game's first two minutes:",
                 *self._programs_lines(self.programs.get(appid)),
                 "Now, as this report was saved:",
-                *self._programs_lines(sml_opti.windows_programs()),
+                *self._programs_lines(ds4_opti.windows_programs()),
                 "", "== Every .exe in the game folder ==",
-                *([f"  {p} ({mb:.1f} MB)" for p, mb in sml_opti.game_exes(root)] if root and os.path.isdir(root)
+                *([f"  {p} ({mb:.1f} MB)" for p, mb in ds4_opti.game_exes(root)] if root and os.path.isdir(root)
                   else ["  (game folder not found)"])]
 
     @staticmethod
@@ -1558,7 +1730,7 @@ class Plugin:
         """Every other OptiScaler.log in the game folder (a launcher's, an older setup's), newest first."""
         game = self._game(appid) or {}
         root = game.get("install_dir", "")
-        logs = sml_opti.all_logs(root) if root and os.path.isdir(root) else []
+        logs = ds4_opti.all_logs(root) if root and os.path.isdir(root) else []
         logs = [p for p in logs if os.path.normpath(os.path.dirname(p)) != os.path.normpath(exe_dir or "")]
         out = ["== Other OptiScaler logs in the game folder =="]
         if not logs:
@@ -1566,7 +1738,7 @@ class Plugin:
         for path in logs:
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(path)))
             out += ["", f"-- {os.path.relpath(path, root).replace(os.sep, '/')} ({when}) --",
-                    *sml_opti.read_log(os.path.dirname(path), 64 * 1024).splitlines()[-150:]]
+                    *ds4_opti.read_log(os.path.dirname(path), 64 * 1024).splitlines()[-150:]]
         return out
 
     @staticmethod
@@ -1582,8 +1754,8 @@ class Plugin:
         d = self._diagnose(appid)
         if d.get("native_vk"):
             entry = self.registry.get(str(appid)) or {}
-            fsr_log, _ = sml_native_vk.read_tail(d.get("native_log_path", ""), 64 * 1024) if d.get("native_log_path") else ("", 0.0)
-            g_log, _ = sml_native_vk.read_tail(d.get("native_game_log", ""), 64 * 1024) if d.get("native_game_log") else ("", 0.0)
+            fsr_log, _ = ds4_native_vk.read_tail(d.get("native_log_path", ""), 64 * 1024) if d.get("native_log_path") else ("", 0.0)
+            g_log, _ = ds4_native_vk.read_tail(d.get("native_game_log", ""), 64 * 1024) if d.get("native_game_log") else ("", 0.0)
             text = "\n".join([
                 f"FSR 4.1 Lite {VERSION} native Linux Vulkan support report",
                 f"Game: {d['name']} ({appid})",
@@ -1600,7 +1772,7 @@ class Plugin:
             try:
                 downloads = os.path.join(_home(), "Downloads")
                 os.makedirs(downloads, exist_ok=True)
-                path = os.path.join(downloads, f"fsr4lite-report-{appid}.txt")
+                path = os.path.join(downloads, f"deckscale4-report-{appid}.txt")
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(text + "\n")
             except OSError as e:
@@ -1610,15 +1782,15 @@ class Plugin:
                 ))
             return dk_rpc.ok(saved=path)
         exe_dir = d["exe_dir"]
-        log = sml_opti.read_log(exe_dir, 256 * 1024) if exe_dir else ""
-        note = sml_opti.log_note(exe_dir) if exe_dir else ""
+        log = ds4_opti.read_log(exe_dir, 256 * 1024) if exe_dir else ""
+        note = ds4_opti.log_note(exe_dir) if exe_dir else ""
         try:
             with open(os.path.join(exe_dir, "OptiScaler.ini"), encoding="utf-8", errors="replace") as f:
                 ini = [l for l in f.read().splitlines() if l and not l.startswith(";")]
         except OSError:
             ini = []
-        hdr = sml_opti.hdr_tool(exe_dir) if exe_dir else None
-        shared = (sml_opti.load_manifest(exe_dir) or {}).get("reshade_from") if exe_dir else None
+        hdr = ds4_opti.hdr_tool(exe_dir) if exe_dir else None
+        shared = (ds4_opti.load_manifest(exe_dir) or {}).get("reshade_from") if exe_dir else None
         text = "\n".join([
             f"FSR 4.1 Lite {VERSION} support report",
             f"OptiScaler: {d['opti_current']} (this game: {d['opti_build'] or 'set up before nightly updates'})",
@@ -1638,7 +1810,7 @@ class Plugin:
         try:
             downloads = os.path.join(_home(), "Downloads")
             os.makedirs(downloads, exist_ok=True)
-            path = os.path.join(downloads, f"fsr4lite-report-{appid}.txt")
+            path = os.path.join(downloads, f"deckscale4-report-{appid}.txt")
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text + "\n")
         except OSError as e:
@@ -1653,15 +1825,18 @@ class Plugin:
     @rpc
     async def cleanup_legacy(self, appid: int, launch_options: str) -> dict:
         """Removes what FSR 4.1 Lite 1.x put in a game (its own amdxc64 and AMD files) and restores launch options."""
-        import fsr4_install
+        import ds4_legacy
         async with self.lock:
-            manifest = fsr4_install.Manifest(os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "manifest.json"))
+            manifest = ds4_legacy.Manifest(os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "manifest.json"))
             if appid not in manifest.entries:
                 self.legacy = [a for a in self.legacy if a != appid]
                 return dk_rpc.ok(await self._state(), launch_options=launch_options)
-            result = await asyncio.to_thread(fsr4_install.disable, manifest, appid, launch_options)
+            result = await asyncio.to_thread(ds4_legacy.disable, manifest, appid, launch_options)
+            kept = result.get("kept") or []
+            if kept:
+                decky.logger.warning(f"cleanup_legacy {appid}: preserved conflicting/modified file(s): {', '.join(kept)}")
             self.legacy = await asyncio.to_thread(self._legacy_entries)
-            return dk_rpc.ok(await self._state(), launch_options=result["launch_options"])
+            return dk_rpc.ok(await self._state(), launch_options=result["launch_options"], kept=kept)
 
     # ---- manual updates (strictly on-demand, zero background polling) ----
 
@@ -1684,28 +1859,37 @@ class Plugin:
         self._updating_components = True
         try:
             data = _data_dir()
-            opti_res = await asyncio.to_thread(sml_assets.manual_update_optiscaler, data, SEVENZIP, lambda: self._cancel)
+            opti_res = await asyncio.to_thread(ds4_assets.manual_update_optiscaler, data, SEVENZIP, lambda: self._cancel)
             op_err = ""
             try:
-                op_res = await asyncio.to_thread(sml_assets.manual_update_optipatcher, data, lambda: self._cancel)
+                op_res = await asyncio.to_thread(ds4_assets.manual_update_optipatcher, data, lambda: self._cancel)
             except (dk_net.NetError, OSError, RuntimeError) as e:
                 op_err = str(e)
-                op_res = {"updated": False, "previous": "", "current": sml_assets.optipatcher_build(data),
+                op_res = {"updated": False, "previous": "", "current": ds4_assets.optipatcher_build(data),
                           "freed_bytes": 0, "cleaned": 0}
                 decky.logger.warning(f"manual OptiPatcher update skipped ({e})")
+
+            ub_err = ""
+            try:
+                ub_res = await asyncio.to_thread(ds4_assets.manual_update_unity_bridge, data, lambda: self._cancel, True)
+            except (dk_net.NetError, OSError, RuntimeError) as e:
+                ub_err = str(e)
+                ub_res = {"updated": False, "previous": "", "current": ds4_assets.unity_bridge_build(data),
+                          "skipped": False, "freed_bytes": 0, "cleaned": 0}
+                decky.logger.warning(f"manual UnityUpscalerBridge update skipped ({e})")
 
             compat_err = ""
             try:
                 compat_res = await asyncio.to_thread(
-                    sml_assets.manual_update_compat, data, sml_opti.BUNDLED_COMPAT_PATH, lambda: self._cancel
+                    ds4_assets.manual_update_compat, data, ds4_opti.BUNDLED_COMPAT_PATH, lambda: self._cancel
                 )
             except (dk_net.NetError, OSError, RuntimeError, ValueError) as e:
                 compat_err = str(e)
-                cinfo = sml_opti.compat_info()
+                cinfo = ds4_opti.compat_info()
                 compat_res = {
-                    "updated": False, "count": cinfo["count"], "date": cinfo["date"],
-                    "rules_count": cinfo["rules_count"], "added": 0, "path": sml_opti.active_compat_path(),
-                    "freed_bytes": 0, "cleaned": 0,
+                    "updated": False, "count": cinfo["count"], "bridges_count": cinfo["bridges_count"],
+                    "date": cinfo["date"], "rules_count": cinfo["rules_count"], "added": 0,
+                    "path": ds4_opti.active_compat_path(), "freed_bytes": 0, "cleaned": 0,
                 }
                 decky.logger.warning(f"manual compat list update skipped ({e})")
 
@@ -1714,15 +1898,18 @@ class Plugin:
             game_freed = 0
             async with self.lock:
                 if compat_res.get("updated") and compat_res.get("path"):
-                    sml_opti.set_compat_path(compat_res["path"])
+                    ds4_opti.set_compat_path(compat_res["path"])
                     for g in self.games:
                         g.pop("_view_static", None)
-                self.assets_ok = await asyncio.to_thread(sml_assets.ready, data)
-                pkg_dir = sml_assets.package_dir(data)
-                fsr4_files = sml_assets.fsr4_paths(data)
-                build_name = sml_assets.current(data)
-                op_asi = sml_assets.optipatcher_path(data)
-                op_tag = sml_assets.optipatcher_build(data)
+                self.assets_ok = await asyncio.to_thread(ds4_assets.ready, data)
+                pkg_dir = ds4_assets.package_dir(data)
+                fsr4_files = ds4_assets.fsr4_paths(data)
+                build_name = ds4_assets.current(data)
+                op_asi = ds4_assets.optipatcher_path(data)
+                op_tag = ds4_assets.optipatcher_build(data)
+                ub_asi = ds4_assets.unity_bridge_path(data)
+                ub_ini = ds4_assets.unity_bridge_ini_path(data)
+                ub_tag = ds4_assets.unity_bridge_build(data)
                 running = None
                 for key, entry in list(self.registry.items()):
                     if not _is_opti_entry(entry):
@@ -1734,16 +1921,16 @@ class Plugin:
                         continue
                     if game and not game["nonsteam"]:
                         if running is None:
-                            running = await asyncio.to_thread(sml_opti.running_folders)
+                            running = await asyncio.to_thread(ds4_opti.running_folders)
                         if os.path.basename(game["install_dir"].rstrip("/\\")).lower() in running:
                             skipped_running += 1
                             continue
                     gname = game.get("name", "") if game else ""
                     gexe = game.get("exe_name", "") if game else ""
-                    ensure_op = bool(compat_res.get("updated") and gname and sml_opti.needs_optipatcher(gname, gexe))
+                    ensure_op = bool(compat_res.get("updated") and gname and ds4_opti.needs_optipatcher(gname, gexe))
                     try:
                         changed, freed_g = await asyncio.to_thread(
-                            sml_opti.sync_game_components,
+                            ds4_opti.sync_game_components,
                             entry["exe_dir"],
                             pkg_dir,
                             fsr4_files,
@@ -1755,6 +1942,9 @@ class Plugin:
                             gname,
                             ensure_op,
                             bool(compat_res.get("updated")),
+                            ub_asi if ub_tag and os.path.isfile(ub_asi) else None,
+                            ub_ini if ub_tag and os.path.isfile(ub_ini) else None,
+                            ub_tag,
                         )
                         if changed:
                             synced += 1
@@ -1763,14 +1953,15 @@ class Plugin:
                         decky.logger.warning(f"sync_game_components failed for {key}: {dk_fs.shown(e)}")
 
             total_freed = (int(opti_res["freed_bytes"]) + int(op_res["freed_bytes"]) +
-                           int(compat_res["freed_bytes"]) + int(game_freed))
-            cleaned_items = int(opti_res["cleaned"]) + int(op_res["cleaned"]) + int(compat_res["cleaned"])
+                           int(ub_res["freed_bytes"]) + int(compat_res["freed_bytes"]) + int(game_freed))
+            cleaned_items = (int(opti_res["cleaned"]) + int(op_res["cleaned"]) +
+                             int(ub_res["cleaned"]) + int(compat_res["cleaned"]))
             freed_mb = total_freed / (1024 * 1024)
             freed_txt = (f"{freed_mb:.1f} MB" if freed_mb >= 0.1 else f"{total_freed // 1024} KB") if total_freed else ""
             added_n = int(compat_res.get("added") or 0)
             opti_lbl = opti_res["label"] or "OptiScaler"
             short_compat_err = (compat_err.strip().splitlines()[0][:60] if compat_err else "")
-            if sml_i18n.is_en():
+            if ds4_i18n.is_en():
                 added_en = f", +{added_n} new" if added_n else ""
                 compat_skip_en = f" (skipped: {short_compat_err})" if short_compat_err else " (up to date)"
                 compat_note = (
@@ -1780,8 +1971,13 @@ class Plugin:
                 parts = [
                     opti_lbl + (" (updated)" if opti_res["updated"] else " (up to date)"),
                     f"OptiPatcher: {op_res['current'] or 'N/A'}" + (" (updated)" if op_res["updated"] else (" (skipped)" if op_err else " (up to date)")),
-                    compat_note,
                 ]
+                if not ub_res.get("skipped"):
+                    parts.append(
+                        f"Unity Bridge: {ub_res['current'] or 'N/A'}"
+                        + (" (updated)" if ub_res["updated"] else (" (skipped)" if ub_err else " (up to date)"))
+                    )
+                parts.append(compat_note)
                 if synced:
                     parts.append(f"synced {synced} game(s)")
                 if skipped_running:
@@ -1799,8 +1995,13 @@ class Plugin:
                 parts = [
                     opti_lbl + ("（已更新）" if opti_res["updated"] else "（已是最新）"),
                     f"OptiPatcher：{op_res['current'] or '未缓存'}" + ("（已更新）" if op_res["updated"] else ("（跳过）" if op_err else "（已是最新）")),
-                    compat_note,
                 ]
+                if not ub_res.get("skipped"):
+                    parts.append(
+                        f"Unity 桥接：{ub_res['current'] or '未缓存'}"
+                        + ("（已更新）" if ub_res["updated"] else ("（跳过）" if ub_err else "（已是最新）"))
+                    )
+                parts.append(compat_note)
                 if synced:
                     parts.append(f"已同步 {synced} 款游戏")
                 if skipped_running:
@@ -1812,6 +2013,7 @@ class Plugin:
                 await self._state(),
                 optiscaler=opti_res,
                 optipatcher=op_res,
+                unity_bridge=ub_res,
                 compat=compat_res,
                 synced=synced,
                 skipped_running=skipped_running,
@@ -1834,5 +2036,13 @@ class Plugin:
                 task.cancel()
 
     async def _uninstall(self):
-        # Decky runs this on every plugin update too: games stay set up; "Uninstall from all games" is the cleanup.
-        decky.logger.info(f"uninstall/update: leaving {len(getattr(self, 'registry', {}))} game(s) set up")
+        # Decky invokes _uninstall() during every plugin upgrade too, so game setups are intentionally kept here.
+        # For permanent removal, users should run "Settings -> Uninstall from all games" beforehand.
+        n = len(getattr(self, "registry", {}))
+        if n:
+            decky.logger.warning(
+                f"uninstall/update: leaving {n} game(s) set up to preserve plugin upgrades; "
+                "if removing DeckScale 4 permanently, run 'Uninstall from all games' in Settings first."
+            )
+        else:
+            decky.logger.info("uninstall/update: no configured games remaining")

@@ -1,6 +1,34 @@
 # Changelog
 
-All notable changes to FSR4Lite On SteamOS, newest first.
+All notable changes to DeckScale 4 (formerly FSR4Lite On SteamOS), newest first.
+
+## [3.1.0] - 2026-12-31
+
+### ✨ Major Release — DeckScale 4 Brand, Native SteamOS 3-Tab UI, Multi-Engine Bridges & Security Hardening
+- **Independent `DeckScale 4` Identity & Architecture (`DeckScale4/`, `ds4_*.py`, `.deckscale4/`):** promoted to standalone plugin ID `deckscale4` with top-level ZIP folder `DeckScale4/`, clean `ds4_*` backend modules, `.ds4-*` UI styles, `.deckscale4/` game metadata folder, `deckscale4-report-<appid>.txt` diagnostic exports, and repository path `x7c46/DeckScale4`. (Users migrating from earlier `FSR4Lite` installations should uninstall games via the previous plugin first before installing `DeckScale 4`.)
+- **SteamOS Tactile Emerald 3-Tab UI (`src/styles.ts`, `src/index.tsx`, `src/i18n.ts`):**
+  - Redesigned with tactile matte SteamOS elevation (crisp 1px card strokes, subtle top inner bevels, sunken telemetry tray) and a unified calm OLED-friendly emerald accent (`#2f855c` / `#39996d` / `#6ec098`) across tabs, buttons, toggles, sliders, and links, plus a new geometric `DeckScale 4` icon.
+  - Organized the Quick Access Menu into a recessed 3-tab segmented bar (**Overview / Library / Settings**) for zero-scroll access to Now Playing controls, per-game sharpness slider, FSR 4 anti-flicker, and Unity Bridge toggles.
+  - Added a sunken 2-column telemetry tray with centered labels and slender downward arrows (`↓`) showing live pipeline (`Proton ↓ OptiScaler`, `Linux Native ↓ fsr4up-vk`, `Unity Bridge ↓ OptiScaler v10`, `Luma UE ↓ ReShade64 Chain`) and live upscaling (`640×360 (DLSS) ↓ 1280×720 (性能)`) without narrow-column clipping.
+  - Unified Decky's sticky top bar into a single compact line (`DeckScale 4 v3.1.0`) and merged subpage navigation right into the top bar (`Check setup [Back]` / `检查配置 [返回]`), removing the redundant second-row back bar and reclaiming ~15%–20% vertical space on 800p screens.
+  - Streamlined Settings by removing verbose descriptions under notification/overlay/watermark toggles and simplifying overlay sizes to 4 clear presets (**Small / Medium / Large / Max**, auto-migrating legacy `xlarge`/`huge` values).
+- **Security & Integrity Hardening (`sml_opti.py`, `sml_assets.py`, `fsr4_install.py`):**
+  - **Protected User Mods on Uninstall (`sml_opti.py`):** replaced recursive `shutil.rmtree(reframework)` with safe bottom-up empty-directory pruning (`_prune_empty_dirs`), ensuring third-party REFramework mods added by the user after plugin install are never deleted during uninstall.
+  - **Protected User `UnityUpscalerBridge.ini` & Legacy Backups (`sml_opti.py`, `fsr4_install.py`):** pre-existing user `UnityUpscalerBridge.ini` files are backed up to `.fsr4lite/backup/` before editing `ForceTaa` and restored losslessly on disable/uninstall, while `remove_unity_bridge()` strictly refuses to delete untracked files or files whose backup is missing; legacy v1.x cleanup (`fsr4_install.disable()`) now preserves conflicting `.sml-backup` files instead of deleting them and notifies the user.
+  - **Independent Runtime Asset Mirror (`ds4_assets.py`):** migrated AMD FSR 4.1.2 DLL downloads exclusively to dedicated GitHub Release `x7c46/deckscale4-assets` (`fsr4-4.1.2`, unified GitHub CDN + strict host/redirect allowlist + pinned size & SHA-256), removing all dependency on third-party GitLab mirrors.
+  - **Mandatory SHA-256 Enforcement (`ds4_assets.py`):** `newest_nightly()`, `newest_optipatcher()`, `newest_unity_bridge()`, and all `_unpack_*()` helpers now strictly reject any GitHub Release asset missing a valid 64-hex SHA-256 digest (falling back to hardcoded SHA-256 pinned specs when needed).
+  - **Clear Uninstall & Supply-Chain Transparency (`src/i18n.ts`, `README*.md`):** clarified in Settings and README to run *Uninstall from all games* before permanently removing the plugin (while plugin upgrades preserve setups), and published pinned AMD DLL SHA-256 hashes for independent verification.
+- **Compact Non-Truncating SteamOS Toasts (`sml_opti.py`, `sml_native_vk.py`, `src/i18n.ts`):** shortened activation notifications to `FSR 4.1.2 Lite 已生效` + `DLSS → FSR4 · 640×360 → 1280×720 (极速)` (and `Vulkan → FSR4 · ...` for native Linux games) so resolution and quality mode fit cleanly without ellipsis.
+- **Handheld-Friendly Check Setup Diagnostics (`src/CheckPage.tsx`):**
+  - Echoes exact matched external layer tokens (`mako-run`, `lsfg`, `lsfg-vk`) instead of generic warnings, accompanied by a collapsible **Current launch options** code preview.
+  - Folds long Wine/Proton game root paths (`Z:\home\deck\.local\share\Steam\steamapps\common\<Game>\...`) into `<GameDir>` inside the on-screen log viewer while preserving complete raw paths in exported `~/Downloads/deckscale4-report-<appid>.txt` reports.
+  - Displays live verification lines for Luma Mod chaining and active `UnityUpscalerBridge` versions/settings.
+- **On-Demand `UnityUpscalerBridge` Integration (`sml_assets.py`, `sml_opti.py`, `main.py`):**
+  - Detects 64-bit Windows Unity 2019.4+ games via `UnityPlayer.dll` PE `VS_FIXEDFILEINFO` (filtering out 32-bit and Unity < 2019.4 builds).
+  - Fetches `cdozdil/UnityUpscalerBridge` (`v0.5.2`, 320 KB, GPL-3.0, SHA-256 verified) on demand from GitHub Releases into `<data_dir>/unity_bridge/` without bundling GPL binaries into the plugin ZIP.
+  - Provides per-game opt-in **Enable UnityUpscalerBridge** and **Force TAA (`ForceTaa`)** toggles writing `OptiScaler/plugins/UnityUpscalerBridge.asi` + `.ini` and `[Plugins] LoadAsiPlugins=true`, fully tracked in `manifest.json` for clean repair, sync, and uninstall.
+- **Luma Unreal Engine Coexistence & OptiScaler v10 Safe INI (`sml_opti.py`, `main.py`):** automatically recognizes installed Luma mods (`*luma*.addon64` alongside ReShade), chains `ReShade64.dll`, and explicitly locks OptiScaler v10 safe keys (`LoadReShade=true`, `CreateD3D12DeviceForLuma=false`, `DontUseNTShared=true`).
+- **Schema v3 Compatibility Database (`sml_compat.py`, `compat.json`):** parses all 3 additional OptiScaler Wiki tables below the main list (**Unity Upscaler Bridge**, **Luma Unreal Engine**, and **Upscaler mods support** — 135 bridge/mod entries cleanly separated alongside 681 main games, 816 total), surfacing bilingual guidance on game cards (Native AA vs. downscale upscaling, `ForceTaa`, `-dx11`, and required 3rd-party mods).
 
 ## [3.0.4] - 2026-12-30
 

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Rayekkk
 // Copyright (c) 2026 Steam Machine Life (changes)
-// Copyright (c) 2026 x7c46 (manual updates & i18n locale handoff)
+// Copyright (c) 2026 x7c46 (DeckScale 4: Unity Bridge, telemetry, manual updates & i18n)
 
 import { callable } from "@decky/api";
 import type {
   ComponentUpdateResult,
   DiagReport,
   DownloadState,
+  LiveTelemetry,
   PluginDownloadResult,
   PluginUpdateView,
   RpcBase,
@@ -44,17 +45,19 @@ export const downloadProgress = rpc<[], RpcBase & { download?: DownloadState; as
 export const cancelDownload = rpc<[], RpcBase>("cancel_download");
 export const enableGame = rpc<[number, string], RpcBase & { launch_options?: string }>("enable_game");
 export const disableGame = rpc<[number, string], RpcBase & { launch_options?: string }>("disable_game");
-export const cleanupLegacy = rpc<[number, string], RpcBase & { launch_options?: string }>("cleanup_legacy");
+export const cleanupLegacy = rpc<[number, string], RpcBase & { launch_options?: string; kept?: string[] }>("cleanup_legacy");
 export const removeManual = rpc<[number], RpcBase & { moved?: string[]; backup?: string }>("remove_manual");
 export const setSetting = rpc<[string, unknown], RpcBase>("set_setting");
 export const setSharpness = rpc<[number, number | null], RpcBase>("set_sharpness");
 export const setNonLinear = rpc<[number, boolean], RpcBase>("set_non_linear");
+export const setUnityBridge = rpc<[number, boolean], RpcBase>("set_unity_bridge");
+export const setUnityForceTaa = rpc<[number, boolean], RpcBase>("set_unity_force_taa");
 export const note = rpc<[string], RpcBase>("note");
 export const resolveRunning = rpc<[number], RpcBase & { appid?: number }>("resolve_running");
 export const diagnose = rpc<[number], RpcBase & { report?: DiagReport }>("diagnose");
 export const saveReport = rpc<[number], RpcBase & { saved?: string }>("save_report");
 export const sessionStarted = rpc<[number], RpcBase & { managed?: boolean; appid?: number; name?: string; session_toast?: boolean }>("session_started");
-export const liveStatus = rpc<[number], RpcBase & { status?: string; detail?: string }>("live_status");
+export const liveStatus = rpc<[number], RpcBase & { status?: string; detail?: string; telemetry?: LiveTelemetry | null }>("live_status");
 export const sessionCheck = rpc<[number], RpcBase & { lite?: boolean; done?: boolean; summary?: string; minutes?: number; hint?: string }>("session_check");
 export const sessionEnded = rpc<[number, string | null], RpcBase & { managed?: boolean; verdict?: string; detail?: string; turned_off?: boolean; retry?: string; launch_options?: string }>("session_ended");
 export const checkPluginUpdate = rpc<[], PluginUpdateView>("check_plugin_update");

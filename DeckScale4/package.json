@@ -1,7 +1,7 @@
 {
-  "name": "fsr4-lite",
-  "version": "3.0.4",
-  "description": "FSR4Lite On SteamOS: AMD FSR 4.1.2 Lite Decky plugin for Steam Deck & SteamOS via OptiScaler and fsr4up-vk (fork of Steam Machine Life)",
+  "name": "deckscale4",
+  "version": "3.1.0",
+  "description": "DeckScale 4: AMD FSR 4.1.2 Lite Decky plugin for Steam Deck & SteamOS via OptiScaler, UnityUpscalerBridge, Luma coexistence, and fsr4up-vk",
   "license": "BSD-3-Clause",
   "type": "module",
   "scripts": {
@@ -27,8 +27,7 @@
   "decky": {
     "files": [
       "main.py",
-      "fsr4_*.py",
-      "sml_*.py",
+      "ds4_*.py",
       "dk_*.py",
       "plugin.json",
       "package.json",
@@ -60,7 +59,7 @@
       "^rollup\\.config\\.",
       "^tsconfig\\.json$"
     ],
-    "folder": "FSR4Lite",
+    "folder": "DeckScale4",
     "python": [
       "3.14"
     ],

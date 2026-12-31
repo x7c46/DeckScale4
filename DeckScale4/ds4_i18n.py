@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 # Copyright (c) 2026 x7c46
 
-"""Lightweight bilingual (Simplified Chinese / English) localization for FSR4Lite On SteamOS backend."""
+"""Lightweight bilingual (Simplified Chinese / English) localization for DeckScale 4 backend."""
 
 import os
 

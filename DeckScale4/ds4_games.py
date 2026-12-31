@@ -102,7 +102,7 @@ def shortcuts(steam_root):
 def native_shortcuts(steam_root):
     """Non-Steam native Linux shortcuts (non-.exe absolute paths), for every Steam user:
     [(appid, name, exe, startdir, launchoptions)]. Filtering to supported Vulkan recomp profiles happens in
-    sml_native_vk.analyze so arbitrary launchers/emulators are never touched."""
+    ds4_native_vk.analyze so arbitrary launchers/emulators are never touched."""
     found = []
     for e in _raw_shortcuts(steam_root):
         exe = e["exe"].strip().strip('"')
