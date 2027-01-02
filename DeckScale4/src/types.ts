@@ -13,6 +13,7 @@ export interface Settings {
   overlay_pos: string;
   freeze_catcher: boolean;
   language: LangSetting;
+  experimental?: boolean;
 }
 
 export interface DownloadState {
@@ -46,6 +47,10 @@ export interface GameView {
   sharpness: number | null;
   fsr4_nl?: string;
   non_linear?: boolean;
+  ue_dx11?: boolean;
+  ue_dx11_fix?: boolean;
+  overlay_menu?: boolean | null;
+  ubisoft?: boolean;
   hdr?: string;
   unity?: string;
   unity_bridge?: boolean;
@@ -53,6 +58,8 @@ export interface GameView {
   bridge_kind?: "" | "unity" | "luma_ue" | "mod";
   bridge_info?: BridgeInfo;
   bridge_tip?: string;
+  recommended_arg?: string;
+  recommended_arg_required?: boolean;
   broken: string;
   tip: string;
   install_tip?: string;
@@ -61,6 +68,7 @@ export interface GameView {
   detail: string;
   turned_off: string;
   proxy?: string;
+  pending_uninstall?: boolean;
   native_vk?: boolean;
   native_profile?: string;
   native_deploy?: string;
@@ -76,6 +84,15 @@ export interface AppState {
   home: string;
   assets_ready: boolean;
   native_vk_ready: boolean;
+  native_residual?: Array<{ appid: number; name: string; pending_uninstall?: boolean }>;
+  pending_cleanups?: Array<{
+    appid: number;
+    name: string;
+    kind?: "uninstall" | "sync";
+    native_vk?: boolean;
+    target_launch_options?: string;
+    reason?: string;
+  }>;
   download: DownloadState;
   settings: Settings;
   scanned: boolean;
@@ -114,6 +131,8 @@ export interface DiagReport {
   installed: boolean;
   exe_dir: string;
   exe_name: string;
+  exe_rel?: string;
+  exe_candidates?: Array<{ rel: string; mb: number }>;
   proxy: string;
   proton: string;
   upscalers: string[];
@@ -126,6 +145,10 @@ export interface DiagReport {
   rdr2_vulkan?: boolean;
   compat_dx12?: string;
   compat_fsr4_nl?: string;
+  recommended_arg?: string;
+  recommended_arg_required?: boolean;
+  added_args?: string[];
+  pending_uninstall?: boolean;
   non_linear?: boolean;
   hdr?: string;
   luma?: boolean;

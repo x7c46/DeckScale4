@@ -35,6 +35,12 @@ export interface Strings {
   steamNoLaunchOpts: string;
   steamLaunchOptsFail: string;
   steamSaveOptsFail: string;
+  steamSaveOptsPending: (kind?: "set_failed" | "timeout" | "mismatch") => string;
+  pendingCleanupTitle: string;
+  pendingCleanupDesc: (n: number, names: string, hasSync?: boolean, hasUninstall?: boolean) => string;
+  retryPendingCleanupBtn: string;
+  pendingCleanupDoneToast: (n: number) => string;
+  pendingCleanupIncompleteToast: string;
   back: string;
   homeBack: string;
   retry: string;
@@ -92,6 +98,7 @@ export interface Strings {
   chipFsr4NonLite: string;
   chipPickUpscaler: string;
   chipNeedFix: string;
+  chipPendingUninstall: string;
   chipUnplayed: string;
   // Legacy / initial setup cards
   beforeStart: string;
@@ -100,6 +107,12 @@ export interface Strings {
   cleaning: string;
   cleanNow: string;
   legacyKeptToast: (files: string) => string;
+  legacyConflictToast: (files: string) => string;
+  nativeResidualTitle: string;
+  nativeResidualDesc: (n: number, names: string) => string;
+  cleanNativeResidualBtn: string;
+  nativeResidualCleanedToast: (n: number) => string;
+  nativeResidualIncompleteToast: string;
   firstSetup: string;
   downloadingTitle: (done: string, total: string) => string;
   downloadTitle: string;
@@ -133,6 +146,12 @@ export interface Strings {
   removeOldOptiBtn: string;
   restartingBtn: string;
   restartNowBtn: string;
+  addLaunchArgBtn: (arg: string, required: boolean) => string;
+  addLaunchArgRestartHint: string;
+  updatingLaunchArgBtn: string;
+  launchArgAddedToast: (arg: string) => string;
+  launchArgRemovedToast: (arg: string) => string;
+  quickLaunchArgsHint: string;
   checkSetupLink: string;
   liveMonitorHint: string;
   restartConfirmTitle: (name: string) => string;
@@ -153,6 +172,12 @@ export interface Strings {
   nonLinearLabel: (mode: string) => string;
   nonLinearOffDesc: string;
   nonLinearOnDesc: (key: string) => string;
+  ueDx11FixLabel: string;
+  ueDx11FixOffDesc: string;
+  ueDx11FixOnDesc: string;
+  overlayMenuLabel: string;
+  overlayMenuOnDesc: string;
+  overlayMenuOffDesc: string;
   unitySectionHeader: string;
   unityBridgeLabel: string;
   unityBridgeDesc: string;
@@ -187,6 +212,11 @@ export interface Strings {
   overlayPosLabel: string;
   overlayCorners: Array<[string, string]>;
   watermarkLabel: string;
+  // Experimental features hub
+  experimentalHeader: string;
+  experimentalToggleLabel: string;
+  experimentalToggleDesc: string;
+  experimentalSummaryNote: string;
   // Maintenance & manual updates
   moreHeader: string;
   updateComponentsLabel: string;
@@ -230,6 +260,9 @@ export interface Strings {
   recheckBtn: string;
   savedToPrefix: string;
   diagDetailsHeader: string;
+  targetExeLabel: string;
+  targetExeDesc: (rel: string) => string;
+  targetExeSwitchedNote: (rel: string) => string;
   launchOptsTitle: string;
   launchOptsDesc: string;
   launchOptsEmpty: string;
@@ -240,6 +273,8 @@ export interface Strings {
   // Check items
   chkNotInstalledTitle: string;
   chkNotInstalledDesc: string;
+  chkPendingUninstallTitle: string;
+  chkPendingUninstallDesc: string;
   chkNativeFilesOk: string;
   chkNativeFilesOkDesc: (p: string) => string;
   chkNativeFilesBad: string;
@@ -289,6 +324,10 @@ export interface Strings {
   chkCompatDx12RecDesc: (arg: string) => string;
   chkCompatDx12OkTitle: (arg: string) => string;
   chkCompatDx12OkDesc: string;
+  chkCompatDx11RecTitle: string;
+  chkCompatDx11RecDesc: string;
+  chkCompatDx11OkTitle: string;
+  chkCompatDx11OkDesc: string;
   chkProtonNever: string;
   chkProtonNeverDesc: string;
   chkProtonSupported: string;
@@ -325,6 +364,8 @@ export interface Strings {
   creditCompatDesc: (count?: number, bridges?: number, date?: string, rules?: number) => string;
   creditLicenseTitle: string;
   creditLicenseDesc: string;
+  creditEditionSwitchTitle: string;
+  creditEditionSwitchDesc: string;
   // Compact SteamOS notifications
   toastActiveTitle: (minutes: number) => string;
   toastActiveFallback: (name: string) => string;
@@ -333,6 +374,7 @@ export interface Strings {
   toastTurnedOffFallback: string;
   toastRetryTitle: string;
   toastRetryFallback: string;
+  toastLaunchSaveFailedTitle: string;
   toastSessionInactiveTitle: string;
   toastSessionInactiveFallback: string;
   currentGameFallback: string;
@@ -345,6 +387,22 @@ const ZH: Strings = {
   steamNoLaunchOpts: "Steam 未返回启动选项",
   steamLaunchOptsFail: "Steam 未返回启动选项，请重试。",
   steamSaveOptsFail: "Steam 未保存启动选项，请在游戏属性中手动确认。",
+  steamSaveOptsPending: (kind) =>
+    kind === "timeout"
+      ? "等待 Steam 回读启动选项超时，已保留待清理记录，请稍后重试。"
+      : kind === "mismatch"
+        ? "Steam 启动选项回读与预期不一致，已保留待清理记录，请重试。"
+        : "调用 Steam 保存启动选项失败，已保留待清理记录，请重试。",
+  pendingCleanupTitle: "有未完成的启动项同步 / 清理",
+  pendingCleanupDesc: (n, names, hasSync, hasUninstall) =>
+    hasSync && !hasUninstall
+      ? `${n} 款游戏（${names}）的 Steam 启动选项尚未保存成功，已保留待同步记录。点击下方按钮重试同步。`
+      : hasSync && hasUninstall
+        ? `${n} 款游戏（${names}）存在未完成的卸载清理或启动项同步。点击下方按钮一次性重试完成。`
+        : `${n} 款游戏（${names}）的文件已还原，但 Steam 启动选项尚未保存成功。点击下方按钮重试完成清理。`,
+  retryPendingCleanupBtn: "重试完成启动项清理",
+  pendingCleanupDoneToast: (n) => `已完成 ${n} 款游戏的待清理启动项恢复。`,
+  pendingCleanupIncompleteToast: "仍有游戏启动选项未能保存成功，已保留待清理记录以便稍后重试。",
   back: "返回",
   homeBack: "返回",
   retry: "重试",
@@ -398,6 +456,7 @@ const ZH: Strings = {
   chipFsr4NonLite: "FSR 4",
   chipPickUpscaler: "请选择超分",
   chipNeedFix: "需要修复",
+  chipPendingUninstall: "待清理",
   chipUnplayed: "尚未游玩",
   beforeStart: "开始之前",
   cleanLegacyTitle: "清理 1.x 旧版残留",
@@ -405,6 +464,13 @@ const ZH: Strings = {
   cleaning: "正在清理…",
   cleanNow: "立即清理",
   legacyKeptToast: (files) => `已安全保留存在冲突的旧版文件/备份，请手动确认：${files}`,
+  legacyConflictToast: (files) => `旧版恢复存在文件冲突，已保留两份文件与恢复记录，请手动保留其一后重试：${files}`,
+  nativeResidualTitle: "检测到完整版（Full）残留的原生 Vulkan 配置",
+  nativeResidualDesc: (n, names) =>
+    `当前为轻量版（Lite），但仍有 ${n} 款原生 Linux 游戏（${names}）保留着 fsr4up-vk 组件或环境变量。建议点击下方按钮一键清理残留，或重新安装 Full 完整版继续管理。`,
+  cleanNativeResidualBtn: "清理原生组件残留",
+  nativeResidualCleanedToast: (n) => `已清理 ${n} 款原生 Linux Vulkan 游戏的残留组件与启动项。`,
+  nativeResidualIncompleteToast: "部分原生残留未能完全清理，请检查对应游戏启动选项或切回 Full 版卸载。",
   firstSetup: "首次设置",
   downloadingTitle: (done, total) => `正在下载… ${done} / ${total}`,
   downloadTitle: "下载 OptiScaler 与 FSR 4",
@@ -424,8 +490,10 @@ const ZH: Strings = {
   liteEditionNativeNote: "当前为轻量版（Lite，仅 Proton），未内置 Linux 原生 Vulkan 库。如需适配原生重编译游戏，请前往 GitHub Releases 安装完整版（Full）ZIP，或手动将 amd_fidelityfx_upscaler_vk.so 放入 assets/ 目录。",
   manualOptiNote: "检测到此游戏目录已手动安装过其他 OptiScaler，请先点击下方按钮将其安全移出（仅备份，绝不删除）。",
   defaultNativeInstallTip: "安装后请重启游戏，并在画面设置中选择 FSR 4。",
-  defaultProtonInstallTip: (pick) => `安装后请重启游戏，并在画面设置中选择 ${pick}。`,
-  defaultUnityInstallTip: "已检测到 64 位 Unity 游戏，安装并重启后请启用 TAA（若无 TAA 选项可开启下方 ForceTaa）。",
+  defaultProtonInstallTip: (pick) =>
+    `安装后请重启游戏，并在画面设置中选择 ${pick}。联机/多人游戏存在反作弊封号风险，建议仅用于单机或离线模式。`,
+  defaultUnityInstallTip:
+    "已检测到 64 位 Unity 游戏，安装并重启后请启用 TAA（若无 TAA 选项可开启下方 ForceTaa）。联机/多人游戏存在反作弊封号风险，建议仅用于单机或离线模式。",
   noStandaloneDll: "未检测到独立超分 DLL",
   metaMethod: "方式",
   metaProxy: "代理",
@@ -437,6 +505,12 @@ const ZH: Strings = {
   removeOldOptiBtn: "移出旧版 OptiScaler",
   restartingBtn: "正在重启…",
   restartNowBtn: "立即重启游戏",
+  addLaunchArgBtn: (arg, req) => `一键添加 ${arg} 启动项${req ? "（必需）" : ""}`,
+  addLaunchArgRestartHint: "提示：写入或修改启动项后，请重启游戏使其生效。",
+  updatingLaunchArgBtn: "正在写入启动项…",
+  launchArgAddedToast: (arg) => `已添加 ${arg} 启动项（已完整保留 Mako / CheatDeck / LSFG 等原有参数），请重启游戏生效。`,
+  launchArgRemovedToast: (arg) => `已移除 ${arg} 启动项，请重启游戏生效。`,
+  quickLaunchArgsHint: "一键切换后端参数（仅追加在 %command% 后，不影响 Mako / CheatDeck / LSFG；修改后请重启游戏）：",
   checkSetupLink: "检查配置与日志 ›",
   liveMonitorHint: "实时监测中",
   restartConfirmTitle: (name) => `确定重启《${name}》？`,
@@ -455,6 +529,12 @@ const ZH: Strings = {
   nonLinearLabel: (mode) => `FSR 4 抗闪烁 (Non-Linear ${mode})`,
   nonLinearOffDesc: "过场闪屏时开启，重启生效",
   nonLinearOnDesc: (key) => `已启用 ${key}=true（重启生效），若鬼影加重请关闭`,
+  ueDx11FixLabel: "UE DX11 防闪烁 (Engine.ini)",
+  ueDx11FixOffDesc: "自动留存安全备份并仅写入 DilateMotionVectors=0，关闭或卸载时精准还原该项（不覆盖你的其他修改），重启生效",
+  ueDx11FixOnDesc: "已写入 r.NGX.DLSS.DilateMotionVectors=0（重启生效，关闭或卸载仅还原此项，保留后续自定参数）",
+  overlayMenuLabel: "OptiScaler 调试菜单 (Insert)",
+  overlayMenuOnDesc: "允许游戏中按 Insert 呼出菜单；如遇覆层闪退请关闭（重启生效）",
+  overlayMenuOffDesc: "已禁用游戏内菜单，可避免覆层冲突闪退（重启生效）",
   unitySectionHeader: "Unity 桥接选项（实验性）",
   unityBridgeLabel: "启用 UnityUpscalerBridge",
   unityBridgeDesc: "按需下载 320 KB · 接管 Unity TAA 管线",
@@ -486,6 +566,10 @@ const ZH: Strings = {
   overlayPosLabel: "浮层位置",
   overlayCorners: [["topleft", "左上角"], ["topright", "右上角"], ["bottomleft", "左下角"], ["bottomright", "右下角"]],
   watermarkLabel: "显示 AMD 水印",
+  experimentalHeader: "实验性功能（小样本 / 持续验证中）",
+  experimentalToggleLabel: "启用实验性功能区",
+  experimentalToggleDesc: "集中开关 UnityUpscalerBridge、第三方 Mod 扩展列表及实验性原生重编译适配（如 totk-pc-recomp）。",
+  experimentalSummaryNote: "已解锁：Unity 2019.4+ TAA 桥接、Wiki 桥接/Mod 扩展库及实验性原生 Vulkan 配置（已安装游戏关闭本开关后仍可正常卸载管理）。",
   moreHeader: "组件与维护（仅手动点击联网）",
   updateComponentsLabel: "手动更新组件与兼容库",
   updatingComponentsLabel: "正在更新组件、兼容库并清理旧缓存…",
@@ -523,6 +607,9 @@ const ZH: Strings = {
   recheckBtn: "重新检查",
   savedToPrefix: "已保存至：",
   diagDetailsHeader: "诊断明细",
+  targetExeLabel: "目标主程序 (.exe)",
+  targetExeDesc: (rel) => `当前目标：${rel}。若自动识别到了启动器，可在此手动切换并自动迁移。`,
+  targetExeSwitchedNote: (rel) => `已切换目标主程序为 ${rel}，请重启游戏使其生效。`,
   launchOptsTitle: "当前启动选项预览",
   launchOptsDesc: "点击展开查看完整 Steam 启动参数。",
   launchOptsEmpty: "（无自定义启动选项）",
@@ -532,6 +619,8 @@ const ZH: Strings = {
   optiLogDesc: "上次游玩关键日志（游戏根目录已折叠为 <GameDir>）。",
   chkNotInstalledTitle: "尚未安装",
   chkNotInstalledDesc: "请先在「概览」页为此游戏安装 FSR 4.1 Lite。",
+  chkPendingUninstallTitle: "正在等待完成卸载清理",
+  chkPendingUninstallDesc: "该游戏文件已还原，仅剩 Steam 启动选项待同步。请先返回「概览」页点击重试完成清理。",
   chkNativeFilesOk: "原生 FSR 4.1.2 文件完整",
   chkNativeFilesOkDesc: (p) => `库文件已就位：${p}。`,
   chkNativeFilesBad: "缺少原生 FSR 4.1.2 文件",
@@ -581,6 +670,10 @@ const ZH: Strings = {
   chkCompatDx12RecDesc: (arg) => `未检测到 ${arg}。SteamOS RADV 下 DX11 互操作易掉帧或闪烁，建议在 %command% 后添加 ${arg}。`,
   chkCompatDx12OkTitle: (arg) => `已配置 DX12 启动参数（${arg}）`,
   chkCompatDx12OkDesc: "游戏将优先以原生 DirectX 12 运行 FSR 4.1 Lite。",
+  chkCompatDx11RecTitle: "建议添加 -dx11 启动参数（Luma / Mod）",
+  chkCompatDx11RecDesc: "检测到 Luma 或社区 Mod 规则建议以 DX11 运行，点击上方一键添加按钮即可写入 %command% 后。",
+  chkCompatDx11OkTitle: "已配置 DX11 启动参数（-dx11）",
+  chkCompatDx11OkDesc: "游戏将以 DirectX 11 运行以配合 Luma / Mod 串联。",
   chkProtonNever: "Proton：尚未启动过",
   chkProtonNeverDesc: "请先启动一次游戏，让 Steam 初始化 Proton 环境。",
   chkProtonSupported: "已支持。",
@@ -607,7 +700,7 @@ const ZH: Strings = {
   creditFsr4ModelTitle: "FSR 4 模型文件",
   creditFsr4ModelDesc: "AMD 官方签名版 FSR 4.1.2 DLL，从独立 GitHub 资源仓（x7c46/deckscale4-assets）拉取，全程大小与 SHA-256 校验。",
   creditRefTitle: "REFramework",
-  creditRefDesc: "由 praydog 开发（MIT）。已内置离线版 nightly-01481，仅在 RE 引擎游戏需要时按需启用。",
+  creditRefDesc: "由 praydog 开发（MIT）。已内置离线版 nightly-01482，仅在 RE 引擎游戏需要时按需启用。",
   creditOpTitle: "OptiPatcher",
   creditOpDesc: (tag) => `由 OptiScaler 团队开发（MIT）。当前：${tag}，用于为部分游戏在 AMD 显卡上解锁 DLSS 选项。`,
   creditUbTitle: "UnityUpscalerBridge",
@@ -617,6 +710,8 @@ const ZH: Strings = {
     `来源：OptiScaler Wiki Compatibility-List。已同步 ${count || 0} 款主表 + ${bridges || 0} 款桥接/Mod 扩展表${date ? `（${date}）` : ""}${rules ? `，含 ${rules} 款 SteamOS / FSR 4 自动规则` : ""}。`,
   creditLicenseTitle: "开源协议与声明",
   creditLicenseDesc: "BSD-3-Clause（x7c46/DeckScale4，详见 LICENSE 与 NOTICE）。7-Zip 作者 Igor Pavlov（LGPL）。独立开源项目，与 AMD、Valve、OptiScaler 无官方关联。",
+  creditEditionSwitchTitle: "Full / Lite 版本切换提醒",
+  creditEditionSwitchDesc: "从完整版（Full）切换为轻量版（Lite）前，请先卸载所有原生 Linux Vulkan 游戏，避免残留的 amd_fidelityfx_upscaler_vk.so 与启动环境变量继续生效；若已直接覆盖，Lite 版概览页会自动提示一键清理残留。",
   toastActiveTitle: (m) => (m ? `FSR 4.1.2 Lite 已生效 · ${m} 分钟后` : "FSR 4.1.2 Lite 已生效"),
   toastActiveFallback: (name) => `${name} · FSR 4.1.2 Lite`,
   toastNotActiveTitle: (name) => `FSR4 尚未生效 · ${name}`,
@@ -624,6 +719,7 @@ const ZH: Strings = {
   toastTurnedOffFallback: "游戏启动后立即退出，已自动为您关闭该游戏的 FSR 4.1 Lite。",
   toastRetryTitle: `${PLUGIN_DISPLAY_NAME}：请再试一次`,
   toastRetryFallback: "请重新启动一次游戏。",
+  toastLaunchSaveFailedTitle: `${PLUGIN_DISPLAY_NAME}：启动项保存失败`,
   toastSessionInactiveTitle: `${PLUGIN_DISPLAY_NAME} 尚未生效`,
   toastSessionInactiveFallback: "请打开「检查配置」查看原因。",
   currentGameFallback: "当前游戏",
@@ -636,6 +732,22 @@ const EN: Strings = {
   steamNoLaunchOpts: "Steam did not return launch options",
   steamLaunchOptsFail: "Steam did not return launch options. Please try again.",
   steamSaveOptsFail: "Steam did not save the launch options. Check the game's Properties.",
+  steamSaveOptsPending: (kind) =>
+    kind === "timeout"
+      ? "Timed out waiting for Steam launch options readback; kept pending cleanup record so you can retry."
+      : kind === "mismatch"
+        ? "Steam launch options readback did not match expected value; kept pending cleanup record so you can retry."
+        : "Failed to save Steam launch options; kept pending cleanup record so you can retry.",
+  pendingCleanupTitle: "Pending launch-option sync / cleanup",
+  pendingCleanupDesc: (n, names, hasSync, hasUninstall) =>
+    hasSync && !hasUninstall
+      ? `Steam launch options for ${n} game(s) (${names}) were not saved yet. Click below to retry syncing them.`
+      : hasSync && hasUninstall
+        ? `${n} game(s) (${names}) have pending uninstall cleanups or launch-option syncs. Click below to retry.`
+        : `Files for ${n} game(s) (${names}) were restored, but Steam launch options were not saved yet. Click below to retry cleanup.`,
+  retryPendingCleanupBtn: "Retry launch-option cleanup",
+  pendingCleanupDoneToast: (n) => `Finished pending launch-option cleanup for ${n} game(s).`,
+  pendingCleanupIncompleteToast: "Some Steam launch options still could not be saved; kept pending cleanup records for retry.",
   back: "Back",
   homeBack: "Back",
   retry: "Try again",
@@ -689,6 +801,7 @@ const EN: Strings = {
   chipFsr4NonLite: "FSR 4",
   chipPickUpscaler: "Pick upscaler",
   chipNeedFix: "Needs fix",
+  chipPendingUninstall: "Pending cleanup",
   chipUnplayed: "Not played",
   beforeStart: "Before you start",
   cleanLegacyTitle: "Clean up 1.x leftovers",
@@ -696,6 +809,13 @@ const EN: Strings = {
   cleaning: "Cleaning…",
   cleanNow: "Clean up now",
   legacyKeptToast: (files) => `Preserved conflicting legacy file(s)/backup(s) for review: ${files}`,
+  legacyConflictToast: (files) => `Legacy restore conflict — kept both files and recovery record. Keep one manually and retry: ${files}`,
+  nativeResidualTitle: "Native Vulkan configs left from Full edition",
+  nativeResidualDesc: (n, names) =>
+    `You are running the Lite edition, but ${n} native Linux game(s) (${names}) still have fsr4up-vk files or launch env vars configured. Clean them up below or reinstall the Full edition to keep managing them.`,
+  cleanNativeResidualBtn: "Clean native leftovers",
+  nativeResidualCleanedToast: (n) => `Cleaned native Vulkan leftovers and launch options for ${n} game(s).`,
+  nativeResidualIncompleteToast: "Some native leftovers could not be cleaned. Check launch options or switch back to Full.",
   firstSetup: "First-time setup",
   downloadingTitle: (done, total) => `Downloading… ${done} / ${total}`,
   downloadTitle: "Download OptiScaler & FSR 4",
@@ -715,8 +835,10 @@ const EN: Strings = {
   liteEditionNativeNote: "You are using the Lite (Proton-only) edition without the native Linux Vulkan library. Install the Full edition ZIP from GitHub Releases or place amd_fidelityfx_upscaler_vk.so in assets/.",
   manualOptiNote: "Another OptiScaler installation was detected in this game folder. Move it out first (files are backed up, never deleted).",
   defaultNativeInstallTip: "Restart the game after installing, then select FSR 4 in graphics settings.",
-  defaultProtonInstallTip: (pick) => `Restart the game after installing, then pick ${pick} in graphics settings.`,
-  defaultUnityInstallTip: "64-bit Unity game detected. After installing & restarting, enable TAA (or toggle ForceTaa below if no TAA option exists).",
+  defaultProtonInstallTip: (pick) =>
+    `Restart the game after installing, then pick ${pick} in graphics settings. Online/multiplayer games risk anti-cheat bans—use for single-player or offline mode only.`,
+  defaultUnityInstallTip:
+    "64-bit Unity game detected. After installing & restarting, enable TAA (or toggle ForceTaa below if no TAA option exists). Online/multiplayer games risk anti-cheat bans—use for single-player or offline mode only.",
   noStandaloneDll: "No standalone upscaler DLL",
   metaMethod: "Mode",
   metaProxy: "Proxy",
@@ -728,6 +850,12 @@ const EN: Strings = {
   removeOldOptiBtn: "Move out old OptiScaler",
   restartingBtn: "Restarting…",
   restartNowBtn: "Restart game now",
+  addLaunchArgBtn: (arg, req) => `Add ${arg} launch option${req ? " (Required)" : ""}`,
+  addLaunchArgRestartHint: "Note: Please restart the game after adding or changing launch options.",
+  updatingLaunchArgBtn: "Updating launch options…",
+  launchArgAddedToast: (arg) => `Added ${arg} launch option (Mako / CheatDeck / LSFG prefixes preserved). Please restart the game.`,
+  launchArgRemovedToast: (arg) => `Removed ${arg} launch option. Please restart the game.`,
+  quickLaunchArgsHint: "One-click backend flags (appended after %command%, safe with Mako / CheatDeck / LSFG; restart game to apply):",
   checkSetupLink: "Check setup & logs ›",
   liveMonitorHint: "Live monitor",
   restartConfirmTitle: (name) => `Restart ${name}?`,
@@ -746,6 +874,12 @@ const EN: Strings = {
   nonLinearLabel: (mode) => `FSR 4 anti-flicker (Non-Linear ${mode})`,
   nonLinearOffDesc: "Enable if cutscenes flicker (restart to apply)",
   nonLinearOnDesc: (key) => `${key}=true active (restart to apply); turn off if ghosting rises`,
+  ueDx11FixLabel: "UE DX11 anti-shimmer (Engine.ini)",
+  ueDx11FixOffDesc: "Saves a safety backup & sets only DilateMotionVectors=0; disabling/uninstalling reverts only this key (preserves later edits)",
+  ueDx11FixOnDesc: "r.NGX.DLSS.DilateMotionVectors=0 active (restart to apply; disable/uninstall reverts only this key)",
+  overlayMenuLabel: "OptiScaler debug menu (Insert)",
+  overlayMenuOnDesc: "Allow opening menu in-game via Insert; turn off if overlay crashes (restart to apply)",
+  overlayMenuOffDesc: "In-game menu disabled to avoid overlay conflicts (restart to apply)",
   unitySectionHeader: "Unity Bridge (Experimental)",
   unityBridgeLabel: "Enable UnityUpscalerBridge",
   unityBridgeDesc: "On-demand 320 KB · hooks Unity TAA pipeline",
@@ -777,6 +911,10 @@ const EN: Strings = {
   overlayPosLabel: "Overlay position",
   overlayCorners: [["topleft", "Top left"], ["topright", "Top right"], ["bottomleft", "Bottom left"], ["bottomright", "Bottom right"]],
   watermarkLabel: "Show AMD watermark",
+  experimentalHeader: "Experimental features (small sample)",
+  experimentalToggleLabel: "Enable experimental features",
+  experimentalToggleDesc: "Unlocks UnityUpscalerBridge, 3rd-party bridge/mod listings, and experimental native profiles (e.g. totk-pc-recomp).",
+  experimentalSummaryNote: "Unlocked: Unity 2019.4+ TAA bridge, Wiki bridge/mod listings, and experimental native Vulkan profiles (already-installed games stay manageable even if turned off).",
   moreHeader: "Components & maintenance (manual only)",
   updateComponentsLabel: "Update components & compat list",
   updatingComponentsLabel: "Updating components, compat list & cleaning caches…",
@@ -814,6 +952,9 @@ const EN: Strings = {
   recheckBtn: "Recheck",
   savedToPrefix: "Saved to: ",
   diagDetailsHeader: "Diagnostic details",
+  targetExeLabel: "Target executable (.exe)",
+  targetExeDesc: (rel) => `Current: ${rel}. If auto-detection picked a launcher, switch here to migrate automatically.`,
+  targetExeSwitchedNote: (rel) => `Switched target executable to ${rel}. Please restart the game.`,
   launchOptsTitle: "Current launch options",
   launchOptsDesc: "Tap to inspect full Steam launch options.",
   launchOptsEmpty: "(No custom launch options)",
@@ -823,6 +964,8 @@ const EN: Strings = {
   optiLogDesc: "Key lines from last session (game root folded as <GameDir>).",
   chkNotInstalledTitle: "Not installed",
   chkNotInstalledDesc: "Install FSR 4.1 Lite for this game from Overview first.",
+  chkPendingUninstallTitle: "Uninstall cleanup pending",
+  chkPendingUninstallDesc: "Files are already restored and only Steam launch options remain to be synced. Return to Overview and retry cleanup first.",
   chkNativeFilesOk: "Native FSR 4.1.2 library intact",
   chkNativeFilesOkDesc: (p) => `Library in place: ${p}.`,
   chkNativeFilesBad: "Native FSR 4.1.2 library missing",
@@ -872,6 +1015,10 @@ const EN: Strings = {
   chkCompatDx12RecDesc: (arg) => `${arg} not found in launch options. DX11 interop can stutter or shimmer on SteamOS RADV; consider appending ${arg} after %command%.`,
   chkCompatDx12OkTitle: (arg) => `DX12 launch option configured (${arg})`,
   chkCompatDx12OkDesc: "The game will run native DirectX 12 for best FSR 4.1 Lite performance.",
+  chkCompatDx11RecTitle: "Recommended -dx11 launch option (Luma / Mod)",
+  chkCompatDx11RecDesc: "Luma / mod rules recommend running under DX11. Use the one-click button above to append -dx11 after %command%.",
+  chkCompatDx11OkTitle: "DX11 launch option configured (-dx11)",
+  chkCompatDx11OkDesc: "Game will run under DirectX 11 for Luma / mod chaining.",
   chkProtonNever: "Proton: not launched yet",
   chkProtonNeverDesc: "Launch the game once so Steam initializes its Proton prefix.",
   chkProtonSupported: "Supported.",
@@ -898,7 +1045,7 @@ const EN: Strings = {
   creditFsr4ModelTitle: "FSR 4 Model DLLs",
   creditFsr4ModelDesc: "Unmodified AMD-signed FSR 4.1.2 DLLs fetched from dedicated GitHub asset release (x7c46/deckscale4-assets), strictly size & SHA-256 verified.",
   creditRefTitle: "REFramework",
-  creditRefDesc: "By praydog (MIT). Bundled offline nightly-01481, provisioned on demand for RE Engine games.",
+  creditRefDesc: "By praydog (MIT). Bundled offline nightly-01482, provisioned on demand for RE Engine games.",
   creditOpTitle: "OptiPatcher",
   creditOpDesc: (tag) => `By the OptiScaler team (MIT). Current: ${tag}; exposes DLSS on AMD GPUs where required.`,
   creditUbTitle: "UnityUpscalerBridge",
@@ -908,6 +1055,8 @@ const EN: Strings = {
     `From OptiScaler Wiki (${count || 0} main + ${bridges || 0} bridge/mod entries${date ? `, ${date}` : ""}${rules ? `, ${rules} SteamOS rules` : ""}).`,
   creditLicenseTitle: "License & Disclaimer",
   creditLicenseDesc: "BSD-3-Clause (x7c46/DeckScale4; see LICENSE & NOTICE). 7-Zip by Igor Pavlov (LGPL). Independent open-source project; not affiliated with AMD, Valve, or OptiScaler.",
+  creditEditionSwitchTitle: "Switching Between Full & Lite",
+  creditEditionSwitchDesc: "Before switching from Full to Lite, uninstall any configured native Linux Vulkan games first so amd_fidelityfx_upscaler_vk.so and launch env vars do not remain active. If you already switched directly, Lite automatically shows a one-click cleanup banner on Overview.",
   toastActiveTitle: (m) => (m ? `FSR 4.1.2 Lite Active · ${m}m` : "FSR 4.1.2 Lite Active"),
   toastActiveFallback: (name) => `${name} · FSR 4.1.2 Lite`,
   toastNotActiveTitle: (name) => `FSR4 Inactive · ${name}`,
@@ -915,6 +1064,7 @@ const EN: Strings = {
   toastTurnedOffFallback: "The game exited right after launch; FSR 4.1 Lite was disabled automatically.",
   toastRetryTitle: `${PLUGIN_DISPLAY_NAME}: try once more`,
   toastRetryFallback: "Please launch the game once more.",
+  toastLaunchSaveFailedTitle: `${PLUGIN_DISPLAY_NAME}: Launch options failed`,
   toastSessionInactiveTitle: `${PLUGIN_DISPLAY_NAME} did not activate`,
   toastSessionInactiveFallback: "Open Check setup to see why.",
   currentGameFallback: "Current game",

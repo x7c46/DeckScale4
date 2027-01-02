@@ -1,6 +1,6 @@
 {
   "name": "deckscale4",
-  "version": "3.1.0",
+  "version": "3.1.1",
   "description": "DeckScale 4: AMD FSR 4.1.2 Lite Decky plugin for Steam Deck & SteamOS via OptiScaler, UnityUpscalerBridge, Luma coexistence, and fsr4up-vk",
   "license": "BSD-3-Clause",
   "type": "module",

@@ -6,7 +6,7 @@
   fallback OPTISCALER), unpacked with bundled 7-Zip (bin/7zz) and verified by SHA-256. Never polled in the background.
 - AMD's FSR 4.1.2 files for DirectX 12 and Vulkan, downloaded from the dedicated x7c46/deckscale4-assets GitHub
   Release (AMD-signed, unmodified), strictly verified by exact size and SHA-256.
-- REFramework: nightly 01481 is bundled for offline setup (bootstrap_reframework) and provisioned on demand without
+- REFramework: nightly 01482 is bundled for offline setup (bootstrap_reframework) and provisioned on demand without
   network access when a Capcom RE Engine game needs it.
 - OptiPatcher: downloaded on demand (or on explicit manual update) from optiscaler/OptiPatcher (or pinned fallback
   OPTIPATCHER), verified by size and SHA-256. Never polled in the background."""
@@ -15,13 +15,19 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
+import stat
 import subprocess
 import tempfile
+import urllib.parse
 import zipfile
+import zlib
 from datetime import datetime
 
+import dk_fs
 import dk_net
+import dk_process
 import ds4_compat
 import ds4_i18n
 
@@ -41,15 +47,17 @@ UB_DOWNLOADS = "https://github.com/cdozdil/UnityUpscalerBridge/releases/download
 COMPAT_API_FALLBACK = "https://api.github.com/repos/x7c46/DeckScale4/contents/DeckScale4/compat.json?ref=main"
 MAX_ASI = 16 << 20
 MAX_ARCHIVE = 256 << 20
+MAX_OPTI_EXPANDED = 512 << 20
+MAX_OPTI_MEMBERS = 4096
 LITE_KEYS = ("Fsr4GpuSupport", "Fsr4Model")  # without them OptiScaler can't be told to run the Lite model
 
 # The fallback for the first download when GitHub's API can't be reached (rate limit, outage): a known-good nightly.
 OPTISCALER = {
-    "name": "OptiScaler_v10.0.1-pre1_20261230_ae7530cf",
-    "url": "https://github.com/optiscaler/OptiScaler-nightly/releases/download/nightly-20261230/"
-           "OptiScaler_v10.0.1-pre1_20261230_ae7530cf.7z",
-    "size": 73074702,
-    "sha256": "ac8e7fbf7b55a27064dd6b2e4cae89fe25a056044510f7f5c2b46b57ac21f796",
+    "name": "OptiScaler_v10.0.1-pre1_20270101_6112cd5c",
+    "url": "https://github.com/optiscaler/OptiScaler-nightly/releases/download/nightly-20270101/"
+           "OptiScaler_v10.0.1-pre1_20270101_6112cd5c.7z",
+    "size": 73089834,
+    "sha256": "f69a703440b6fbe3be11459c128224b04fbcf53155cfe409a6758728ff5854d2",
     "folder": "optiscaler-20261024",  # where plugins before 2.2.17 kept it
 }
 FSR4_FILES = {
@@ -62,11 +70,11 @@ TOTAL = OPTISCALER["size"] + sum(f["size"] for f in FSR4_FILES.values())
 # REFramework (praydog, MIT) for the RE Engine games OptiScaler needs it in. Only its dinput8.dll is used, as its
 # release notes say for non-VR use. The same verified archive is bundled offline and is the fallback without the API.
 REFRAMEWORK = {
-    "tag": "nightly-01481-186a3435b7ce4ff4ac270aa9f9605436c7836786",
+    "tag": "nightly-01482-f9bd6498fe44658329ed1486b26f7941a872520a",
     "url": "https://github.com/praydog/REFramework-nightly/releases/download/"
-           "nightly-01481-186a3435b7ce4ff4ac270aa9f9605436c7836786/REFramework.zip",
-    "size": 13193486,
-    "sha256": "1749cc2d172c4a8eb596b15c9f8d45f591eb6a1ae0c4c5feb4a521b2a40aa312",
+           "nightly-01482-f9bd6498fe44658329ed1486b26f7941a872520a/REFramework.zip",
+    "size": 13190968,
+    "sha256": "bfdfc92e675bad0f8abae0e3d5491e86b08aa0a05368a95353d852c67b8fb757",
 }
 
 # OptiPatcher (OptiScaler's ASI plugin): shows DLSS on AMD in the games the Compatibility List marks, without spoofing
@@ -114,19 +122,42 @@ def _read(path):
         return ""
 
 
+def _safe_build_name(name):
+    """True only for a single safe directory/build name (no traversal, separators, drive letters, or control chars)."""
+    return (isinstance(name, str) and bool(name) and len(name) <= 128 and name not in (".", "..")
+            and "/" not in name and "\\" not in name and ":" not in name
+            and not any(ord(c) < 32 or ord(c) == 127 for c in name))
+
+
+def _safe_download_url(url, prefix):
+    """True only when url starts with prefix, passes dk_net.check_url(HOSTS), and has no path-traversal segments."""
+    if not isinstance(url, str) or not url.startswith(prefix):
+        return False
+    try:
+        dk_net.check_url(url, HOSTS)
+        parts = urllib.parse.urlsplit(url)
+    except (dk_net.NetError, ValueError):
+        return False
+    if parts.query or parts.fragment:
+        return False
+    rel_path = url[len(prefix):]
+    low_rel = rel_path.lower()
+    if not rel_path or "\\" in rel_path or "%2e" in low_rel or "%2f" in low_rel or "%5c" in low_rel:
+        return False
+    if any(seg in ("", ".", "..") for seg in rel_path.split("/")):
+        return False
+    return True
+
+
 def _write(path, text):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.replace(tmp, path)
+    dk_fs.write_atomic(path, text.encode("utf-8"), 0o644)
 
 
 def _api(url, cancelled=None):
     try:
         return json.loads(dk_net.get(url, 4 << 20, hosts=API_HOSTS, headers=API_HEADERS, deadline=15,
                                      cancel=cancelled))
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise RuntimeError(ds4_i18n.tr("GitHub 返回了无效的 JSON 数据。", "GitHub returned invalid JSON data.")) from e
 
 
@@ -171,7 +202,10 @@ def current(data):
     except OSError:
         pass
     build = _read(os.path.join(_opti_root(data), "latest.txt")) or OPTISCALER["name"]
-    if "/" not in build and os.path.isfile(os.path.join(_opti_root(data), build, "OptiScaler.dll")):
+    if not _safe_build_name(build):
+        return ""
+    dll = os.path.join(_opti_root(data), build, "OptiScaler.dll")
+    if os.path.isfile(dll) and not os.path.islink(dll):
         return build
     return ""
 
@@ -184,15 +218,25 @@ def fsr4_paths(data):
     return [os.path.join(data, "fsr4", name) for name in FSR4_FILES]
 
 
+def _fsr4_verified(path, spec):
+    """True only when path is a regular non-symlink file matching exact size and pinned SHA-256."""
+    if not path or os.path.islink(path):
+        return False
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size != spec["size"]:
+            return False
+        return dk_fs.sha256_file(path) == spec["sha256"]
+    except OSError:
+        return False
+
+
 def ready(data):
-    """True when OptiScaler is unpacked and both AMD files are there at their exact sizes."""
+    """True when OptiScaler is unpacked and both AMD files are present with exact verified sizes and SHA-256."""
     if not current(data):
         return False
     for path, name in zip(fsr4_paths(data), FSR4_FILES):
-        try:
-            if os.path.getsize(path) != FSR4_FILES[name]["size"]:
-                return False
-        except OSError:
+        if not _fsr4_verified(path, FSR4_FILES[name]):
             return False
     return True
 
@@ -207,18 +251,22 @@ def newest_nightly(releases):
         for a in release.get("assets") or []:
             if not isinstance(a, dict):
                 continue
-            name, url, size = str(a.get("name", "")), str(a.get("browser_download_url", "")), a.get("size")
+            raw_name, raw_url, size = a.get("name"), a.get("browser_download_url"), a.get("size")
+            name = raw_name if isinstance(raw_name, str) else ""
+            url = raw_url if isinstance(raw_url, str) else ""
             low = name.lower()
-            if not (low.startswith("optiscaler") and low.endswith(".7z")) or "debug" in low or "/" in name:
+            if (not (low.startswith("optiscaler") and low.endswith(".7z")) or "debug" in low
+                    or not _safe_build_name(name) or not _safe_build_name(name[:-3])):
                 continue
-            if a.get("state", "uploaded") != "uploaded" or not url.startswith(OPTI_DOWNLOADS):
+            if a.get("state", "uploaded") != "uploaded" or not _safe_download_url(url, OPTI_DOWNLOADS):
                 continue
-            if not isinstance(size, int) or not 0 < size <= MAX_ARCHIVE:
+            if type(size) is not int or not 0 < size <= MAX_ARCHIVE:
                 continue
             digest = _digest(a)
             if not digest:
                 continue
-            created = str(a.get("created_at", ""))
+            raw_created = a.get("created_at")
+            created = raw_created if isinstance(raw_created, str) else ""
             if best is None or created > best["created"]:
                 best = {"name": name[:-3], "url": url, "size": size, "sha256": digest, "created": created}
     return best
@@ -226,17 +274,91 @@ def newest_nightly(releases):
 
 def has_lite_settings(package):
     """The unpacked build's OptiScaler.ini still has the settings that force FSR 4's Lite model."""
+    ini = os.path.join(package, "OptiScaler.ini")
+    if os.path.islink(ini):
+        return False
     try:
-        with open(os.path.join(package, "OptiScaler.ini"), encoding="utf-8-sig", errors="replace") as f:
+        with open(ini, encoding="utf-8-sig", errors="replace") as f:
             text = f.read()
     except OSError:
         return False
     return all(re.search(rf"^\s*{k}\s*=", text, re.I | re.M) for k in LITE_KEYS)
 
 
+def _validate_extracted_tree(root, max_bytes=MAX_OPTI_EXPANDED, max_members=MAX_OPTI_MEMBERS):
+    """Verify an unpacked archive directory contains only regular files and subdirectories (no symlinks, hardlinks,
+    special files, traversal names, or zip/7z-bomb expansion)."""
+    root_real = os.path.realpath(root)
+    members = 0
+    total = 0
+    stack = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError as e:
+            raise RuntimeError(ds4_i18n.tr(
+                f"无法校验解压后的 OptiScaler 目录（{dk_fs.shown(e)}）。",
+                f"Could not inspect unpacked OptiScaler folder ({dk_fs.shown(e)}).",
+            )) from e
+        for entry in entries:
+            members += 1
+            if members > max_members:
+                raise RuntimeError(ds4_i18n.tr(
+                    "OptiScaler 压缩包内文件数量超过安全上限。",
+                    "OptiScaler archive exceeds the maximum allowed entry count.",
+                ))
+            if not _safe_build_name(entry.name):
+                raise RuntimeError(ds4_i18n.tr(
+                    "OptiScaler 压缩包包含非法文件名，已拒绝使用。",
+                    "OptiScaler archive contains an unsafe filename.",
+                ))
+            full = entry.path
+            try:
+                st = os.lstat(full)
+            except OSError as e:
+                raise RuntimeError(ds4_i18n.tr(
+                    f"无法检查解压文件（{dk_fs.shown(e)}）。",
+                    f"Could not inspect extracted file ({dk_fs.shown(e)}).",
+                )) from e
+            if stat.S_ISLNK(st.st_mode):
+                raise RuntimeError(ds4_i18n.tr(
+                    "OptiScaler 压缩包包含符号链接，已拒绝使用。",
+                    "OptiScaler archive contains a symbolic link and was rejected.",
+                ))
+            if stat.S_ISDIR(st.st_mode):
+                stack.append(full)
+            elif stat.S_ISREG(st.st_mode):
+                if os.name == "posix" and st.st_nlink > 1:
+                    raise RuntimeError(ds4_i18n.tr(
+                        "OptiScaler 压缩包包含硬链接，已拒绝使用。",
+                        "OptiScaler archive contains a hard link and was rejected.",
+                    ))
+                total += st.st_size
+                if total > max_bytes:
+                    raise RuntimeError(ds4_i18n.tr(
+                        "OptiScaler 解压后体积超过安全上限。",
+                        "OptiScaler archive expands beyond the safety limit.",
+                    ))
+            else:
+                raise RuntimeError(ds4_i18n.tr(
+                    "OptiScaler 压缩包包含特殊设备文件，已拒绝使用。",
+                    "OptiScaler archive contains a special file and was rejected.",
+                ))
+            real = os.path.realpath(full)
+            if real != root_real and not real.startswith(root_real + os.sep):
+                raise RuntimeError(ds4_i18n.tr(
+                    "OptiScaler 压缩包包含越界路径，已拒绝使用。",
+                    "OptiScaler archive escapes its extraction directory.",
+                ))
+
+
 def _unpack_optiscaler(data, sevenzip, spec, progress=None, cancelled=None, base=0):
     """Downloads one OptiScaler build, checks it and makes it the current one. Older builds are removed: set-up games
     keep their own copies."""
+    if not _safe_build_name((spec or {}).get("name")):
+        raise RuntimeError(ds4_i18n.tr("OptiScaler 版本名称无效。", "Invalid OptiScaler build name."))
     sha256 = _require_sha256(spec, "OptiScaler")
     sevenzip = runnable(sevenzip, data)
     root = _opti_root(data)
@@ -249,13 +371,28 @@ def _unpack_optiscaler(data, sevenzip, spec, progress=None, cancelled=None, base
         if os.path.getsize(archive) != spec["size"]:
             raise RuntimeError(ds4_i18n.tr("OptiScaler 下载文件不完整。", "OptiScaler's download is incomplete."))
         out = os.path.join(tmp, "x")
+        os.makedirs(out, exist_ok=True)
         try:
-            r = subprocess.run([sevenzip, "x", "-y", "-bd", f"-o{out}", archive], capture_output=True, timeout=600)
+            r = dk_process.run([sevenzip, "x", "-y", "-bd", f"-o{out}", archive], 600,
+                               capture_output=True, text=False)
         except (OSError, subprocess.TimeoutExpired) as e:
             raise RuntimeError(ds4_i18n.tr(f"无法解压 OptiScaler（{e}）。", f"Couldn't unpack OptiScaler ({e}).")) from e
-        if r.returncode != 0 or not os.path.isfile(os.path.join(out, "OptiScaler.dll")):
-            err_tail = r.stderr.decode("utf-8", "replace")[-200:].strip()
+        if r.returncode != 0:
+            err_tail = (r.stderr or b"").decode("utf-8", "replace")[-200:].strip()
             raise RuntimeError(ds4_i18n.tr(f"无法解压 OptiScaler：{err_tail}", f"Couldn't unpack OptiScaler: {err_tail}"))
+        _validate_extracted_tree(out)
+        dll_path = os.path.join(out, "OptiScaler.dll")
+        if not os.path.isfile(dll_path) or os.path.islink(dll_path):
+            raise RuntimeError(ds4_i18n.tr("无法解压 OptiScaler：缺少 OptiScaler.dll。",
+                                           "Couldn't unpack OptiScaler: missing OptiScaler.dll."))
+        try:
+            with open(dll_path, "rb") as f:
+                if f.read(2) != b"MZ":
+                    raise RuntimeError(ds4_i18n.tr("解压的 OptiScaler.dll 不是有效的 Windows 动态库。",
+                                                   "Extracted OptiScaler.dll is not a valid Windows DLL."))
+        except OSError as e:
+            raise RuntimeError(ds4_i18n.tr(f"无法校验 OptiScaler.dll（{dk_fs.shown(e)}）。",
+                                           f"Could not verify OptiScaler.dll ({dk_fs.shown(e)}).")) from e
         if not has_lite_settings(out):
             lbl = label(spec["name"])
             raise RuntimeError(ds4_i18n.tr(
@@ -263,8 +400,20 @@ def _unpack_optiscaler(data, sevenzip, spec, progress=None, cancelled=None, base
                 f"{lbl} has no setting for FSR 4's Lite model, so it isn't used.",
             ))
         target = os.path.join(root, spec["name"])
-        shutil.rmtree(target, ignore_errors=True)
-        os.replace(out, target)
+        prev_bak = os.path.join(tmp, "prev")
+        moved_prev = False
+        if os.path.lexists(target):
+            os.replace(target, prev_bak)
+            moved_prev = True
+        try:
+            os.replace(out, target)
+        except OSError:
+            if moved_prev and not os.path.lexists(target) and os.path.lexists(prev_bak):
+                try:
+                    os.replace(prev_bak, target)
+                except OSError:
+                    pass
+            raise
     _write(os.path.join(root, "latest.txt"), spec["name"])
     for name in os.listdir(root):  # older builds; another download's temporary folder (tmp...) is left to it
         if name != spec["name"] and not name.startswith("tmp") and os.path.isdir(os.path.join(root, name)):
@@ -289,17 +438,61 @@ def reframework_build(data):
     return tag if tag and os.path.isfile(reframework_path(data)) else ""
 
 
+def _safe_zip_member(info, max_bytes):
+    """True only when a ZipInfo entry is an unencrypted, supported-compression, regular non-symlink file with safe path."""
+    if info.is_dir() or (info.flag_bits & 0x1):
+        return False
+    if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        return False
+    mode = (info.external_attr >> 16) & 0o170000
+    if mode and mode != stat.S_IFREG:
+        return False
+    name = info.filename
+    if (not name or "\\" in name or ":" in name or name.startswith("/")
+            or any(ord(c) < 32 or ord(c) == 127 for c in name)):
+        return False
+    parts = name.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return False
+    return 0 <= info.file_size <= max_bytes
+
+
+def _extract_zip_bounded(z, info, out, max_bytes, label_name):
+    """Stream one verified ZIP member to out while strictly enforcing max_bytes against spoofed headers."""
+    written = 0
+    with z.open(info, "r") as src, open(out, "wb") as dst:
+        while True:
+            chunk = src.read(65536)
+            if not chunk:
+                break
+            written += len(chunk)
+            if written > max_bytes:
+                raise RuntimeError(ds4_i18n.tr(
+                    f"{label_name} 压缩包内文件解压大小超出安全上限。",
+                    f"{label_name} archive member expands beyond the safety limit.",
+                ))
+            dst.write(chunk)
+    return written
+
+
 def _extract_reframework(archive, out):
+    max_dll = 64 << 20
     try:
         with zipfile.ZipFile(archive) as z:
-            found = sorted((i for i in z.infolist() if i.filename.replace("\\", "/").split("/")[-1].lower() ==
-                            "dinput8.dll" and not i.is_dir()), key=lambda i: i.filename.count("/"))
-            if not found or found[0].flag_bits & 1 or found[0].file_size > 64 << 20:
+            found = sorted(
+                (i for i in z.infolist()
+                 if _safe_zip_member(i, max_dll) and i.filename.split("/")[-1].lower() == "dinput8.dll"),
+                key=lambda i: i.filename.count("/"),
+            )
+            if not found:
                 raise RuntimeError(ds4_i18n.tr("REFramework 压缩包中未找到可用的 dinput8.dll。",
                                                "REFramework's archive has no usable dinput8.dll."))
-            with z.open(found[0]) as src, open(out, "wb") as dst:
-                shutil.copyfileobj(src, dst)
-    except zipfile.BadZipFile as e:
+            _extract_zip_bounded(z, found[0], out, max_dll, "REFramework")
+            with open(out, "rb") as f:
+                if f.read(2) != b"MZ":
+                    raise RuntimeError(ds4_i18n.tr("REFramework 压缩包中的 dinput8.dll 不是有效的 Windows 动态库。",
+                                                   "REFramework's dinput8.dll is not a valid Windows DLL."))
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError) as e:
         raise RuntimeError(ds4_i18n.tr(f"无法解压 REFramework（{e}）。", f"Couldn't unpack REFramework ({e}).")) from e
 
 
@@ -392,17 +585,24 @@ def newest_optipatcher(releases):
     for release in releases if isinstance(releases, list) else []:
         if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
             continue
-        tag = str(release.get("tag_name", ""))
-        rel_when = str(release.get("published_at") or "")
+        raw_tag = release.get("tag_name")
+        tag = raw_tag if isinstance(raw_tag, str) else ""
+        if not _safe_build_name(tag):
+            continue
+        raw_rel_when = release.get("published_at")
+        rel_when = raw_rel_when if isinstance(raw_rel_when, str) else ""
         for a in release.get("assets") or []:
             if not isinstance(a, dict):
                 continue
-            name, url, size = str(a.get("name", "")), str(a.get("browser_download_url", "")), a.get("size")
-            if not name.lower().endswith(".asi") or "/" in name or not url.startswith(OP_DOWNLOADS):
+            raw_name, raw_url, size = a.get("name"), a.get("browser_download_url"), a.get("size")
+            name = raw_name if isinstance(raw_name, str) else ""
+            url = raw_url if isinstance(raw_url, str) else ""
+            if not name.lower().endswith(".asi") or not _safe_build_name(name) or not _safe_download_url(url, OP_DOWNLOADS):
                 continue
-            if a.get("state", "uploaded") != "uploaded" or not isinstance(size, int) or not 0 < size <= MAX_ASI:
+            if a.get("state", "uploaded") != "uploaded" or type(size) is not int or not 0 < size <= MAX_ASI:
                 continue
-            when = str(a.get("updated_at") or rel_when)
+            raw_upd = a.get("updated_at")
+            when = (raw_upd if isinstance(raw_upd, str) else "") or rel_when
             digest = _digest(a)
             if not digest:
                 continue
@@ -480,23 +680,30 @@ def newest_unity_bridge(releases):
     for release in releases if isinstance(releases, list) else []:
         if not isinstance(release, dict) or release.get("draft") or release.get("prerelease"):
             continue
-        tag = str(release.get("tag_name", ""))
-        rel_when = str(release.get("published_at") or "")
+        raw_tag = release.get("tag_name")
+        tag = raw_tag if isinstance(raw_tag, str) else ""
+        if not _safe_build_name(tag):
+            continue
+        raw_rel_when = release.get("published_at")
+        rel_when = raw_rel_when if isinstance(raw_rel_when, str) else ""
         for a in release.get("assets") or []:
             if not isinstance(a, dict):
                 continue
-            name, url, size = str(a.get("name", "")), str(a.get("browser_download_url", "")), a.get("size")
+            raw_name, raw_url, size = a.get("name"), a.get("browser_download_url"), a.get("size")
+            name = raw_name if isinstance(raw_name, str) else ""
+            url = raw_url if isinstance(raw_url, str) else ""
             low = name.lower()
-            if not (low.startswith("unityupscalerbridge") and low.endswith(".zip")) or "/" in name:
+            if not (low.startswith("unityupscalerbridge") and low.endswith(".zip")) or not _safe_build_name(name):
                 continue
-            if not url.startswith(UB_DOWNLOADS) or a.get("state", "uploaded") != "uploaded":
+            if not _safe_download_url(url, UB_DOWNLOADS) or a.get("state", "uploaded") != "uploaded":
                 continue
-            if not isinstance(size, int) or not 0 < size <= MAX_ASI:
+            if type(size) is not int or not 0 < size <= MAX_ASI:
                 continue
             digest = _digest(a)
             if not digest:
                 continue
-            when = str(a.get("updated_at") or rel_when)
+            raw_upd = a.get("updated_at")
+            when = (raw_upd if isinstance(raw_upd, str) else "") or rel_when
             if tag and (best is None or when > best["when"]):
                 best = {"tag": tag, "url": url, "size": size, "sha256": digest, "when": when}
             break
@@ -504,37 +711,35 @@ def newest_unity_bridge(releases):
 
 
 def _extract_unity_bridge(archive, asi_out, ini_out):
+    max_ini = 2 << 20
     try:
         with zipfile.ZipFile(archive) as z:
-            asi_hit = None
-            ini_hit = None
+            asi_hits = []
+            ini_hits = []
             for info in z.infolist():
-                if info.is_dir() or info.flag_bits & 1:
-                    continue
-                base = info.filename.replace("\\", "/").split("/")[-1].lower()
-                if base == "unityupscalerbridge.asi" and info.file_size <= MAX_ASI:
-                    asi_hit = info
-                elif base == "unityupscalerbridge.ini" and info.file_size <= 2 << 20:
-                    ini_hit = info
-            if not asi_hit:
+                if _safe_zip_member(info, MAX_ASI) and info.filename.split("/")[-1].lower() == "unityupscalerbridge.asi":
+                    asi_hits.append(info)
+                elif _safe_zip_member(info, max_ini) and info.filename.split("/")[-1].lower() == "unityupscalerbridge.ini":
+                    ini_hits.append(info)
+            asi_hits.sort(key=lambda i: i.filename.count("/"))
+            ini_hits.sort(key=lambda i: i.filename.count("/"))
+            if not asi_hits:
                 raise RuntimeError(ds4_i18n.tr(
                     "UnityUpscalerBridge 压缩包中未找到可用的 .asi 文件。",
                     "UnityUpscalerBridge archive has no usable .asi plugin.",
                 ))
-            with z.open(asi_hit) as src, open(asi_out, "wb") as dst:
-                shutil.copyfileobj(src, dst)
+            _extract_zip_bounded(z, asi_hits[0], asi_out, MAX_ASI, "UnityUpscalerBridge")
             with open(asi_out, "rb") as f:
                 if f.read(2) != b"MZ":
                     raise RuntimeError(ds4_i18n.tr(
                         "下载的 UnityUpscalerBridge 不是有效的 Windows 插件文件。",
                         "Downloaded UnityUpscalerBridge is not a valid Windows plugin.",
                     ))
-            if ini_hit:
-                with z.open(ini_hit) as src, open(ini_out, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
+            if ini_hits:
+                _extract_zip_bounded(z, ini_hits[0], ini_out, max_ini, "UnityUpscalerBridge")
                 return True
             return False
-    except zipfile.BadZipFile as e:
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError) as e:
         raise RuntimeError(ds4_i18n.tr(
             f"无法解压 UnityUpscalerBridge（{e}）。",
             f"Couldn't unpack UnityUpscalerBridge ({e}).",
@@ -650,12 +855,111 @@ def runnable(sevenzip, data):
     return copy
 
 
+def _import_local_fsr4(name, spec, dst, local_dirs):
+    """If an unmodified, exact-size and SHA-256-verified copy of AMD's DLL is already in a local directory (e.g.
+    ~/Downloads), stream it in a single TOCTOU-free pass into a unique temp file, verify size & SHA-256 on the
+    exact bytes copied, and atomically publish into the plugin cache without hitting the network."""
+    want_size = spec["size"]
+    want_sha = _require_sha256(spec, name)
+    dst_dir = os.path.dirname(dst)
+    if os.path.islink(dst_dir) or (os.path.lexists(dst_dir) and not os.path.isdir(dst_dir)):
+        raise dk_fs.UnsafePath(f"refusing symlink or non-directory cache folder {dst_dir}")
+    if os.path.islink(dst):
+        raise dk_fs.UnsafePath(f"refusing to overwrite symlink {dst}")
+    for folder in local_dirs or ():
+        if not folder or os.path.islink(folder) or not os.path.isdir(folder):
+            continue
+        cand = os.path.join(folder, name)
+        if os.path.islink(cand):
+            continue
+        rflags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                  | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+        rfd = None
+        wfd = None
+        rf_obj = None
+        wf_obj = None
+        tmp = os.path.join(dst_dir, f".{name}.ds4-import-{os.getpid()}-{secrets.token_hex(6)}")
+        try:
+            rfd = os.open(cand, rflags)
+            st = os.fstat(rfd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size != want_size:
+                continue
+            wflags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                      | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+            wfd = os.open(tmp, wflags, 0o600)
+            rf_obj = os.fdopen(rfd, "rb")
+            rfd = None  # owned by rf_obj now
+            wf_obj = os.fdopen(wfd, "wb")
+            wfd = None  # owned by wf_obj now
+            h = hashlib.sha256()
+            copied = 0
+            with rf_obj as rf, wf_obj as wf:
+                rf_obj = None
+                wf_obj = None
+                while True:
+                    chunk = rf.read(1 << 20)
+                    if not chunk:
+                        break
+                    copied += len(chunk)
+                    if copied > want_size:
+                        break
+                    h.update(chunk)
+                    wf.write(chunk)
+                if copied != want_size or h.hexdigest() != want_sha:
+                    continue
+                wf.flush()
+                try:
+                    os.fsync(wf.fileno())
+                except OSError:
+                    pass
+            try:
+                os.chmod(tmp, 0o644)
+            except OSError:
+                pass
+            if os.path.islink(dst):
+                raise dk_fs.UnsafePath(f"refusing to overwrite symlink {dst}")
+            os.replace(tmp, dst)
+            return True
+        except dk_fs.UnsafePath:
+            raise
+        except OSError:
+            continue
+        finally:
+            if rf_obj is not None:
+                try:
+                    rf_obj.close()
+                except OSError:
+                    pass
+            if wf_obj is not None:
+                try:
+                    wf_obj.close()
+                except OSError:
+                    pass
+            if rfd is not None:
+                try:
+                    os.close(rfd)
+                except OSError:
+                    pass
+            if wfd is not None:
+                try:
+                    os.close(wfd)
+                except OSError:
+                    pass
+            if os.path.lexists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+    return False
+
+
 def _fetch_fsr4(name, spec, path, cancelled, progress):
     """One of AMD's files from each of MIRRORS in turn. Raises the last source's error when none works."""
+    sha256 = _require_sha256(spec, name)
     sources = [(base + name, hosts, redirects) for base, hosts, redirects in MIRRORS]
     for i, (url, hosts, redirects) in enumerate(sources):
         try:
-            dk_net.download(url, path, spec["size"], spec["sha256"], hosts=hosts, redirects=redirects,
+            dk_net.download(url, path, spec["size"], sha256, hosts=hosts, redirects=redirects,
                             deadline=1800, cancel=cancelled, progress=progress)
             return
         except dk_net.NetError:
@@ -663,10 +967,10 @@ def _fetch_fsr4(name, spec, path, cancelled, progress):
                 raise
 
 
-def fetch(data, sevenzip, progress=None, cancelled=None):
-    """Downloads and checks everything not there yet: AMD's files, then OptiScaler's newest nightly (the fallback
-    build when GitHub's API can't be reached). progress(done, total) along the way. Raises dk_net.NetError, OSError
-    or RuntimeError (unpacking) with a message fit for the panel."""
+def fetch(data, sevenzip, progress=None, cancelled=None, local_dirs=None):
+    """Downloads and checks everything not there yet: AMD's files (importing verified local copies from local_dirs
+    first when available), then OptiScaler's newest nightly (the fallback build when GitHub's API can't be reached).
+    progress(done, total) along the way. Raises dk_net.NetError, OSError or RuntimeError (unpacking)."""
     os.makedirs(os.path.join(data, "fsr4"), exist_ok=True)
     done = 0
 
@@ -675,9 +979,12 @@ def fetch(data, sevenzip, progress=None, cancelled=None):
 
     for path, name in zip(fsr4_paths(data), FSR4_FILES):
         spec = FSR4_FILES[name]
-        if not (os.path.isfile(path) and os.path.getsize(path) == spec["size"]):
-            _fetch_fsr4(name, spec, path, cancelled, step(done))
+        if not _fsr4_verified(path, spec):
+            if not _import_local_fsr4(name, spec, path, local_dirs):
+                _fetch_fsr4(name, spec, path, cancelled, step(done))
         done += spec["size"]
+        if progress:
+            progress(done, TOTAL)
     if not current(data):
         try:
             spec = newest_nightly(_api(OPTI_API, cancelled))
@@ -690,7 +997,7 @@ def fetch(data, sevenzip, progress=None, cancelled=None):
             spec = OPTISCALER
         try:
             _unpack_optiscaler(data, sevenzip, spec, progress, cancelled, base=done)
-        except RuntimeError:
+        except (dk_net.NetError, RuntimeError):
             if spec is OPTISCALER or (cancelled and cancelled()):
                 raise
             _unpack_optiscaler(data, sevenzip, OPTISCALER, progress, cancelled, base=done)
@@ -842,12 +1149,10 @@ def _fetch_compat_fallback(cancelled=None):
     try:
         decoded = base64.b64decode(obj["content"]).decode("utf-8")
         data = json.loads(decoded)
-    except (ValueError, TypeError) as e:
+    except (ValueError, TypeError, RecursionError) as e:
         raise RuntimeError(ds4_i18n.tr("备选兼容库 compat.json 解码失败。",
                                        "Fallback compat.json payload could not be decoded.")) from e
-    if (not isinstance(data, dict) or not isinstance(data.get("games"), list)
-            or len(data["games"]) < ds4_compat.MIN_GAMES
-            or int(data.get("schema", 1) or 1) < ds4_compat.SCHEMA_VERSION):
+    if not ds4_compat.validate_compat_data(data) or ds4_compat.compat_schema(data) < ds4_compat.SCHEMA_VERSION:
         raise RuntimeError(ds4_i18n.tr("备选兼容库 compat.json 结构校验失败。",
                                        "Fallback compat.json failed schema validation."))
     return data
@@ -855,7 +1160,7 @@ def _fetch_compat_fallback(cancelled=None):
 
 def manual_update_compat(data, bundled_compat_path, cancelled=None):
     """Manually fetch OptiScaler's Compatibility-List.md from GitHub Wiki (falling back to api.github.com mirror
-    when raw.githubusercontent.com is blocked/unreachable), parse into schema v2 compat.json, and persist to
+    when raw.githubusercontent.com is blocked/unreachable), parse into schema v3 compat.json, and persist to
     data/compat.json only when the parsed game/rule list actually changed.
     Returns {updated, count, date, rules_count, added, path, source, freed_bytes, cleaned}."""
     os.makedirs(data, exist_ok=True)
@@ -885,16 +1190,16 @@ def manual_update_compat(data, bundled_compat_path, cancelled=None):
     cur_path = ds4_compat.pick_best_compat_path(bundled_compat_path, data)
     cur_data = ds4_compat.load_compat_file(cur_path)
     cur_hash = ds4_compat.canonical_compat_sha256(cur_data) if cur_data else ""
-    cur_schema = int((cur_data or {}).get("schema", 1) or 1)
-    old_names = {g[0] for g in (cur_data or {}).get("games", []) if isinstance(g, list) and g}
-    new_names = {g[0] for g in new_data["games"]}
-    rules_count = sum(1 for g in new_data["games"] if len(g) >= 5 and g[4])
+    cur_schema = ds4_compat.compat_schema(cur_data)
+    old_names = {g[0] for g in (cur_data or {}).get("games", []) if isinstance(g, list) and g and isinstance(g[0], str)}
+    new_names = {g[0] for g in new_data["games"] if isinstance(g, list) and g and isinstance(g[0], str)}
+    rules_count = sum(1 for g in new_data["games"] if isinstance(g, list) and len(g) >= 5 and isinstance(g[4], dict) and g[4])
     bridges_count = len(new_data.get("bridges", []) if isinstance(new_data.get("bridges"), list) else [])
 
     user_path = os.path.join(data, "compat.json")
     updated = False
     active_path = cur_path
-    date_out = str((cur_data or {}).get("date") or new_data["date"])
+    date_out = str((cur_data or {}).get("date") or new_data.get("date") or "")
     added = 0
     if new_hash != cur_hash or cur_schema < ds4_compat.SCHEMA_VERSION:
         payload = json.dumps(new_data, ensure_ascii=False, separators=(",", ":")) + "\n"

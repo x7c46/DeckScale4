@@ -34,7 +34,8 @@ def ensure_reframework():
     target = os.path.join(BUILD_DIR, "assets", "REFramework.zip")
     spec = ds4_assets.REFRAMEWORK
     if os.path.isfile(target) and os.path.getsize(target) == spec["size"]:
-        h = hashlib.sha256(open(target, "rb").read()).hexdigest()
+        with open(target, "rb") as f:
+            h = hashlib.sha256(f.read()).hexdigest()
         if h == spec["sha256"]:
             return
     os.makedirs(os.path.dirname(target), exist_ok=True)
@@ -59,14 +60,18 @@ def normalize_tree():
         for fn in files:
             if fn.endswith((".py", ".json", ".js", ".ts", ".tsx", ".mjs", ".md", ".txt")) or fn in ("LICENSE", "NOTICE"):
                 p = os.path.join(dp, fn)
-                raw = open(p, "rb").read()
+                with open(p, "rb") as f:
+                    raw = f.read()
                 if b"\r\n" in raw:
-                    open(p, "wb").write(raw.replace(b"\r\n", b"\n"))
+                    with open(p, "wb") as f:
+                        f.write(raw.replace(b"\r\n", b"\n"))
 
 
 def package_variant(variant, out_dir):
-    plugin_meta = json.load(open(os.path.join(BUILD_DIR, "plugin.json"), encoding="utf-8"))
-    pkg = json.load(open(os.path.join(BUILD_DIR, "package.json"), encoding="utf-8"))
+    with open(os.path.join(BUILD_DIR, "plugin.json"), encoding="utf-8") as f:
+        plugin_meta = json.load(f)
+    with open(os.path.join(BUILD_DIR, "package.json"), encoding="utf-8") as f:
+        pkg = json.load(f)
     assert plugin_meta["version"] == pkg["version"], (
         f"Version mismatch: plugin.json={plugin_meta['version']} vs package.json={pkg['version']}"
     )
@@ -116,7 +121,8 @@ def package_variant(variant, out_dir):
                 zf.writestr(zi, payload)
                 count += 1
 
-    sha = hashlib.sha256(open(out_zip, "rb").read()).hexdigest()
+    with open(out_zip, "rb") as f:
+        sha = hashlib.sha256(f.read()).hexdigest()
     print(f"\n=== Packaged [{variant.upper()}] {out_zip} ===")
     print(f"Files: {count}, Size: {os.path.getsize(out_zip):,} bytes, SHA-256: {sha}")
     with zipfile.ZipFile(out_zip) as zf:

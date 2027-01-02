@@ -119,6 +119,17 @@ export const CSS = `
 .ds4-root .ds4-primary.next { margin-top: 6px !important; }
 .ds4-btn-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-top: 8px; }
 .ds4-root .ds4-btn-sm { min-height: 32px !important; padding: 6px 8px !important; font-size: 12.5px !important; }
+.ds4-arg-hint { font-size: 11.5px; font-weight: 400; color: var(--soft); line-height: 1.4; margin: 0 0 6px; }
+.ds4-arg-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; margin-bottom: 8px; }
+.ds4-root .ds4-arg-btn { width: 100% !important; min-width: 0 !important; min-height: 29px !important; height: 29px !important;
+  padding: 0 4px !important; border-radius: 6px !important; font-family: var(--font) !important;
+  font-size: 11.5px !important; font-weight: 500 !important; line-height: 1 !important; white-space: nowrap !important;
+  background: var(--btn-quiet) !important; color: var(--text) !important;
+  border: 1px solid var(--line) !important; box-shadow: 0 1px 2px rgba(0,0,0,.20) !important; }
+.ds4-root .ds4-arg-btn.active { background: var(--accent) !important; color: #fff !important;
+  border-color: rgba(255,255,255,.16) !important; }
+.ds4-root .ds4-arg-btn:hover, .ds4-root .ds4-arg-btn.gpfocus, .ds4-root .ds4-arg-btn:focus {
+  background: #eef2f7 !important; color: #0f151d !important; border-color: #eef2f7 !important; box-shadow: none !important; }
 
 .ds4-gamerow { display: inline-flex; align-items: center; gap: 7px; min-width: 0; font-family: var(--font); font-weight: 500; font-size: 13.5px; }
 .ds4-root .ds4-status { display: flex; align-items: center; gap: 6px; margin: 0 16px 6px; padding: 0;

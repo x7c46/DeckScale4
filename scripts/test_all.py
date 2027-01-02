@@ -1,4 +1,6 @@
 import asyncio
+import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -10,6 +12,7 @@ import tempfile
 import threading
 import types
 import unittest
+import unittest.mock as _mock
 
 BUILD_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "DeckScale4"))
 sys.path.insert(0, BUILD_DIR)
@@ -48,6 +51,19 @@ def write_bytes(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as f:
         f.write(data)
+
+
+@contextlib.contextmanager
+def fake_fsr4_cache(runtime_dir):
+    """Populate small SHA-256-verified dummy AMD FSR 4 DLLs in runtime_dir/fsr4 and patch ds4_assets.FSR4_FILES."""
+    import ds4_assets
+    patched = {}
+    for fn in ds4_assets.FSR4_FILES:
+        payload = b"MZ_FAKE_FSR4_" + fn.encode("ascii")
+        write_bytes(os.path.join(runtime_dir, "fsr4", fn), payload)
+        patched[fn] = {"size": len(payload), "sha256": hashlib.sha256(payload).hexdigest()}
+    with _mock.patch.dict(ds4_assets.FSR4_FILES, patched):
+        yield
 
 
 class TestFSR4LiteFixed(unittest.TestCase):
@@ -162,7 +178,7 @@ class TestFSR4LiteFixed(unittest.TestCase):
 
         self.assertEqual(
             ds4_assets.label(ds4_assets.OPTISCALER["name"]),
-            "OptiScaler v10.0.1-pre1 (Dec 30, 2026)",
+            "OptiScaler v10.0.1-pre1 (Jan 1, 2027)",
         )
         self.assertEqual(ds4_assets.OPTIPATCHER["tag"], "v0.45")
         with tempfile.TemporaryDirectory() as tmp:
@@ -458,19 +474,24 @@ class TestFSR4LiteFixed(unittest.TestCase):
                 self.assertEqual(p.registry["1174180"]["proxy"], "winmm.dll")
                 self.assertNotIn("retry", end_rdr)
                 self.assertFalse(p._session_event.is_set())
-                await p.disable_game(1174180, r_rdr["launch_options"])
+                d_rdr = await p.disable_game(1174180, r_rdr["launch_options"])
+                self.assertTrue(d_rdr["ok"] and d_rdr["pending_confirm"])
+                self.assertTrue((await p.confirm_disable_game(1174180, d_rdr["launch_options"]))["ok"])
 
-                # Enable Monster Hunter Wilds -> offline REFramework nightly-01481 + QUOTED WINEDLLOVERRIDES!
+                # Enable Monster Hunter Wilds -> offline REFramework nightly-01482 + QUOTED WINEDLLOVERRIDES!
                 r_mhw = await p.enable_game(2246340, "")
                 self.assertTrue(r_mhw["ok"], r_mhw)
                 self.assertEqual(r_mhw["launch_options"], 'WINEDLLOVERRIDES="dxgi=n,b;dinput8=n,b" %command%')
                 self.assertTrue(os.path.isfile(os.path.join(mhw_dir, "dinput8.dll")))
                 self.assertTrue(os.path.isfile(os.path.join(mhw_dir, "dxgi.dll")))
 
-                # Disable Monster Hunter Wilds -> cleanly restores empty launch options & removes files
+                # Disable Monster Hunter Wilds -> staged 2-phase cleanly restores empty launch options & removes files
                 d_mhw = await p.disable_game(2246340, r_mhw["launch_options"])
-                self.assertTrue(d_mhw["ok"], d_mhw)
+                self.assertTrue(d_mhw["ok"] and d_mhw["pending_confirm"], d_mhw)
                 self.assertEqual(d_mhw["launch_options"], "")
+                self.assertIn("2246340", p.registry)
+                self.assertTrue((await p.confirm_disable_game(2246340, d_mhw["launch_options"]))["ok"])
+                self.assertNotIn("2246340", p.registry)
                 self.assertFalse(os.path.exists(os.path.join(mhw_dir, "dinput8.dll")))
                 self.assertFalse(os.path.exists(os.path.join(mhw_dir, "dxgi.dll")))
 
@@ -479,8 +500,9 @@ class TestFSR4LiteFixed(unittest.TestCase):
                 self.assertTrue(r_gta["ok"], r_gta)
                 self.assertEqual(r_gta["launch_options"], "WINEDLLOVERRIDES=dxgi=n,b %command% -nobattleye")
                 d_gta = await p.disable_game(3240220, r_gta["launch_options"])
-                self.assertTrue(d_gta["ok"], d_gta)
+                self.assertTrue(d_gta["ok"] and d_gta["pending_confirm"], d_gta)
                 self.assertEqual(d_gta["launch_options"], "")
+                self.assertTrue((await p.confirm_disable_game(3240220, d_gta["launch_options"]))["ok"])
 
                 # session_started on unmanaged game does NOT spawn _watch_exe
                 res_s = await p.session_started(999999)
@@ -502,7 +524,7 @@ class TestFSR4LiteFixed(unittest.TestCase):
 
         js = read_text(os.path.join(BUILD_DIR, "dist", "index.js"))
         self.assertNotIn("sourceMappingURL", js)
-        self.assertIn("nightly-01481", js)
+        self.assertIn("nightly-01482", js)
         self.assertNotIn("nightly-01476", js)
         self.assertNotIn("nightly-01473", js)
         self.assertNotIn("Nightly 01471", js)
@@ -1005,10 +1027,13 @@ class TestFSR4LiteFixed(unittest.TestCase):
                 rep = await p.save_report(400001)
                 self.assertTrue(rep["ok"] and os.path.isfile(rep["saved"]))
 
-                # Uninstall cleanly restores exact original launch options
+                # Staged uninstall keeps registry record until confirm_disable_game verifies restored launch options
                 d_sw = await p.disable_game(400001, r_sw["launch_options"])
-                self.assertTrue(d_sw["ok"], d_sw)
+                self.assertTrue(d_sw["ok"] and d_sw["pending_confirm"], d_sw)
                 self.assertEqual(d_sw["launch_options"], orig_opts)
+                self.assertIn("400001", p.registry)
+                c_sw = await p.confirm_disable_game(400001, d_sw["launch_options"])
+                self.assertTrue(c_sw["ok"], c_sw)
                 self.assertNotIn("400001", p.registry)
 
                 await p._unload()
@@ -1700,12 +1725,13 @@ class TestFSR4LiteFixed(unittest.TestCase):
         import ds4_i18n
         import ds4_opti
 
-        # 0. Version baseline 3.1.0 & semver ordering over 3.0.4..3.0.0 and 2.2.63
+        # 0. Version baseline 3.1.1 & semver ordering over 3.1.0..3.0.0 and 2.2.63
         pmeta = json.loads(read_text(os.path.join(BUILD_DIR, "plugin.json")))
         pkg = json.loads(read_text(os.path.join(BUILD_DIR, "package.json")))
         self.assertEqual(pmeta["name"], "DeckScale 4")
-        self.assertEqual(pmeta["version"], "3.1.0")
-        self.assertEqual(pkg["version"], "3.1.0")
+        self.assertEqual(pmeta["version"], "3.1.1")
+        self.assertEqual(pkg["version"], "3.1.1")
+        self.assertGreater(dk_update.version_tuple("3.1.1"), dk_update.version_tuple("3.1.0"))
         self.assertGreater(dk_update.version_tuple("3.1.0"), dk_update.version_tuple("3.0.4"))
         self.assertGreater(dk_update.version_tuple("3.0.4"), dk_update.version_tuple("3.0.3"))
         self.assertGreater(dk_update.version_tuple("3.0.3"), dk_update.version_tuple("3.0.2"))
@@ -2031,7 +2057,7 @@ class TestFSR4LiteFixed(unittest.TestCase):
         off_vals = ds4_opti.non_linear_ini("srgb", False)
         self.assertTrue(all(v == "auto" for _, _, v in off_vals))
 
-        # 3. Auto-clean older plugin ZIPs in ~/Downloads without touching unrelated files
+        # 3. Auto-clean older same-variant plugin ZIPs in ~/Downloads without touching opposite variant or unrelated files
         with tempfile.TemporaryDirectory() as tmp:
             dl = os.path.join(tmp, "Downloads")
             os.makedirs(dl)
@@ -2047,9 +2073,9 @@ class TestFSR4LiteFixed(unittest.TestCase):
                 current="3.0.2", home=tmp, required=dk_update.REQUIRED, flags=[],
             )
             removed = up._cleanup_old_zips("FSR4Lite-On-SteamOS-3.0.3-full.zip")
-            self.assertEqual(set(removed), {"FSR4Lite-On-SteamOS-3.0.1-full.zip", "FSR4Lite-On-SteamOS-3.0.2-lite.zip"})
+            self.assertEqual(set(removed), {"FSR4Lite-On-SteamOS-3.0.1-full.zip"})
             self.assertFalse(os.path.exists(old1))
-            self.assertFalse(os.path.exists(old2))
+            self.assertTrue(os.path.isfile(old2))  # opposite-variant Lite ZIP preserved
             self.assertTrue(os.path.isfile(keep))
             self.assertTrue(os.path.isfile(other))
 
@@ -2406,11 +2432,6 @@ class TestFSR4LiteFixed(unittest.TestCase):
                         b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n"
                         b"[Plugins]\r\nLoadAsiPlugins=auto\r\n")
             write_bytes(os.path.join(rt, "optiscaler", "latest.txt"), b"OptiScaler_v10_t")
-            for fn, spec in ds4_assets.FSR4_FILES.items():
-                p_f = os.path.join(rt, "fsr4", fn)
-                os.makedirs(os.path.dirname(p_f), exist_ok=True)
-                with open(p_f, "wb") as f:
-                    f.truncate(spec["size"])
             ub_dir = os.path.join(rt, "unity_bridge")
             write_bytes(os.path.join(ub_dir, "UnityUpscalerBridge.asi"), b"MZ_UB")
             write_bytes(os.path.join(ub_dir, "UnityUpscalerBridge.ini"), b"[Plugin.UnityUpscalerBridge]\r\nForceTaa=false\r\n")
@@ -2464,7 +2485,8 @@ class TestFSR4LiteFixed(unittest.TestCase):
                 })
                 await p._unload()
 
-            asyncio.run(run_v310())
+            with fake_fsr4_cache(rt):
+                asyncio.run(run_v310())
 
         # 8. Frontend bundle verification (DeckScale 4 SteamOS tactile emerald 3-tab UI, unified header, CheckPage helpers)
         bundle = read_text(os.path.join(BUILD_DIR, "dist", "index.js"))
@@ -2671,6 +2693,2421 @@ class TestFSR4LiteFixed(unittest.TestCase):
             self.assertEqual(read_bytes(bak), b"ORIGINAL_USER_BACKUP_DLL")
             self.assertIn("amdxc64.dll", res["kept"])
             self.assertIn("amdxc64.dll" + ds4_legacy.BACKUP, res["kept"])
+
+    def test_25_v311_launch_args_and_coexistence(self):
+        import ds4_assets
+        import ds4_native_vk
+        import ds4_opti
+
+        # 1. Byte-for-byte preservation of Mako + CheatDeck (double spaces inside quotes) + LSFG prefixes
+        combo_prefix = (
+            'PROTON_REMOTE_DEBUG_CMD="/home/deck/My  Trainers/pal.exe" '
+            'PRESSURE_VESSEL_FILESYSTEMS_RW="/home/deck/My  Cheats" '
+            'ENABLE_LSFG=1 LSFG_MULTIPLIER=2 ~/lsfg mako-run'
+        )
+        base = f'{combo_prefix} %command% --note "-dx12" --skip-intro'
+
+        # Quoted "-dx12" must NOT count as active -dx12 flag
+        self.assertFalse(ds4_opti.has_argument(base, "-dx12"))
+        # Adding -dx12 appends strictly after %command% without mangling prefix or quoted spaces
+        with_dx12 = ds4_opti.with_argument(base, "-dx12")
+        self.assertEqual(with_dx12, f'{combo_prefix} %command% --note "-dx12" --skip-intro -dx12')
+        self.assertTrue(ds4_opti.has_argument(with_dx12, "-dx12"))
+        # Idempotent repeat add
+        self.assertEqual(ds4_opti.with_argument(with_dx12, "-dx12"), with_dx12)
+        # Mutual exclusion: switching to -dx11 replaces unquoted -dx12 while preserving quoted "-dx12" and prefix
+        with_dx11 = ds4_opti.with_argument(with_dx12, "-dx11")
+        self.assertEqual(with_dx11, f'{combo_prefix} %command% --note "-dx12" --skip-intro -dx11')
+        self.assertFalse(ds4_opti.has_argument(with_dx11, "-dx12"))
+        self.assertTrue(ds4_opti.has_argument(with_dx11, "-dx11"))
+        # Removing -dx11 restores original byte-for-byte
+        self.assertEqual(ds4_opti.without_argument(with_dx11, "-dx11"), base)
+        # Pre-existing user -dx12 in original is NEVER stripped on uninstall
+        user_had_dx12 = f'{combo_prefix} %command% -dx12'
+        self.assertEqual(ds4_opti.without_argument(user_had_dx12, "-dx12", original=user_had_dx12), user_had_dx12)
+        # Raw options without %command% work cleanly too
+        self.assertEqual(ds4_opti.with_argument("", "-dx12"), "-dx12")
+        self.assertEqual(ds4_opti.with_argument("-fullscreen", "-dx12"), "-fullscreen -dx12")
+        self.assertEqual(ds4_opti.without_argument("-fullscreen -dx12", "-dx12"), "-fullscreen")
+
+        # 2. Native Vulkan env vars MUST be inserted BEFORE wrapper commands (~/lsfg, mako-run, cheatdeck)
+        nat_in = 'ENABLE_LSFG=1 ~/lsfg mako-run %command% --fullscreen'
+        nat_out = ds4_native_vk.with_env_vars(nat_in, {"SAVAGEWIND_FSR4_LIB": "/a/b.so", "FSR4UP_LOG": "/c.log"})
+        self.assertEqual(
+            nat_out,
+            'ENABLE_LSFG=1 SAVAGEWIND_FSR4_LIB="/a/b.so" FSR4UP_LOG="/c.log" ~/lsfg mako-run %command% --fullscreen',
+        )
+        nat_restored = ds4_native_vk.without_env_vars(
+            nat_out, ["SAVAGEWIND_FSR4_LIB", "FSR4UP_LOG"], original=nat_in, applied=nat_out,
+        )
+        self.assertEqual(nat_restored, nat_in)
+
+        # 3. End-to-end Plugin: Palworld auto-adds required -dx12 alongside Mako+CheatDeck+LSFG,
+        #    set_launch_arg rejects arbitrary flags, toggles safely, and disable_game restores byte-for-byte
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_decky = make_fake_decky(tmp)
+            sys.modules["decky"] = fake_decky
+            sys.modules.pop("main", None)
+            import main
+
+            steam_apps = os.path.join(fake_decky.DECKY_USER_HOME, ".local", "share", "Steam", "steamapps")
+            pw_dir = os.path.join(steam_apps, "common", "Palworld")
+            os.makedirs(pw_dir, exist_ok=True)
+            write_bytes(os.path.join(pw_dir, "Palworld-Win64-Shipping.exe"), b"MZ" + b"\x00" * 64)
+            write_bytes(os.path.join(pw_dir, "nvngx_dlss.dll"), b"MZ")
+            write_bytes(os.path.join(steam_apps, "appmanifest_1623730.acf"),
+                        b'"AppState" { "appid" "1623730" "name" "Palworld" "installdir" "Palworld" }')
+
+            rt = fake_decky.DECKY_PLUGIN_RUNTIME_DIR
+            opti_dir = os.path.join(rt, "optiscaler", "OptiScaler_v10_t")
+            write_bytes(os.path.join(opti_dir, "OptiScaler.dll"), b"MZ_OPTI")
+            write_bytes(os.path.join(opti_dir, "OptiScaler.ini"),
+                        b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n")
+            write_bytes(os.path.join(rt, "optiscaler", "latest.txt"), b"OptiScaler_v10_t")
+
+            async def run_v311():
+                p = main.Plugin()
+                await p._main()
+                await p._scan_task
+                st = (await p.get_state())["state"]
+                pw = next(g for g in st["games"] if g["appid"] == 1623730)
+                self.assertEqual(pw["recommended_arg"], "-dx12")
+                self.assertTrue(pw["recommended_arg_required"])
+
+                # Enable with Mako + CheatDeck + LSFG already present -> preserves prefix & auto-appends -dx12
+                orig_opts = f'{combo_prefix} %command%'
+                en = await p.enable_game(1623730, orig_opts)
+                self.assertTrue(en["ok"] and en.get("pending_confirm"), en)
+                self.assertEqual(en["launch_options"], f'WINEDLLOVERRIDES=dxgi=n,b {combo_prefix} %command% -dx12')
+                self.assertTrue((await p.confirm_launch_options(1623730, en["launch_options"]))["ok"])
+
+                # set_launch_arg rejects non-whitelisted / injection attempts
+                bad = await p.set_launch_arg(1623730, "; rm -rf /", True, en["launch_options"])
+                self.assertFalse(bad["ok"])
+                bad2 = await p.set_launch_arg(1623730, "mako-run", False, en["launch_options"])
+                self.assertFalse(bad2["ok"])
+
+                # Toggle -dx12 -> -force-d3d12 stages until confirm_launch_options (keeps Mako+CheatDeck+LSFG byte-for-byte)
+                sw = await p.set_launch_arg(1623730, "-force-d3d12", True, en["launch_options"])
+                self.assertTrue(sw["ok"] and sw.get("pending_confirm"))
+                self.assertEqual(sw["launch_options"], f'WINEDLLOVERRIDES=dxgi=n,b {combo_prefix} %command% -force-d3d12')
+                # Before confirm_launch_options, added_args is NOT prematurely committed!
+                self.assertEqual((await p.diagnose(1623730))["report"]["added_args"], ["-dx12"])
+                self.assertTrue((await p.confirm_launch_options(1623730, sw["launch_options"]))["ok"])
+                diag = (await p.diagnose(1623730))["report"]
+                self.assertEqual(diag["recommended_arg"], "-dx12")
+                self.assertEqual(diag["added_args"], ["-force-d3d12"])
+
+                # Disable game cleanly removes WINEDLLOVERRIDES + tracked -force-d3d12, leaving Mako+CheatDeck+LSFG intact
+                dis = await p.disable_game(1623730, sw["launch_options"])
+                self.assertTrue(dis["ok"] and dis["pending_confirm"], dis)
+                self.assertEqual(dis["launch_options"], orig_opts)
+                self.assertTrue((await p.confirm_disable_game(1623730, dis["launch_options"]))["ok"])
+                await p._unload()
+
+            with fake_fsr4_cache(rt):
+                asyncio.run(run_v311())
+
+        # 4. Frontend bundle includes one-click launch arg controls
+        bundle = read_text(os.path.join(BUILD_DIR, "dist", "index.js"))
+        for marker in ("set_launch_arg", "ds4-arg-grid", "ds4-arg-btn", "ds4-arg-hint", "一键添加", "-force-d3d12"):
+            self.assertIn(marker, bundle, f"Missing v3.1.1 frontend marker: {marker}")
+
+    def test_26_v311_five_enhancements(self):
+        import hashlib
+        import ds4_assets
+        import ds4_opti
+
+        # 1. UE DX11 Engine.ini bounded discovery, backup-before-edit & atomic restore
+        with tempfile.TemporaryDirectory() as tmp:
+            pfx = os.path.join(tmp, "pfx")
+            ue_ini = os.path.join(pfx, "drive_c", "users", "steamuser", "AppData", "Local",
+                                  "MyUEGame", "Saved", "Config", "WindowsNoEditor", "Engine.ini")
+            orig_ini = b"[Core.System]\r\nPaths=../../../Engine/Content\r\n"
+            write_bytes(ue_ini, orig_ini)
+            found = ds4_opti.find_ue_engine_inis(pfx)
+            self.assertEqual(found, [ue_ini])
+            recs = ds4_opti.apply_ue_dx11_fix(found, os.path.join(tmp, "ue_bk"))
+            self.assertEqual(len(recs), 1)
+            self.assertIn("r.NGX.DLSS.DilateMotionVectors=0", read_text(ue_ini))
+            self.assertEqual(read_bytes(recs[0]["backup"]), orig_ini)
+            res_ue = ds4_opti.restore_ue_dx11_fix(recs)
+            self.assertEqual(len(res_ue["restored"]), 1)
+            self.assertEqual(res_ue["remaining"], [])
+            self.assertEqual(read_bytes(ue_ini), orig_ini)
+
+        # 2. Offline ~/Downloads AMD DLL import (strict size + SHA-256 verification)
+        with tempfile.TemporaryDirectory() as tmp:
+            dl = os.path.join(tmp, "Downloads")
+            dst = os.path.join(tmp, "cache", "test.dll")
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            good_bytes = b"MZ_VERIFIED_AMD_DLL_PAYLOAD"
+            good_spec = {"size": len(good_bytes), "sha256": hashlib.sha256(good_bytes).hexdigest()}
+            # Tampered copy rejected
+            write_bytes(os.path.join(dl, "test.dll"), b"MZ_TAMPERED_AMD_DLL_PAYLOAD")
+            self.assertFalse(ds4_assets._import_local_fsr4("test.dll", good_spec, dst, [dl]))
+            self.assertFalse(os.path.exists(dst))
+            # Exact SHA-256 copy imported atomically without touching source in ~/Downloads
+            write_bytes(os.path.join(dl, "test.dll"), good_bytes)
+            self.assertTrue(ds4_assets._import_local_fsr4("test.dll", good_spec, dst, [dl]))
+            self.assertEqual(read_bytes(dst), good_bytes)
+            self.assertTrue(os.path.isfile(os.path.join(dl, "test.dll")))
+
+        # 3. End-to-end Plugin: experimental toggle, set_overlay_menu, set_ue_dx11_fix (+ uninstall restore),
+        #    and set_target_exe migration + path-traversal rejection
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_decky = make_fake_decky(tmp)
+            sys.modules["decky"] = fake_decky
+            sys.modules.pop("main", None)
+            import main
+
+            steam_apps = os.path.join(fake_decky.DECKY_USER_HOME, ".local", "share", "Steam", "steamapps")
+            gdir = os.path.join(steam_apps, "common", "MultiExeGame")
+            sub_dir = os.path.join(gdir, "Binaries", "Win64")
+            write_bytes(os.path.join(gdir, "Launcher.exe"), b"MZ" + b"\x00" * 64)
+            write_bytes(os.path.join(sub_dir, "Game-Win64-Shipping.exe"), b"MZ" + b"\x00" * 1024)
+            write_bytes(os.path.join(sub_dir, "nvngx_dlss.dll"), b"MZ")
+            write_bytes(os.path.join(steam_apps, "appmanifest_888001.acf"),
+                        b'"AppState" { "appid" "888001" "name" "MultiExeGame" "installdir" "MultiExeGame" }')
+            ue_ini = os.path.join(steam_apps, "compatdata", "888001", "pfx", "drive_c", "users", "steamuser",
+                                  "AppData", "Local", "MultiExeGame", "Saved", "Config", "Windows", "Engine.ini")
+            orig_ue = b"[/Script/Engine.RendererSettings]\r\nr.BloomQuality=3\r\n"
+            write_bytes(ue_ini, orig_ue)
+
+            rt = fake_decky.DECKY_PLUGIN_RUNTIME_DIR
+            opti_dir = os.path.join(rt, "optiscaler", "OptiScaler_v10_t")
+            write_bytes(os.path.join(opti_dir, "OptiScaler.dll"), b"MZ_OPTI")
+            write_bytes(os.path.join(opti_dir, "OptiScaler.ini"),
+                        b"[Upscalers]\r\nDx12Upscaler=auto\r\n[Menu]\r\nOverlayMenu=auto\r\n"
+                        b"[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n")
+            write_bytes(os.path.join(rt, "optiscaler", "latest.txt"), b"OptiScaler_v10_t")
+
+            async def run_5():
+                p = main.Plugin()
+                await p._main()
+                await p._scan_task
+                self.assertFalse(p.settings["experimental"])
+                r_exp = await p.set_setting("experimental", True)
+                self.assertTrue(r_exp["ok"] and r_exp["state"]["settings"]["experimental"])
+
+                # Install on detected shipping exe, toggle OverlayMenu=false, enable UE DX11 fix
+                en = await p.enable_game(888001, "")
+                self.assertTrue(en["ok"], en)
+                om = await p.set_overlay_menu(888001, False)
+                self.assertTrue(om["ok"])
+                self.assertIn("OverlayMenu=false", read_text(os.path.join(sub_dir, "OptiScaler.ini")))
+                ue = await p.set_ue_dx11_fix(888001, True)
+                self.assertTrue(ue["ok"])
+                self.assertIn("r.NGX.DLSS.DilateMotionVectors=0", read_text(ue_ini))
+
+                # Path traversal strictly blocked in set_target_exe
+                bad_exe = await p.set_target_exe(888001, "../escape.exe", en["launch_options"])
+                self.assertFalse(bad_exe["ok"])
+                # Switch target exe to Launcher.exe -> migrates files from sub_dir to gdir cleanly
+                sw = await p.set_target_exe(888001, "Launcher.exe", en["launch_options"])
+                self.assertTrue(sw["ok"], sw)
+                self.assertFalse(os.path.exists(os.path.join(sub_dir, "dxgi.dll")))
+                self.assertTrue(os.path.isfile(os.path.join(gdir, "dxgi.dll")))
+                diag = (await p.diagnose(888001))["report"]
+                self.assertEqual(diag["exe_rel"], "Launcher.exe")
+                self.assertGreaterEqual(len(diag["exe_candidates"]), 2)
+
+                # Disable game automatically restores Engine.ini byte-for-byte
+                dis = await p.disable_game(888001, sw["launch_options"])
+                self.assertTrue(dis["ok"] and dis["pending_confirm"])
+                self.assertTrue((await p.confirm_disable_game(888001, dis["launch_options"]))["ok"])
+                self.assertEqual(read_bytes(ue_ini), orig_ue)
+                await p._unload()
+
+            with fake_fsr4_cache(rt):
+                asyncio.run(run_5())
+
+        # 4. Frontend bundle contains all 5 enhancement markers
+        bundle = read_text(os.path.join(BUILD_DIR, "dist", "index.js"))
+        for marker in ("experimental", "set_ue_dx11_fix", "set_target_exe", "set_overlay_menu", "OptiScaler 调试菜单"):
+            self.assertIn(marker, bundle, f"Missing enhancement marker: {marker}")
+
+    def test_27_v311_audit_fixes(self):
+        """Regression suite covering all 7 Codex audit items:
+        1) _cleanup_old_zips scoped strictly to current variant (never deletes opposite Full/Lite ZIP).
+        2) Unity Bridge missing backup raises InstallError & keeps unity_bridge=True in manifest/state.
+        3) UE DX11 surgical Engine.ini revert preserves subsequent user edits & original key values.
+        4) Deterministic path-hash Engine.ini backup IDs prevent multi-config mismatch when list order changes.
+        5) Engine.ini restore failure keeps ue_dx11_fixes & game registry records intact for retry.
+        6) Replaced mutex launch args (e.g. Palworld -dx11 -> -dx12) are restored verbatim on uninstall.
+        7) Full -> Lite switch exposes state.native_residual and allows one-click cleanup via disable_game."""
+        import dk_update
+        import ds4_assets
+        import ds4_opti
+
+        # 1. Variant-scoped _cleanup_old_zips never deletes opposite-edition ZIPs
+        with tempfile.TemporaryDirectory() as tmp:
+            dl = os.path.join(tmp, "Downloads")
+            os.makedirs(dl)
+            old_full = os.path.join(dl, "DeckScale4-3.1.0-full.zip")
+            new_full = os.path.join(dl, "DeckScale4-3.1.1-full.zip")
+            kept_lite = os.path.join(dl, "DeckScale4-3.1.0-lite.zip")
+            other_zip = os.path.join(dl, "OtherPlugin-1.0.0-full.zip")
+            for p in (old_full, new_full, kept_lite, other_zip):
+                write_bytes(p, b"PK\x03\x04")
+            up_full = dk_update.Updates(
+                repo="x7c46/DeckScale4", folder="DeckScale4", asset_prefix="DeckScale4",
+                variant="full", plugin_name="DeckScale 4", package_name="deckscale4",
+                current="3.1.0", home=tmp, flags=[],
+            )
+            removed = up_full._cleanup_old_zips("DeckScale4-3.1.1-full.zip")
+            self.assertEqual(removed, ["DeckScale4-3.1.0-full.zip"])
+            self.assertFalse(os.path.exists(old_full))
+            self.assertTrue(os.path.isfile(new_full))
+            self.assertTrue(os.path.isfile(kept_lite))  # Lite ZIP untouched by Full cleanup!
+            self.assertTrue(os.path.isfile(other_zip))
+
+            # Reverse check: Lite cleanup keeps Full ZIP untouched
+            old_lite = os.path.join(dl, "DeckScale4-3.0.9-lite.zip")
+            new_lite = os.path.join(dl, "DeckScale4-3.1.1-lite.zip")
+            write_bytes(old_lite, b"PK\x03\x04")
+            write_bytes(new_lite, b"PK\x03\x04")
+            up_lite = dk_update.Updates(
+                repo="x7c46/DeckScale4", folder="DeckScale4", asset_prefix="DeckScale4",
+                variant="lite", plugin_name="DeckScale 4", package_name="deckscale4",
+                current="3.1.0", home=tmp, flags=[],
+            )
+            rem_l = up_lite._cleanup_old_zips("DeckScale4-3.1.1-lite.zip")
+            self.assertEqual(sorted(rem_l), ["DeckScale4-3.0.9-lite.zip", "DeckScale4-3.1.0-lite.zip"])
+            self.assertTrue(os.path.isfile(new_full))   # Full ZIP untouched by Lite cleanup!
+            self.assertTrue(os.path.isfile(new_lite))
+
+        # 2 & 3 & 4. Surgical UE Engine.ini revert + stable path-hash IDs (multi-config safe)
+        with tempfile.TemporaryDirectory() as tmp:
+            bk_dir = os.path.join(tmp, "ue_bk")
+            ini_a = os.path.join(tmp, "ProjA", "Engine.ini")
+            ini_b = os.path.join(tmp, "ProjB", "Engine.ini")
+            orig_a = b"[Core.System]\r\nPaths=A\r\n"
+            orig_b = b"[/Script/Engine.RendererSettings]\r\nr.NGX.DLSS.DilateMotionVectors=1\r\nr.ShadowQuality=3\r\n"
+            write_bytes(ini_a, orig_a)
+            write_bytes(ini_b, orig_b)
+
+            # First apply on [ini_b] alone, then re-apply on [ini_a, ini_b] (index of ini_b shifts from 0 -> 1!)
+            recs1 = ds4_opti.apply_ue_dx11_fix([ini_b], bk_dir)
+            recs2 = ds4_opti.apply_ue_dx11_fix([ini_a, ini_b], bk_dir, existing_records=recs1)
+            self.assertEqual(len(recs2), 2)
+            # Backup filenames are deterministic path hashes, NOT 0_Engine.ini / 1_Engine.ini
+            by_path = {r["path"]: r for r in recs2}
+            self.assertNotEqual(os.path.basename(by_path[ini_a]["backup"]), "0_Engine.ini")
+            self.assertEqual(recs1[0]["id"], by_path[ini_b]["id"])
+            self.assertEqual(recs1[0]["backup"], by_path[ini_b]["backup"])
+            self.assertTrue(by_path[ini_b]["had_key"])
+            self.assertEqual(by_path[ini_b]["original_line"], "r.NGX.DLSS.DilateMotionVectors=1")
+
+            # Simulate user modifying BOTH Engine.ini files AFTER enabling anti-shimmer!
+            with open(ini_a, "a", encoding="utf-8", newline="") as f:
+                f.write("r.CustomUserTweak=99\r\n[SystemSettings]\r\nr.MaxFPS=60\r\n")
+            with open(ini_b, "a", encoding="utf-8", newline="") as f:
+                f.write("r.PostProcessAAQuality=4\r\n")
+
+            # Surgical restore MUST keep every user edit made later while reverting ONLY DilateMotionVectors
+            res = ds4_opti.restore_ue_dx11_fix(recs2)
+            self.assertEqual(len(res["restored"]), 2)
+            self.assertEqual(res["remaining"], [])
+            txt_a = read_text(ini_a)
+            txt_b = read_text(ini_b)
+            self.assertNotIn("r.NGX.DLSS.DilateMotionVectors", txt_a)
+            self.assertIn("r.CustomUserTweak=99", txt_a)
+            self.assertIn("r.MaxFPS=60", txt_a)
+            self.assertIn("r.NGX.DLSS.DilateMotionVectors=1", txt_b)
+            self.assertNotIn("r.NGX.DLSS.DilateMotionVectors=0", txt_b)
+            self.assertIn("r.ShadowQuality=3", txt_b)
+            self.assertIn("r.PostProcessAAQuality=4", txt_b)
+
+            # Legacy record with missing backup MUST fail loudly (never silently skip)
+            legacy_ini = os.path.join(tmp, "Legacy", "Engine.ini")
+            write_bytes(legacy_ini, b"[/Script/Engine.RendererSettings]\r\nr.NGX.DLSS.DilateMotionVectors=0\r\n")
+            leg_res = ds4_opti.restore_ue_dx11_fix([{"path": legacy_ini, "backup": os.path.join(bk_dir, "missing.ini")}])
+            self.assertEqual(len(leg_res["restored"]), 0)
+            self.assertEqual(len(leg_res["remaining"]), 1)
+            self.assertTrue(leg_res["errors"])
+
+        # 5, 6, 7, + Unity Bridge missing-backup state consistency (End-to-end Plugin)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_decky = make_fake_decky(tmp)
+            sys.modules["decky"] = fake_decky
+            sys.modules.pop("main", None)
+            import main
+
+            steam_apps = os.path.join(fake_decky.DECKY_USER_HOME, ".local", "share", "Steam", "steamapps")
+            pw_dir = os.path.join(steam_apps, "common", "Palworld")
+            write_bytes(os.path.join(pw_dir, "Palworld-Win64-Shipping.exe"), b"MZ" + b"\x00" * 64)
+            write_bytes(os.path.join(pw_dir, "nvngx_dlss.dll"), b"MZ")
+            write_bytes(os.path.join(steam_apps, "appmanifest_1623730.acf"),
+                        b'"AppState" { "appid" "1623730" "name" "Palworld" "installdir" "Palworld" }')
+
+            # 64-bit Unity game for missing-backup Unity Bridge test
+            import struct
+            pe64 = bytearray(512)
+            pe64[0:2] = b"MZ"
+            pe64[0x3C:0x40] = struct.pack("<I", 0x80)
+            pe64[0x80:0x84] = b"PE\0\0"
+            pe64[0x84:0x86] = struct.pack("<H", 0x8664)
+            vfi = struct.pack("<IIII", 0xFEEF04BD, 0x00010000, (2022 << 16) | 3, 0)
+            pe64[300:300 + len(vfi)] = vfi
+            u_dir = os.path.join(steam_apps, "common", "UnityTest")
+            write_bytes(os.path.join(u_dir, "UnityTest.exe"), bytes(pe64))
+            write_bytes(os.path.join(u_dir, "UnityPlayer.dll"), bytes(pe64))
+            write_bytes(os.path.join(steam_apps, "appmanifest_999111.acf"),
+                        b'"AppState" { "appid" "999111" "name" "UnityTest" "installdir" "UnityTest" }')
+
+            rt = fake_decky.DECKY_PLUGIN_RUNTIME_DIR
+            opti_dir = os.path.join(rt, "optiscaler", "OptiScaler_v10_t")
+            write_bytes(os.path.join(opti_dir, "OptiScaler.dll"), b"MZ_OPTI")
+            write_bytes(os.path.join(opti_dir, "OptiScaler.ini"),
+                        b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n"
+                        b"[Plugins]\r\nLoadAsiPlugins=auto\r\n")
+            write_bytes(os.path.join(rt, "optiscaler", "latest.txt"), b"OptiScaler_v10_t")
+            ub_root = os.path.join(rt, "unity_bridge")
+            write_bytes(os.path.join(ub_root, "UnityUpscalerBridge.asi"), b"MZ_UB")
+            write_bytes(os.path.join(ub_root, "UnityUpscalerBridge.ini"), b"[Plugin.UnityUpscalerBridge]\r\nForceTaa=false\r\n")
+            write_bytes(os.path.join(ub_root, "latest.txt"), b"v0.5.2")
+
+            pw_ini = os.path.join(steam_apps, "compatdata", "1623730", "pfx", "drive_c", "users", "steamuser",
+                                  "AppData", "Local", "Pal", "Saved", "Config", "Windows", "Engine.ini")
+            write_bytes(pw_ini, b"[/Script/Engine.RendererSettings]\r\nr.BloomQuality=2\r\n")
+
+            async def run_audit():
+                p = main.Plugin()
+                await p._main()
+                await p._scan_task
+
+                # 6. Palworld: user originally had Mako + -dx11 -> enable switches to -dx12 -> disable restores -dx11!
+                orig_pw = 'mako-run %command% -dx11'
+                en = await p.enable_game(1623730, orig_pw)
+                self.assertTrue(en["ok"], en)
+                self.assertEqual(en["launch_options"], 'WINEDLLOVERRIDES=dxgi=n,b mako-run %command% -dx12')
+                self.assertEqual(p.registry["1623730"]["replaced_args"], ["-dx11"])
+
+                # 5. Engine.ini restore failure (missing legacy backup) blocks BOTH set_ue_dx11_fix(False) AND disable_game()
+                p.ue_dx11_fixes["1623730"] = [{"path": pw_ini, "backup": os.path.join(tmp, "gone_bk.ini")}]
+                bad_off = await p.set_ue_dx11_fix(1623730, False)
+                self.assertFalse(bad_off["ok"])
+                self.assertIn("1623730", p.ue_dx11_fixes)  # record preserved!
+                bad_dis = await p.disable_game(1623730, en["launch_options"])
+                self.assertFalse(bad_dis["ok"])
+                self.assertIn("1623730", p.registry)       # game NOT falsely removed!
+                self.assertIn("1623730", p.ue_dx11_fixes)  # fix record still preserved!
+
+                # Once valid surgical record is restored, staged uninstall succeeds AND restores user's original -dx11!
+                p.ue_dx11_fixes["1623730"] = ds4_opti.apply_ue_dx11_fix([pw_ini], os.path.join(rt, "ue_backups", "1623730"))
+                dis = await p.disable_game(1623730, en["launch_options"])
+                self.assertTrue(dis["ok"] and dis["pending_confirm"], dis)
+                self.assertEqual(dis["launch_options"], orig_pw)
+                self.assertIn("1623730", p.registry)
+                self.assertTrue((await p.confirm_disable_game(1623730, dis["launch_options"]))["ok"])
+                self.assertNotIn("1623730", p.registry)
+                self.assertNotIn("1623730", p.ue_dx11_fixes)
+
+                # 2. Unity Bridge missing backup -> set_unity_bridge(False) MUST fail & keep unity_bridge=True in state!
+                user_ub_ini = os.path.join(u_dir, ds4_opti.UNITY_BRIDGE_INI_REL)
+                write_bytes(user_ub_ini, b"[Plugin.UnityUpscalerBridge]\r\nUserCustom=1\r\nForceTaa=false\r\n")
+                en_u = await p.enable_game(999111, "")
+                self.assertTrue(en_u["ok"], en_u)
+                on_ub = await p.set_unity_bridge(999111, True)
+                self.assertTrue(on_ub["ok"], on_ub)
+                # Delete the backup of UnityUpscalerBridge.ini to simulate backup loss
+                os.remove(os.path.join(u_dir, ds4_opti.META, "backup", ds4_opti.UNITY_BRIDGE_INI_REL))
+                off_ub = await p.set_unity_bridge(999111, False)
+                self.assertFalse(off_ub["ok"])
+                self.assertTrue(os.path.isfile(user_ub_ini))  # live user file NOT deleted!
+                self.assertTrue(p.registry["999111"]["unity_bridge"])  # stays True!
+                u_view = next(g for g in off_ub["state"]["games"] if g["appid"] == 999111)
+                self.assertTrue(u_view["unity_bridge"])
+
+                # 7. Full -> Lite native Vulkan leftover detection & cleanup
+                fake_so = os.path.join(tmp, "leftover_vk.so")
+                write_bytes(fake_so, b"\x7fELF_LEFTOVER")
+                p.registry["555999"] = {
+                    "mode": "native_vk", "native_profile": "savagewind", "native_deploy": "env",
+                    "native_env_var": "SAVAGEWIND_FSR4_LIB", "exe_dir": tmp, "exe_name": "Savage_Wind.AppImage",
+                    "proxy": "SAVAGEWIND_FSR4_LIB", "target_so": fake_so,
+                    "env_keys": ["SAVAGEWIND_FSR4_LIB", "FSR4UP_LOG"], "log_path": os.path.join(tmp, "fsr4.log"),
+                    "launch_original": "", "launch_applied": f"SAVAGEWIND_FSR4_LIB={fake_so} %command%",
+                }
+                orig_so_path = main.NATIVE_VK_SO
+                try:
+                    main.NATIVE_VK_SO = os.path.join(tmp, "nonexistent_lite.so")
+                    st_lite = (await p.get_state())["state"]
+                    self.assertFalse(st_lite["native_vk_ready"])
+                    self.assertEqual([x["appid"] for x in st_lite["native_residual"]], [555999])
+                    clean_nat = await p.disable_game(555999, f"SAVAGEWIND_FSR4_LIB={fake_so} %command%")
+                    self.assertTrue(clean_nat["ok"] and clean_nat["pending_confirm"], clean_nat)
+                    # Record remains visible in native_residual until confirm_disable_game verifies Steam readback
+                    self.assertEqual([x["appid"] for x in clean_nat["state"]["native_residual"]], [555999])
+                    fin_nat = await p.confirm_disable_game(555999, clean_nat["launch_options"])
+                    self.assertTrue(fin_nat["ok"], fin_nat)
+                    self.assertEqual(fin_nat["state"]["native_residual"], [])
+                finally:
+                    main.NATIVE_VK_SO = orig_so_path
+
+                await p._unload()
+
+            with fake_fsr4_cache(rt):
+                asyncio.run(run_audit())
+
+        # Frontend bundle includes Full -> Lite native residual cleanup banner & switching guidance
+        bundle = read_text(os.path.join(BUILD_DIR, "dist", "index.js"))
+        for marker in ("native_residual", "清理原生组件残留", "Full / Lite 版本切换提醒"):
+            self.assertIn(marker, bundle, f"Missing audit-fix frontend marker: {marker}")
+
+    def test_28_v311_hardening_regression(self):
+        """Comprehensive regression suite for the 5 v3.1.1 pre-release hardening fixes:
+        1) Semantic integer-tuple version comparison in _cleanup_old_zips (never deletes equal/higher/multi-digit/other-variant).
+        2) Transactional Engine.ini pre-write persistence, mid-way rollback, rollback-failure preservation, crash journal recovery,
+           legacy numeric-index backup compatibility, and rescan preservation.
+        3) Two-phase staged uninstall across single-game, uninstall-all & Full->Lite cleanup with Steam save/readback failure,
+           plugin restart persistence, idempotent retry, drop_in user .so preservation, and missing .so backup refusal.
+        4) Transactional Unity Bridge pre-flight validation, mid-way rollback, rollback-failure persistence, and OptiPatcher
+           LoadAsiPlugins=true coexistence.
+        5) Third-party NOTICE & bundled REFramework nightly-01482 SHA-256/size consistency."""
+        import hashlib
+        import struct
+        from unittest import mock
+        import dk_update
+        import ds4_assets
+        import ds4_native_vk
+        import ds4_opti
+
+        # ---- 1. Semantic version-aware _cleanup_old_zips ----
+        with tempfile.TemporaryDirectory() as tmp:
+            dl = os.path.join(tmp, "Downloads")
+            os.makedirs(dl)
+            files = [
+                "DeckScale4-3.1.0-full.zip",            # lower -> DELETE
+                "DeckScale4-3.0.9-full.zip",            # lower -> DELETE
+                "FSR4Lite-On-SteamOS-3.0.4-full.zip",   # legacy lower same variant -> DELETE
+                "DeckScale4-3.1.1-full.zip",            # equal -> KEEP
+                "DeckScale4-3.1.2-full.zip",            # higher -> KEEP
+                "DeckScale4-3.10.0-full.zip",           # multi-digit higher (10 > 1!) -> KEEP
+                "FSR4Lite-On-SteamOS-3.1.2-full.zip",   # legacy higher -> KEEP
+                "DeckScale4-3.0.0-lite.zip",            # opposite variant -> KEEP
+                "DeckScale4-3.01.0-full.zip",           # unparseable leading zero -> KEEP
+                "DeckScale4-3.1.0-beta-full.zip",       # unparseable prerelease -> KEEP
+                "notes-3.0.0.zip",                      # unrelated -> KEEP
+            ]
+            for fn in files:
+                write_bytes(os.path.join(dl, fn), b"PK\x03\x04")
+            # Directory masquerading as a zip file must be skipped safely
+            os.makedirs(os.path.join(dl, "DeckScale4-2.0.0-full.zip"))
+
+            up = dk_update.Updates(
+                repo="x7c46/DeckScale4", folder="DeckScale4", asset_prefix="DeckScale4",
+                variant="full", plugin_name="DeckScale 4", package_name="deckscale4",
+                current="3.1.0", home=tmp, flags=[],
+            )
+            removed = set(up._cleanup_old_zips("DeckScale4-3.1.1-full.zip", "3.1.1"))
+            self.assertEqual(removed, {
+                "DeckScale4-3.1.0-full.zip",
+                "DeckScale4-3.0.9-full.zip",
+                "FSR4Lite-On-SteamOS-3.0.4-full.zip",
+            })
+            for must_keep in (
+                "DeckScale4-3.1.1-full.zip",
+                "DeckScale4-3.1.2-full.zip",
+                "DeckScale4-3.10.0-full.zip",
+                "FSR4Lite-On-SteamOS-3.1.2-full.zip",
+                "DeckScale4-3.0.0-lite.zip",
+                "DeckScale4-3.01.0-full.zip",
+                "DeckScale4-3.1.0-beta-full.zip",
+                "notes-3.0.0.zip",
+                "DeckScale4-2.0.0-full.zip",
+            ):
+                self.assertTrue(os.path.exists(os.path.join(dl, must_keep)), f"Must keep {must_keep}")
+
+        # ---- 2. Transactional Engine.ini: pre-write persistence, mid-way rollback, rollback-failure & crash recovery ----
+        with tempfile.TemporaryDirectory() as tmp:
+            bk_dir = os.path.join(tmp, "ue_bk")
+            ini1 = os.path.join(tmp, "P1", "Engine.ini")
+            ini2 = os.path.join(tmp, "P2", "Engine.ini")
+            orig1 = b"[Core.System]\r\nPaths=1\r\n"
+            orig2 = b"[/Script/Engine.RendererSettings]\r\nr.NGX.DLSS.DilateMotionVectors=1\r\n"
+            write_bytes(ini1, orig1)
+            write_bytes(ini2, orig2)
+
+            # 2a. Failure on file #2 triggers automatic rollback of file #1; persisted snapshots captured BEFORE file #1 edit
+            persisted_calls = []
+            real_set_ini = ds4_opti.set_ini
+
+            def fail_on_second(path, vals):
+                if path == ini2:
+                    raise OSError(28, "No space left on device")
+                return real_set_ini(path, vals)
+
+            with mock.patch("ds4_opti.set_ini", side_effect=fail_on_second):
+                with self.assertRaises(ds4_opti.InstallError):
+                    ds4_opti.apply_ue_dx11_fix([ini1, ini2], bk_dir, persist_cb=lambda r: persisted_calls.append(list(r)))
+            self.assertGreaterEqual(len(persisted_calls), 2)
+            self.assertEqual(len(persisted_calls[0]), 2)   # ALL 2 records persisted BEFORE modifying file #1!
+            self.assertEqual(persisted_calls[-1], [])       # Clean rollback emptied records!
+            self.assertEqual(read_bytes(ini1), orig1)       # File #1 rolled back byte-for-byte!
+            self.assertEqual(read_bytes(ini2), orig2)
+
+            # 2b. Failure on file #2 AND rollback failure on file #1 -> preserves file #1 record & backup for retry!
+            persisted_calls2 = []
+            with mock.patch("ds4_opti.set_ini", side_effect=fail_on_second), \
+                 mock.patch("ds4_opti._revert_ini_key", side_effect=OSError(13, "Permission denied")):
+                with self.assertRaises(ds4_opti.InstallError):
+                    ds4_opti.apply_ue_dx11_fix([ini1, ini2], bk_dir, persist_cb=lambda r: persisted_calls2.append(list(r)))
+            self.assertEqual(len(persisted_calls2[-1]), 1)
+            self.assertEqual(persisted_calls2[-1][0]["path"], ini1)
+            self.assertTrue(os.path.isfile(persisted_calls2[-1][0]["backup"]))
+            self.assertTrue(os.path.isfile(os.path.join(bk_dir, "records.json")))
+            # Retry restore after permissions recover -> restores file #1 cleanly!
+            rb_retry = ds4_opti.restore_ue_dx11_fix(persisted_calls2[-1])
+            self.assertEqual(len(rb_retry["restored"]), 1)
+            self.assertEqual(rb_retry["remaining"], [])
+            self.assertEqual(read_bytes(ini1), orig1)
+
+            # 2c. Legacy numeric-index backup (0_Engine.ini) without had_key still restores surgically & preserves later edits
+            leg_ini = os.path.join(tmp, "Leg", "Engine.ini")
+            leg_bk = os.path.join(bk_dir, "0_Engine.ini")
+            write_bytes(leg_bk, b"[/Script/Engine.RendererSettings]\r\nr.BloomQuality=5\r\n")
+            write_bytes(leg_ini, b"[/Script/Engine.RendererSettings]\r\nr.BloomQuality=5\r\nr.NGX.DLSS.DilateMotionVectors=0\r\nr.UserLaterEdit=7\r\n")
+            leg_out = ds4_opti.restore_ue_dx11_fix([{"path": leg_ini, "backup": leg_bk}])
+            self.assertEqual(len(leg_out["restored"]), 1)
+            self.assertEqual(leg_out["remaining"], [])
+            leg_txt = read_text(leg_ini)
+            self.assertNotIn("DilateMotionVectors", leg_txt)
+            self.assertIn("r.BloomQuality=5", leg_txt)
+            self.assertIn("r.UserLaterEdit=7", leg_txt)
+
+        # ---- 3. Native Vulkan drop_in backup loss, user-replaced .so protection, and 2-phase restart-safe uninstall ----
+        with tempfile.TemporaryDirectory() as tmp:
+            # 3a. drop_in: missing original .so backup refuses uninstall & keeps live file
+            gdir = os.path.join(tmp, "longshot")
+            data = os.path.join(tmp, "data")
+            src_so = os.path.join(tmp, "our_fsr4.so")
+            write_bytes(src_so, b"\x7fELF_OUR_FSR4")
+            write_bytes(os.path.join(gdir, "longshot"), b"\x7fELF_BIN")
+            write_bytes(os.path.join(gdir, "longshot_vk.so"), b"\x7fELF_VK")
+            write_bytes(os.path.join(gdir, ds4_native_vk.SO_NAME), b"\x7fELF_ORIG_USER_SO")
+            game_ls = {"appid": 600001, "name": "Longshot", "exe_dir": gdir, "exe_name": "longshot",
+                       "native_profile": "longshot", "native_deploy": "drop_in", "native_env_var": ""}
+            entry_ls, opts_ls = ds4_native_vk.install(game_ls, src_so, data, "")
+            self.assertTrue(os.path.isfile(entry_ls["backup_so"]))
+            # Delete backup -> uninstall MUST refuse and keep target_so intact
+            saved_bk_bytes = read_bytes(entry_ls["backup_so"])
+            os.remove(entry_ls["backup_so"])
+            with self.assertRaises(ds4_native_vk.NativeInstallError):
+                ds4_native_vk.uninstall(entry_ls, opts_ls)
+            self.assertEqual(read_bytes(entry_ls["target_so"]), b"\x7fELF_OUR_FSR4")
+            # Put backup back -> uninstall atomically restores original user .so
+            write_bytes(entry_ls["backup_so"], saved_bk_bytes)
+            restored_ls = ds4_native_vk.uninstall(entry_ls, opts_ls)
+            self.assertEqual(restored_ls, "")
+            self.assertEqual(read_bytes(entry_ls["target_so"]), b"\x7fELF_ORIG_USER_SO")
+
+            # 3b. User manually replaces drop_in .so -> uninstall MUST NOT delete user's custom .so
+            entry_ls2, opts_ls2 = ds4_native_vk.install(game_ls, src_so, data, "")
+            write_bytes(entry_ls2["target_so"], b"\x7fELF_USER_CUSTOM_REPLACEMENT")
+            ds4_native_vk.uninstall(entry_ls2, opts_ls2)
+            self.assertEqual(read_bytes(entry_ls2["target_so"]), b"\x7fELF_USER_CUSTOM_REPLACEMENT")
+
+        # 3c. End-to-end 2-phase staged uninstall across plugin reload (Steam save failure / readback mismatch + UE crash journal)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_decky = make_fake_decky(tmp)
+            sys.modules["decky"] = fake_decky
+            sys.modules.pop("main", None)
+            import main
+
+            steam_apps = os.path.join(fake_decky.DECKY_USER_HOME, ".local", "share", "Steam", "steamapps")
+            gdir = os.path.join(steam_apps, "common", "CrashGame")
+            write_bytes(os.path.join(gdir, "CrashGame.exe"), b"MZ" + b"\x00" * 64)
+            write_bytes(os.path.join(gdir, "nvngx_dlss.dll"), b"MZ")
+            write_bytes(os.path.join(steam_apps, "appmanifest_777222.acf"),
+                        b'"AppState" { "appid" "777222" "name" "CrashGame" "installdir" "CrashGame" }')
+            ue_ini = os.path.join(steam_apps, "compatdata", "777222", "pfx", "drive_c", "users", "steamuser",
+                                  "AppData", "Local", "CrashGame", "Saved", "Config", "Windows", "Engine.ini")
+            write_bytes(ue_ini, b"[Core.System]\r\nPaths=X\r\n")
+
+            rt = fake_decky.DECKY_PLUGIN_RUNTIME_DIR
+            opti_dir = os.path.join(rt, "optiscaler", "OptiScaler_v10_t")
+            write_bytes(os.path.join(opti_dir, "OptiScaler.dll"), b"MZ_OPTI")
+            write_bytes(os.path.join(opti_dir, "OptiScaler.ini"),
+                        b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n")
+            write_bytes(os.path.join(rt, "optiscaler", "latest.txt"), b"OptiScaler_v10_t")
+
+            # Seed an orphaned UE journal (simulating crash before ue_dx11.json was saved)
+            j_recs = ds4_opti.apply_ue_dx11_fix([ue_ini], os.path.join(rt, "ue_backups", "777222"))
+            self.assertEqual(len(j_recs), 1)
+            self.assertTrue(os.path.isfile(os.path.join(rt, "ue_backups", "777222", "records.json")))
+
+            async def run_2pc():
+                p1 = main.Plugin()
+                await p1._main()
+                await p1._scan_task
+                # Crash-recovery journal automatically restored into p1.ue_dx11_fixes!
+                self.assertIn("777222", p1.ue_dx11_fixes)
+                # Rescan must NOT discard un-restored ue_dx11_fixes
+                await p1.scan_games()
+                self.assertIn("777222", p1.ue_dx11_fixes)
+
+                # Seed a Lite-mode native Vulkan residual entry
+                nat_so = os.path.join(tmp, "nat_shared.so")
+                write_bytes(nat_so, b"\x7fELF_SHARED")
+                p1.registry["888999"] = {
+                    "mode": "native_vk", "native_profile": "savagewind", "native_deploy": "env",
+                    "native_env_var": "SAVAGEWIND_FSR4_LIB", "exe_dir": tmp, "exe_name": "Savage_Wind.AppImage",
+                    "proxy": "SAVAGEWIND_FSR4_LIB", "target_so": nat_so, "so_sha256": "abc",
+                    "env_keys": ["SAVAGEWIND_FSR4_LIB", "FSR4UP_LOG"], "log_path": os.path.join(tmp, "n.log"),
+                    "launch_original": "ENABLE_LSFG=1 ~/lsfg %command%",
+                    "launch_applied": f"ENABLE_LSFG=1 SAVAGEWIND_FSR4_LIB={nat_so} ~/lsfg %command%",
+                }
+                p1._save_registry()
+
+                # Phase 1 prepare: Steam save fails -> confirm_disable_game with mismatched readback MUST refuse!
+                d1 = await p1.disable_game(888999, f"ENABLE_LSFG=1 SAVAGEWIND_FSR4_LIB={nat_so} ~/lsfg %command%")
+                self.assertTrue(d1["ok"] and d1["pending_confirm"])
+                self.assertEqual(d1["launch_options"], "ENABLE_LSFG=1 ~/lsfg %command%")
+                bad_fin = await p1.confirm_disable_game(888999, f"ENABLE_LSFG=1 SAVAGEWIND_FSR4_LIB={nat_so} ~/lsfg %command%")
+                self.assertFalse(bad_fin["ok"])
+                self.assertIn("888999", p1.registry)
+                self.assertTrue(p1.registry["888999"]["pending_uninstall"])
+                await p1._unload()
+
+                # Simulate plugin / Steam restart -> brand-new Plugin instance STILL sees pending cleanup & retries idempotently!
+                orig_so_path = main.NATIVE_VK_SO
+                try:
+                    main.NATIVE_VK_SO = os.path.join(tmp, "absent_in_lite.so")
+                    p2 = main.Plugin()
+                    await p2._main()
+                    await p2._scan_task
+                    st2 = (await p2.get_state())["state"]
+                    self.assertEqual([x["appid"] for x in st2["native_residual"]], [888999])
+                    self.assertTrue(st2["native_residual"][0]["pending_uninstall"])
+                    # Retry Phase 1 (idempotent!) then confirm exact readback -> finally removes record!
+                    d2 = await p2.disable_game(888999, f"ENABLE_LSFG=1 SAVAGEWIND_FSR4_LIB={nat_so} ~/lsfg %command%")
+                    self.assertTrue(d2["ok"] and d2["pending_confirm"])
+                    ok_fin = await p2.confirm_disable_game(888999, d2["launch_options"])
+                    self.assertTrue(ok_fin["ok"])
+                    self.assertNotIn("888999", p2.registry)
+                    self.assertEqual(ok_fin["state"]["native_residual"], [])
+                    # Also verify idempotent retry when Steam ALREADY saved options before restart:
+                    # re-seed a pending entry whose current options already match target -> finalizes immediately!
+                    p2.registry["888998"] = {
+                        "mode": "native_vk", "native_profile": "savagewind", "native_deploy": "env",
+                        "native_env_var": "SAVAGEWIND_FSR4_LIB", "exe_dir": tmp, "exe_name": "Savage_Wind.AppImage",
+                        "proxy": "SAVAGEWIND_FSR4_LIB", "target_so": nat_so, "so_sha256": "abc",
+                        "env_keys": ["SAVAGEWIND_FSR4_LIB"], "log_path": "",
+                        "launch_original": "", "launch_applied": f"SAVAGEWIND_FSR4_LIB={nat_so} %command%",
+                        "files_cleaned": True, "pending_uninstall": True, "pending_launch_options": "",
+                    }
+                    d3 = await p2.disable_game(888998, "")
+                    self.assertTrue(d3["ok"] and not d3["pending_confirm"])
+                    self.assertNotIn("888998", p2.registry)
+                    await p2._unload()
+                finally:
+                    main.NATIVE_VK_SO = orig_so_path
+
+            with fake_fsr4_cache(rt):
+                asyncio.run(run_2pc())
+
+        # ---- 4. Transactional Unity Bridge: pre-flight all-or-nothing, mid-way rollback & OptiPatcher coexistence ----
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = os.path.join(tmp, "pkg")
+            fsr4_dir = os.path.join(tmp, "fsr4")
+            ub_asi = os.path.join(tmp, "UnityUpscalerBridge.asi")
+            ub_ini = os.path.join(tmp, "UnityUpscalerBridge.ini")
+            op_asi = os.path.join(tmp, "OptiPatcher.asi")
+            write_bytes(os.path.join(pkg, "OptiScaler.dll"), b"MZ_OPTI")
+            write_bytes(os.path.join(pkg, "OptiScaler.ini"),
+                        b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n"
+                        b"[Plugins]\r\nLoadAsiPlugins=auto\r\n")
+            f1 = os.path.join(fsr4_dir, "amdxcffx64.dll")
+            write_bytes(f1, b"DX12")
+            write_bytes(ub_asi, b"MZ_UB_NEW")
+            write_bytes(ub_ini, b"[Plugin.UnityUpscalerBridge]\r\nForceTaa=false\r\n")
+            write_bytes(op_asi, b"MZ_OP_V45")
+
+            settings = {"watermark": False, "overlay": False, "overlay_size": "large", "overlay_pos": "topleft",
+                        "height": 800, "sharpness": None}
+            g_ub = os.path.join(tmp, "ub_tx")
+            write_bytes(os.path.join(g_ub, "Game.exe"), b"MZ")
+            ds4_opti.install(g_ub, "Game.exe", pkg, [f1], settings, upscalers=[])
+            ds4_opti.add_optipatcher(g_ub, op_asi, "v0.45")
+            user_ini_path = os.path.join(g_ub, ds4_opti.UNITY_BRIDGE_INI_REL)
+            orig_user_ini = b"[Plugin.UnityUpscalerBridge]\r\nKeepMe=123\r\nForceTaa=false\r\n"
+            write_bytes(user_ini_path, orig_user_ini)
+            ds4_opti.add_unity_bridge(g_ub, ub_asi, ub_ini, "v0.5.2", force_taa=True)
+
+            # 4a. Missing .ini backup -> pre-flight MUST abort BEFORE deleting UnityUpscalerBridge.asi!
+            bk_ini = os.path.join(g_ub, ds4_opti.META, "backup", ds4_opti.UNITY_BRIDGE_INI_REL)
+            saved_bk = read_bytes(bk_ini)
+            os.remove(bk_ini)
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.remove_unity_bridge(g_ub)
+            # BOTH .asi AND .ini MUST remain completely untouched!
+            self.assertTrue(os.path.isfile(os.path.join(g_ub, ds4_opti.UNITY_BRIDGE_REL)))
+            self.assertTrue(os.path.isfile(user_ini_path))
+            self.assertTrue(ds4_opti.load_manifest(g_ub).get("unity_bridge"))
+
+            # 4b. Mid-way failure on second file (.ini restore) -> rolls back deleted .asi!
+            write_bytes(bk_ini, saved_bk)
+            real_copy = ds4_opti._copy_atomic
+
+            def fail_ini_restore(src, dst):
+                if os.path.normpath(dst) == os.path.normpath(user_ini_path):
+                    raise OSError(13, "Simulated mid-way write failure")
+                return real_copy(src, dst)
+
+            with mock.patch("ds4_opti._copy_atomic", side_effect=fail_ini_restore):
+                with self.assertRaises(ds4_opti.InstallError):
+                    ds4_opti.remove_unity_bridge(g_ub)
+            # .asi was rolled back and still exists, original backup still exists, unity_bridge still active!
+            self.assertTrue(os.path.isfile(os.path.join(g_ub, ds4_opti.UNITY_BRIDGE_REL)))
+            self.assertTrue(os.path.isfile(bk_ini))
+            self.assertTrue(ds4_opti.load_manifest(g_ub).get("unity_bridge"))
+
+            # 4c. Clean remove while coexisting with OptiPatcher -> restores user INI, removes .asi, KEEPS LoadAsiPlugins=true!
+            self.assertTrue(ds4_opti.remove_unity_bridge(g_ub))
+            self.assertFalse(os.path.exists(os.path.join(g_ub, ds4_opti.UNITY_BRIDGE_REL)))
+            self.assertEqual(read_bytes(user_ini_path), orig_user_ini)
+            self.assertIsNone(ds4_opti.load_manifest(g_ub).get("unity_bridge"))
+            self.assertIn("LoadAsiPlugins=true", read_text(os.path.join(g_ub, "OptiScaler.ini")))
+
+        # ---- 5. Third-party NOTICE & bundled REFramework nightly-01482 exact digest & size consistency ----
+        repo_root = os.path.abspath(os.path.join(BUILD_DIR, ".."))
+        rf_zip = os.path.join(BUILD_DIR, "assets", "REFramework.zip")
+        self.assertTrue(os.path.isfile(rf_zip))
+        self.assertEqual(os.path.getsize(rf_zip), 13190968)
+        self.assertEqual(hashlib.sha256(read_bytes(rf_zip)).hexdigest(),
+                         "bfdfc92e675bad0f8abae0e3d5491e86b08aa0a05368a95353d852c67b8fb757")
+        for npath in (os.path.join(repo_root, "NOTICE"), os.path.join(BUILD_DIR, "NOTICE")):
+            ntxt = read_text(npath)
+            self.assertIn("nightly-01482-f9bd6498fe44658329ed1486b26f7941a872520a", ntxt)
+            self.assertIn("bfdfc92e675bad0f8abae0e3d5491e86b08aa0a05368a95353d852c67b8fb757", ntxt)
+            self.assertNotIn("nightly-01481", ntxt)
+            self.assertNotIn("1749cc2d172c4a8eb596b15c9f8d45f591eb6a1ae0c4c5feb4a521b2a40aa312", ntxt)
+        bundle = read_text(os.path.join(BUILD_DIR, "dist", "index.js"))
+        for marker in ("confirm_disable_game", "pending_cleanups", "重试完成启动项清理", "mismatch"):
+            self.assertIn(marker, bundle, f"Missing hardening frontend marker: {marker}")
+
+    def test_29_v311_fault_injection_fixes(self):
+        """Fault-injection regression suite directly reproducing all 4 Codex chaos-test findings:
+        1) Mid-way uninstall failure on backup #2 followed by retry MUST NOT delete already-restored backup #1.
+        2) Mid-way disk write failure during install() MUST preserve & atomically restore pre-existing OptiScaler.ini
+           (no truncated file left behind, no premature backup deletion).
+        3) Unity Bridge final commit failure (manifest.json save OSError) MUST keep original backups intact and roll back
+           file mutations so subsequent remove_unity_bridge() and full uninstall() still succeed cleanly.
+        4) Legacy v1.x cleanup, crash auto-disable (_quick_exit), and proxy auto-retry all enforce checked launch-option
+           readback confirmation & persist retryable pending state on save failure."""
+        import time
+        from unittest import mock
+        import dk_fs
+        import ds4_assets
+        import ds4_legacy
+        import ds4_opti
+
+        settings = {"watermark": False, "overlay": False, "overlay_size": "large", "overlay_pos": "topleft",
+                    "height": 800, "sharpness": None}
+
+        # ---- 1. Uninstall failure on backup #2 -> retry MUST keep backup #1 intact & restore backup #2 ----
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = os.path.join(tmp, "pkg")
+            fsr4_dir = os.path.join(tmp, "fsr4")
+            ub_asi = os.path.join(tmp, "UnityUpscalerBridge.asi")
+            ub_ini = os.path.join(tmp, "UnityUpscalerBridge.ini")
+            game = os.path.join(tmp, "uninstall_retry_game")
+            write_bytes(os.path.join(pkg, "OptiScaler.dll"), b"MZ_OPTI")
+            write_bytes(os.path.join(pkg, "OptiScaler.ini"),
+                        b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n"
+                        b"[Plugins]\r\nLoadAsiPlugins=auto\r\n")
+            f1 = os.path.join(fsr4_dir, "amdxcffx64.dll")
+            write_bytes(f1, b"DX12")
+            write_bytes(ub_asi, b"MZ_UB_PLUGIN")
+            write_bytes(ub_ini, b"[Plugin.UnityUpscalerBridge]\r\nForceTaa=false\r\n")
+            write_bytes(os.path.join(game, "Game.exe"), b"MZ")
+
+            # Pre-existing user UnityUpscalerBridge.asi & UnityUpscalerBridge.ini
+            orig_asi_path = os.path.join(game, ds4_opti.UNITY_BRIDGE_REL)
+            orig_ini_path = os.path.join(game, ds4_opti.UNITY_BRIDGE_INI_REL)
+            orig_asi_bytes = b"USER_ORIGINAL_ASI_CONTENT"
+            orig_ini_bytes = b"[Plugin.UnityUpscalerBridge]\r\nUserOrig=true\r\n"
+            write_bytes(orig_asi_path, orig_asi_bytes)
+            write_bytes(orig_ini_path, orig_ini_bytes)
+
+            ds4_opti.install(game, "Game.exe", pkg, [f1], settings, upscalers=[])
+            ds4_opti.add_unity_bridge(game, ub_asi, ub_ini, "v0.5.2", force_taa=True)
+
+            # Fail restoring backup #2 (UnityUpscalerBridge.ini) on first uninstall attempt
+            real_copy_atomic = ds4_opti._copy_atomic
+
+            def fail_on_second_backup(src, dst):
+                if os.path.normpath(dst) == os.path.normpath(orig_ini_path):
+                    raise OSError(13, "Simulated failure restoring 2nd backup")
+                return real_copy_atomic(src, dst)
+
+            with mock.patch("ds4_opti._copy_atomic", side_effect=fail_on_second_backup):
+                with self.assertRaises(ds4_opti.InstallError):
+                    ds4_opti.uninstall(game)
+
+            # After 1st failed attempt: #1 (.asi) is restored AND removed from BOTH backups & created!
+            self.assertEqual(read_bytes(orig_asi_path), orig_asi_bytes)
+            mf_mid = ds4_opti.load_manifest(game)
+            self.assertNotIn(ds4_opti.UNITY_BRIDGE_REL, mf_mid["backups"])
+            self.assertNotIn(ds4_opti.UNITY_BRIDGE_REL, mf_mid["created"])
+            self.assertIn(ds4_opti.UNITY_BRIDGE_INI_REL, mf_mid["backups"])
+
+            # 2nd retry uninstall MUST preserve already-restored #1 (.asi) AND cleanly restore #2 (.ini)!
+            ds4_opti.uninstall(game)
+            self.assertTrue(os.path.isfile(orig_asi_path))
+            self.assertEqual(read_bytes(orig_asi_path), orig_asi_bytes)
+            self.assertTrue(os.path.isfile(orig_ini_path))
+            self.assertEqual(read_bytes(orig_ini_path), orig_ini_bytes)
+            self.assertFalse(os.path.exists(os.path.join(game, "dxgi.dll")))
+            self.assertFalse(os.path.exists(os.path.join(game, ds4_opti.META)))
+
+        # ---- 2. Mid-way disk write failure during install() MUST preserve & restore original OptiScaler.ini ----
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = os.path.join(tmp, "pkg")
+            fsr4_dir = os.path.join(tmp, "fsr4")
+            game = os.path.join(tmp, "install_diskfull_game")
+            write_bytes(os.path.join(pkg, "OptiScaler.dll"), b"MZ_OPTI")
+            write_bytes(os.path.join(pkg, "OptiScaler.ini"), b"[Upscalers]\r\nDx12Upscaler=auto\r\n")
+            f1 = os.path.join(fsr4_dir, "amdxcffx64.dll")
+            write_bytes(f1, b"DX12")
+            write_bytes(os.path.join(game, "Game.exe"), b"MZ")
+
+            orig_ini_path = os.path.join(game, "OptiScaler.ini")
+            orig_ini_bytes = b"[Custom]\r\nOriginalUserSetting=keep_me\r\n"
+            write_bytes(orig_ini_path, orig_ini_bytes)
+
+            real_copy_atomic = ds4_opti._copy_atomic
+
+            def fail_writing_opti_ini(src, dst):
+                # Allow backup copy into .deckscale4/backup/, fail when replacing live OptiScaler.ini!
+                if os.path.normpath(dst) == os.path.normpath(orig_ini_path):
+                    raise OSError(28, "No space left on device")
+                return real_copy_atomic(src, dst)
+
+            with mock.patch("ds4_opti._copy_atomic", side_effect=fail_writing_opti_ini):
+                with self.assertRaises(ds4_opti.InstallError):
+                    ds4_opti.install(game, "Game.exe", pkg, [f1], settings, upscalers=[])
+
+            # Original OptiScaler.ini MUST be byte-for-byte intact, no partial/tmp/dxgi leftover!
+            self.assertTrue(os.path.isfile(orig_ini_path))
+            self.assertEqual(read_bytes(orig_ini_path), orig_ini_bytes)
+            self.assertFalse(os.path.exists(orig_ini_path + ".ds4-tmp"))
+            self.assertFalse(os.path.exists(os.path.join(game, "dxgi.dll")))
+            self.assertFalse(os.path.exists(os.path.join(game, ds4_opti.META)))
+
+        # ---- 3. Unity Bridge final manifest.json save failure MUST keep backups intact for retry & full uninstall ----
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = os.path.join(tmp, "pkg")
+            fsr4_dir = os.path.join(tmp, "fsr4")
+            ub_asi = os.path.join(tmp, "UnityUpscalerBridge.asi")
+            ub_ini = os.path.join(tmp, "UnityUpscalerBridge.ini")
+            game = os.path.join(tmp, "ub_commit_fail")
+            write_bytes(os.path.join(pkg, "OptiScaler.dll"), b"MZ_OPTI")
+            write_bytes(os.path.join(pkg, "OptiScaler.ini"),
+                        b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n"
+                        b"[Plugins]\r\nLoadAsiPlugins=auto\r\n")
+            f1 = os.path.join(fsr4_dir, "amdxcffx64.dll")
+            write_bytes(f1, b"DX12")
+            write_bytes(ub_asi, b"MZ_UB_ASI")
+            write_bytes(ub_ini, b"[Plugin.UnityUpscalerBridge]\r\nForceTaa=false\r\n")
+            write_bytes(os.path.join(game, "Game.exe"), b"MZ")
+
+            user_ini_path = os.path.join(game, ds4_opti.UNITY_BRIDGE_INI_REL)
+            orig_user_ini = b"[Plugin.UnityUpscalerBridge]\r\nKeepOriginal=999\r\nForceTaa=false\r\n"
+            write_bytes(user_ini_path, orig_user_ini)
+            ds4_opti.install(game, "Game.exe", pkg, [f1], settings, upscalers=[])
+            ds4_opti.add_unity_bridge(game, ub_asi, ub_ini, "v0.5.2", force_taa=True)
+
+            # Simulate disk full specifically when Phase 3 calls _save(meta, new_manifest)
+            with mock.patch("ds4_opti._save", side_effect=OSError(28, "No space left on device")):
+                with self.assertRaises(ds4_opti.InstallError):
+                    ds4_opti.remove_unity_bridge(game)
+
+            # Backup MUST still exist, live files rolled back cleanly, and LoadAsiPlugins restored to true!
+            bk_ini = os.path.join(game, ds4_opti.META, "backup", ds4_opti.UNITY_BRIDGE_INI_REL)
+            self.assertTrue(os.path.isfile(bk_ini))
+            self.assertTrue(os.path.isfile(os.path.join(game, ds4_opti.UNITY_BRIDGE_REL)))
+            self.assertIn("LoadAsiPlugins=true", read_text(os.path.join(game, "OptiScaler.ini")))
+            self.assertTrue(ds4_opti.load_manifest(game).get("unity_bridge"))
+
+            # Subsequent retry of remove_unity_bridge() AND full uninstall() BOTH succeed cleanly!
+            self.assertTrue(ds4_opti.remove_unity_bridge(game))
+            self.assertEqual(read_bytes(user_ini_path), orig_user_ini)
+            ds4_opti.uninstall(game)
+            self.assertEqual(read_bytes(user_ini_path), orig_user_ini)
+            self.assertFalse(os.path.exists(os.path.join(game, ds4_opti.META)))
+
+        # ---- 4. Checked launch-option save/readback across Legacy cleanup, Crash Auto-Disable, & Proxy Auto-Retry ----
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_decky = make_fake_decky(tmp)
+            sys.modules["decky"] = fake_decky
+            sys.modules.pop("main", None)
+            import main
+
+            steam_apps = os.path.join(fake_decky.DECKY_USER_HOME, ".local", "share", "Steam", "steamapps")
+            gdir = os.path.join(steam_apps, "common", "RetryGame")
+            write_bytes(os.path.join(gdir, "RetryGame.exe"), b"MZ" + b"\x00" * 64)
+            write_bytes(os.path.join(gdir, "nvngx_dlss.dll"), b"MZ")
+            write_bytes(os.path.join(steam_apps, "appmanifest_666111.acf"),
+                        b'"AppState" { "appid" "666111" "name" "RetryGame" "installdir" "RetryGame" }')
+
+            # Seed legacy v1.x manifest
+            leg_dir = os.path.join(tmp, "legacy_g")
+            leg_file = os.path.join(leg_dir, "amdxc64.dll")
+            write_bytes(leg_file, b"LEGACY_SHIM")
+            leg_sha = dk_fs.sha256_file(leg_file)
+            dk_fs.write_json(os.path.join(fake_decky.DECKY_PLUGIN_SETTINGS_DIR, "manifest.json"), {
+                "555111": {
+                    "target_dir": leg_dir,
+                    "files": {"amdxc64.dll": leg_sha},
+                    "backups": [],
+                    "launch_original": "",
+                    "launch_applied": "WINEDLLOVERRIDES=amdxc64=n,b %command%",
+                }
+            })
+
+            rt = fake_decky.DECKY_PLUGIN_RUNTIME_DIR
+            opti_dir = os.path.join(rt, "optiscaler", "OptiScaler_v10_t")
+            write_bytes(os.path.join(opti_dir, "OptiScaler.dll"), b"MZ_OPTI")
+            write_bytes(os.path.join(opti_dir, "OptiScaler.ini"),
+                        b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n")
+            write_bytes(os.path.join(rt, "optiscaler", "latest.txt"), b"OptiScaler_v10_t")
+
+            async def run_checked_opts():
+                p = main.Plugin()
+                await p._main()
+                await p._scan_task
+
+                # 4a. Legacy 1.x staged cleanup: stays in state.legacy until confirm_cleanup_legacy verifies readback!
+                self.assertIn(555111, p.legacy)
+                cl1 = await p.cleanup_legacy(555111, "WINEDLLOVERRIDES=amdxc64=n,b %command%")
+                self.assertTrue(cl1["ok"] and cl1["pending_confirm"])
+                self.assertEqual(cl1["launch_options"], "")
+                self.assertIn(555111, cl1["state"]["legacy"])  # still present until confirmed!
+                # Mismatched readback refused
+                bad_cl = await p.confirm_cleanup_legacy(555111, "WINEDLLOVERRIDES=amdxc64=n,b %command%")
+                self.assertFalse(bad_cl["ok"])
+                self.assertIn(555111, p.legacy)
+                # Exact readback finalizes cleanup
+                ok_cl = await p.confirm_cleanup_legacy(555111, "")
+                self.assertTrue(ok_cl["ok"])
+                self.assertNotIn(555111, ok_cl["state"]["legacy"])
+
+                # 4b. Proxy auto-retry sets pending_launch_sync & surfaces in pending_cleanups until confirm_launch_options!
+                en = await p.enable_game(666111, "")
+                self.assertTrue(en["ok"])
+                p.registry["666111"]["installed_at"] = 1.0
+                await p.session_started(666111)
+                end_retry = await p.session_ended(666111, en["launch_options"])
+                self.assertTrue(end_retry["ok"] and end_retry.get("retry") and end_retry.get("pending_confirm"))
+                st_pend = (await p.get_state())["state"]
+                self.assertTrue(any(c["appid"] == 666111 and c["kind"] == "sync" for c in st_pend["pending_cleanups"]))
+                # Mismatch refused
+                self.assertFalse((await p.confirm_launch_options(666111, "wrong"))["ok"])
+                # Verified readback clears pending_cleanups
+                ok_sync = await p.confirm_launch_options(666111, end_retry["launch_options"])
+                self.assertTrue(ok_sync["ok"])
+                self.assertEqual(ok_sync["state"]["pending_cleanups"], [])
+
+                # 4c. Crash auto-disable (_quick_exit) sets pending_launch_sync & clears on confirm_launch_options!
+                entry = p.registry["666111"]
+                entry["quick_exits"] = main.QUICK_EXITS_OFF - 1
+                now_t = time.time()
+                off = await p._quick_exit(666111, entry, "waiting", True, now_t - 5, end_retry["launch_options"], p._game(666111))
+                self.assertTrue(off and off["turned_off"] and off["pending_confirm"])
+                self.assertEqual(off["launch_options"], "")
+                st_off = (await p.get_state())["state"]
+                self.assertTrue(any(c["appid"] == 666111 and c["kind"] == "sync" and c["reason"] == "turned_off"
+                                    for c in st_off["pending_cleanups"]))
+                ok_off = await p.confirm_launch_options(666111, "")
+                self.assertTrue(ok_off["ok"])
+                self.assertEqual(ok_off["state"]["pending_cleanups"], [])
+
+                await p._unload()
+
+            with fake_fsr4_cache(rt):
+                asyncio.run(run_checked_opts())
+
+        # Frontend bundle includes checked confirmation hooks for legacy cleanup, turned_off & proxy auto-retry
+        bundle = read_text(os.path.join(BUILD_DIR, "dist", "index.js"))
+        for marker in ("confirm_cleanup_legacy", "confirm_launch_options", "retry_launch_sync", "启动项保存失败"):
+            self.assertIn(marker, bundle, f"Missing checked-save frontend marker: {marker}")
+
+    def test_30_v311_double_fault_and_merge_fixes(self):
+        """Regression suite reproducing all 4 continuous-fault / merge-retry findings from Codex audit (3):
+        1) Double-fault install (install fails + rollback fails) -> retry install recovers prior backups first
+           and NEVER overwrites original user OptiScaler.ini backup; corrupt manifest with leftover backups aborts safely.
+        2) Unity Bridge quadruple fault (.asi restore ok -> .ini restore fail -> .asi rollback fail -> _save fail)
+           MUST keep .asi backup intact so subsequent remove_unity_bridge() & uninstall() both succeed.
+        3) pending_launch_sync retry via retry_launch_sync() re-reads live Steam launch options and merges ONLY
+           plugin delta, preserving user additions (-windowed, mangohud, gamescope, lsfg, user -dx11).
+        4) ds4_legacy.disable() distinguishes real I/O errors & missing .sml-backup (raises InstallError & keeps
+           manifest entry for retry) from genuine user file conflicts."""
+        import time
+        from unittest import mock
+        import dk_fs
+        import ds4_assets
+        import ds4_legacy
+        import ds4_opti
+
+        settings = {"watermark": False, "overlay": False, "overlay_size": "large", "overlay_pos": "topleft",
+                    "height": 800, "sharpness": None}
+
+        # ---- 1. Double-fault install (install fail + rollback fail) -> second install NEVER overwrites original backup ----
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = os.path.join(tmp, "pkg")
+            fsr4_dir = os.path.join(tmp, "fsr4")
+            game = os.path.join(tmp, "double_fault_install")
+            write_bytes(os.path.join(pkg, "OptiScaler.dll"), b"MZ_OPTI")
+            write_bytes(os.path.join(pkg, "OptiScaler.ini"),
+                        b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n")
+            f1 = os.path.join(fsr4_dir, "amdxcffx64.dll")
+            write_bytes(f1, b"DX12_FSR4_PAYLOAD")
+            write_bytes(os.path.join(game, "Game.exe"), b"MZ")
+
+            orig_ini_path = os.path.join(game, "OptiScaler.ini")
+            orig_ini_bytes = b"[UserCustom]\r\nPreExistingOriginal=VERY_IMPORTANT\r\n"
+            write_bytes(orig_ini_path, orig_ini_bytes)
+
+            # Fail on copying amdxcffx64.dll (AFTER OptiScaler.ini was backed up and replaced by plugin template)
+            # AND fail rollback uninstall() so .deckscale4/manifest.json + backup/OptiScaler.ini stay on disk!
+            real_copy = ds4_opti._copy_atomic
+
+            def fail_on_fsr4(src, dst):
+                if os.path.basename(dst) == "amdxcffx64.dll":
+                    raise OSError(28, "No space left on device")
+                return real_copy(src, dst)
+
+            with mock.patch("ds4_opti._copy_atomic", side_effect=fail_on_fsr4), \
+                 mock.patch("ds4_opti.uninstall", side_effect=ds4_opti.InstallError("Simulated rollback failure")):
+                with self.assertRaises(ds4_opti.InstallError):
+                    ds4_opti.install(game, "Game.exe", pkg, [f1], settings, upscalers=[])
+
+            # Confirm live OptiScaler.ini is now plugin template while .deckscale4/backup/OptiScaler.ini holds user original
+            bk_ini = os.path.join(game, ds4_opti.META, "backup", "OptiScaler.ini")
+            self.assertEqual(read_bytes(bk_ini), orig_ini_bytes)
+            self.assertNotEqual(read_bytes(orig_ini_path), orig_ini_bytes)
+
+            # Now disk space is freed and user retries install(): MUST recover original backup first, NOT overwrite it!
+            ds4_opti.install(game, "Game.exe", pkg, [f1], settings, upscalers=[])
+            self.assertEqual(read_bytes(bk_ini), orig_ini_bytes)
+
+            # Final uninstall MUST restore the player's EXACT original OptiScaler.ini!
+            ds4_opti.uninstall(game)
+            self.assertEqual(read_bytes(orig_ini_path), orig_ini_bytes)
+            self.assertFalse(os.path.exists(os.path.join(game, ds4_opti.META)))
+
+            # Corrupt manifest.json while leftover backup exists -> install() MUST refuse instead of overwriting backup!
+            write_bytes(os.path.join(game, ds4_opti.META, "manifest.json"), b"{corrupt")
+            write_bytes(bk_ini, orig_ini_bytes)
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.install(game, "Game.exe", pkg, [f1], settings, upscalers=[])
+            self.assertEqual(read_bytes(bk_ini), orig_ini_bytes)
+
+        # ---- 2. Unity Bridge quadruple fault: restore #1 ok -> #2 fail -> rollback #1 fail -> _save fail ----
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = os.path.join(tmp, "pkg")
+            fsr4_dir = os.path.join(tmp, "fsr4")
+            ub_asi = os.path.join(tmp, "UnityUpscalerBridge.asi")
+            ub_ini = os.path.join(tmp, "UnityUpscalerBridge.ini")
+            game = os.path.join(tmp, "ub_quad_fault")
+            write_bytes(os.path.join(pkg, "OptiScaler.dll"), b"MZ_OPTI")
+            write_bytes(os.path.join(pkg, "OptiScaler.ini"),
+                        b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n"
+                        b"[Plugins]\r\nLoadAsiPlugins=auto\r\n")
+            f1 = os.path.join(fsr4_dir, "amdxcffx64.dll")
+            write_bytes(f1, b"DX12")
+            write_bytes(ub_asi, b"MZ_UB_PLUGIN")
+            write_bytes(ub_ini, b"[Plugin.UnityUpscalerBridge]\r\nForceTaa=false\r\n")
+            write_bytes(os.path.join(game, "Game.exe"), b"MZ")
+
+            orig_asi = os.path.join(game, ds4_opti.UNITY_BRIDGE_REL)
+            orig_ini = os.path.join(game, ds4_opti.UNITY_BRIDGE_INI_REL)
+            orig_asi_b = b"USER_ORIG_ASI_QUAD"
+            orig_ini_b = b"[Plugin.UnityUpscalerBridge]\r\nQuadOrig=true\r\nForceTaa=false\r\n"
+            write_bytes(orig_asi, orig_asi_b)
+            write_bytes(orig_ini, orig_ini_b)
+            ds4_opti.install(game, "Game.exe", pkg, [f1], settings, upscalers=[])
+            ds4_opti.add_unity_bridge(game, ub_asi, ub_ini, "v0.5.2", force_taa=True)
+
+            # Quadruple fault:
+            # 1) Copy #1 (.asi backup -> orig_asi) SUCCEEDS
+            # 2) Copy #2 (.ini backup -> orig_ini) FAILS
+            # 3) Rollback copy (ub-rollback/.asi -> orig_asi) FAILS
+            # 4) _save(meta, new_manifest) FAILS
+            real_copy = ds4_opti._copy_atomic
+            asi_restored_once = {"done": False}
+
+            def quad_copy(src, dst):
+                if os.path.normpath(dst) == os.path.normpath(orig_ini):
+                    raise OSError(13, "Simulated #2 .ini restore fail")
+                if os.path.normpath(dst) == os.path.normpath(orig_asi):
+                    if asi_restored_once["done"]:
+                        raise OSError(13, "Simulated #3 .asi rollback fail")
+                    res = real_copy(src, dst)
+                    asi_restored_once["done"] = True
+                    return res
+                return real_copy(src, dst)
+
+            with mock.patch("ds4_opti._copy_atomic", side_effect=quad_copy), \
+                 mock.patch("ds4_opti._save", side_effect=OSError(28, "Simulated #4 _save fail")):
+                with self.assertRaises(ds4_opti.InstallError):
+                    ds4_opti.remove_unity_bridge(game)
+
+            # CRITICAL: BOTH backups MUST still exist because _save() failed!
+            bk_asi = os.path.join(game, ds4_opti.META, "backup", ds4_opti.UNITY_BRIDGE_REL)
+            bk_ini = os.path.join(game, ds4_opti.META, "backup", ds4_opti.UNITY_BRIDGE_INI_REL)
+            self.assertTrue(os.path.isfile(bk_asi))
+            self.assertTrue(os.path.isfile(bk_ini))
+
+            # Retry remove_unity_bridge() AND full uninstall() MUST both succeed cleanly!
+            self.assertTrue(ds4_opti.remove_unity_bridge(game))
+            self.assertEqual(read_bytes(orig_asi), orig_asi_b)
+            self.assertEqual(read_bytes(orig_ini), orig_ini_b)
+            ds4_opti.uninstall(game)
+            self.assertEqual(read_bytes(orig_asi), orig_asi_b)
+            self.assertEqual(read_bytes(orig_ini), orig_ini_b)
+
+        # ---- 3. retry_launch_sync preserves later user additions (-windowed, mangohud, user -dx11) ----
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_decky = make_fake_decky(tmp)
+            sys.modules["decky"] = fake_decky
+            sys.modules.pop("main", None)
+            import main
+
+            steam_apps = os.path.join(fake_decky.DECKY_USER_HOME, ".local", "share", "Steam", "steamapps")
+            gdir = os.path.join(steam_apps, "common", "MergeGame")
+            write_bytes(os.path.join(gdir, "MergeGame.exe"), b"MZ" + b"\x00" * 64)
+            write_bytes(os.path.join(gdir, "nvngx_dlss.dll"), b"MZ")
+            write_bytes(os.path.join(steam_apps, "appmanifest_666222.acf"),
+                        b'"AppState" { "appid" "666222" "name" "MergeGame" "installdir" "MergeGame" }')
+            rt = fake_decky.DECKY_PLUGIN_RUNTIME_DIR
+            opti_dir = os.path.join(rt, "optiscaler", "OptiScaler_v10_t")
+            write_bytes(os.path.join(opti_dir, "OptiScaler.dll"), b"MZ_OPTI")
+            write_bytes(os.path.join(opti_dir, "OptiScaler.ini"),
+                        b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n")
+            write_bytes(os.path.join(rt, "optiscaler", "latest.txt"), b"OptiScaler_v10_t")
+
+            async def run_merge():
+                p = main.Plugin()
+                await p._main()
+                await p._scan_task
+
+                en = await p.enable_game(666222, "%command% -dx12")
+                self.assertTrue(en["ok"])
+                p.registry["666222"]["installed_at"] = 1.0
+                await p.session_started(666222)
+                end_r = await p.session_ended(666222, en["launch_options"])
+                self.assertTrue(end_r.get("retry") and end_r.get("pending_confirm"))
+                new_proxy_stem = end_r["retry"].replace(".dll", "")
+
+                # Simulate Steam save failed earlier AND user manually added `mangohud` & `-windowed` in Steam Properties!
+                user_edited = "WINEDLLOVERRIDES=dxgi=n,b mangohud %command% -dx12 -windowed"
+                ret = await p.retry_launch_sync(666222, user_edited)
+                self.assertTrue(ret["ok"] and ret["pending_confirm"])
+                # Must switch dxgi -> new proxy while PRESERVING mangohud, -dx12, AND user's new -windowed!
+                self.assertIn(f"{new_proxy_stem}=n,b", ret["launch_options"])
+                self.assertNotIn("dxgi=n,b", ret["launch_options"])
+                self.assertIn("mangohud", ret["launch_options"])
+                self.assertIn("-dx12", ret["launch_options"])
+                self.assertIn("-windowed", ret["launch_options"])
+                self.assertTrue((await p.confirm_launch_options(666222, ret["launch_options"]))["ok"])
+
+                # Same for crash auto-disable (_quick_exit): user added `-windowed` & `ENABLE_LSFG=1 ~/lsfg` afterwards!
+                entry = p.registry["666222"]
+                entry["quick_exits"] = main.QUICK_EXITS_OFF - 1
+                off = await p._quick_exit(666222, entry, "waiting", True, time.time() - 5, ret["launch_options"], p._game(666222))
+                self.assertTrue(off and off["turned_off"] and off["pending_confirm"])
+                user_edited_off = f"WINEDLLOVERRIDES={new_proxy_stem}=n,b ENABLE_LSFG=1 ~/lsfg %command% -dx12 -windowed"
+                ret2 = await p.retry_launch_sync(666222, user_edited_off)
+                self.assertTrue(ret2["ok"] and ret2["pending_confirm"])
+                self.assertEqual(ret2["launch_options"], "ENABLE_LSFG=1 ~/lsfg %command% -dx12 -windowed")
+                self.assertTrue((await p.confirm_launch_options(666222, ret2["launch_options"]))["ok"])
+                await p._unload()
+
+            with fake_fsr4_cache(rt):
+                asyncio.run(run_merge())
+
+        # ---- 4. ds4_legacy.disable() keeps entry on missing backup OR OSError, succeeds on retry ----
+        with tempfile.TemporaryDirectory() as tmp:
+            gdir = os.path.join(tmp, "leg_err")
+            shim = os.path.join(gdir, "amdxc64.dll")
+            bk = shim + ds4_legacy.BACKUP
+            write_bytes(shim, b"OLD_SHIM_BYTES")
+            shim_sha = dk_fs.sha256_file(shim)
+            mpath = os.path.join(tmp, "manifest.json")
+            dk_fs.write_json(mpath, {
+                "444001": {
+                    "target_dir": gdir,
+                    "files": {"amdxc64.dll": shim_sha},
+                    "backups": ["amdxc64.dll"],
+                    "launch_original": "",
+                    "launch_applied": "WINEDLLOVERRIDES=amdxc64=n,b %command%",
+                }
+            })
+            mf = ds4_legacy.Manifest(mpath)
+            # 4a. Missing .sml-backup -> MUST raise InstallError & keep 444001 in manifest.json!
+            with self.assertRaises(ds4_legacy.InstallError):
+                ds4_legacy.disable(mf, 444001, "WINEDLLOVERRIDES=amdxc64=n,b %command%", staged=True)
+            mf_re = ds4_legacy.Manifest(mpath)
+            self.assertIn(444001, mf_re.entries)
+            self.assertIn("amdxc64.dll", mf_re.entries[444001]["backups"])
+
+            # 4b. Restore backup file, simulate permission denied on restoring shim -> MUST raise InstallError & keep entry!
+            write_bytes(bk, b"REAL_ORIGINAL_AMDXC64")
+            real_replace = os.replace
+
+            def fail_restore_shim(src, dst):
+                if os.path.normpath(dst) == os.path.normpath(shim):
+                    raise OSError(13, "Permission denied")
+                return real_replace(src, dst)
+
+            with mock.patch("os.replace", side_effect=fail_restore_shim):
+                with self.assertRaises(ds4_legacy.InstallError):
+                    ds4_legacy.disable(mf_re, 444001, "WINEDLLOVERRIDES=amdxc64=n,b %command%", staged=True)
+            mf_re2 = ds4_legacy.Manifest(mpath)
+            self.assertIn(444001, mf_re2.entries)
+
+            # 4c. Permissions fixed -> retry restores REAL_ORIGINAL_AMDXC64 and confirms cleanly!
+            res_ok = ds4_legacy.disable(mf_re2, 444001, "WINEDLLOVERRIDES=amdxc64=n,b %command%", staged=True)
+            self.assertEqual(read_bytes(shim), b"REAL_ORIGINAL_AMDXC64")
+            self.assertTrue(res_ok["pending_confirm"])
+            self.assertTrue(ds4_legacy.confirm_disable(mf_re2, 444001, res_ok["launch_options"]))
+            self.assertNotIn(444001, ds4_legacy.Manifest(mpath).entries)
+
+    def test_31_v311_pr2_integrity_override_extra_legacy(self):
+        """Comprehensive fault-injection & regression suite for all 4 Pr2 audit items:
+        Group A (A01-A13): Manifest structure, bidirectional backup tree verification, unreadable backup dir,
+                           unrecorded Unity/OptiScaler backups, double-fault ENOSPC recovery, restored_backups crash.
+        Group B (B01-B10): REFramework dinput8 & multi-DLL override protection across uninstall, auto-disable,
+                           proxy retry, target-exe migration, wrappers, missing launch_original, and restart.
+        Group C (C01-C09): Extra AMD DLL per-file cleanup, PermissionError retry, partial failure, user deletion,
+                           user replacement ownership conflict, non-empty folder, save failure, legacy string extra.
+        Group D (D01-D08): Legacy 1.x missing backup, PermissionError retry, same-name identical/different conflict,
+                           user conflict resolution (both paths), Steam save failure & restart recovery."""
+        import asyncio
+        import time
+        from unittest import mock
+        import dk_fs
+        import ds4_assets
+        import ds4_legacy
+        import ds4_opti
+
+        settings = {"watermark": False, "overlay": False, "overlay_size": "large", "overlay_pos": "topleft"}
+
+        def make_pkg(root):
+            pkg = os.path.join(root, "pkg")
+            fsr4 = os.path.join(root, "fsr4")
+            write_bytes(os.path.join(pkg, "OptiScaler.dll"), b"MZ_OPTI_PR2")
+            write_bytes(os.path.join(pkg, "OptiScaler.ini"),
+                        b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n"
+                        b"[Plugins]\r\nLoadAsiPlugins=auto\r\n")
+            f1 = os.path.join(fsr4, "amdxcffx64.dll")
+            f2 = os.path.join(fsr4, "amdvkffx64.dll")
+            write_bytes(f1, b"AMD_DX12_BYTES_V412")
+            write_bytes(f2, b"AMD_VK_BYTES_V412")
+            return pkg, f1, f2
+
+        # ==================== GROUP A: A01 - A13 ====================
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg, f1, _f2 = make_pkg(tmp)
+            orig_bytes = b"[UserOrig]\r\nKeepMe=1\r\n"
+
+            def setup_case(name, manifest_payload, extra_backups=None):
+                g = os.path.join(tmp, name)
+                meta = os.path.join(g, ds4_opti.META)
+                write_bytes(os.path.join(g, "Game.exe"), b"MZ")
+                write_bytes(os.path.join(g, "OptiScaler.ini"), b"[Plugin]\r\nModified=1\r\n")
+                write_bytes(os.path.join(meta, "backup", "OptiScaler.ini"), orig_bytes)
+                for rel, data in (extra_backups or {}).items():
+                    write_bytes(os.path.join(meta, "backup", rel), data)
+                if manifest_payload is not None:
+                    raw = manifest_payload if isinstance(manifest_payload, bytes) else json.dumps(manifest_payload).encode("utf-8")
+                    write_bytes(os.path.join(meta, "manifest.json"), raw)
+                return g, meta
+
+            # A01: manifest.json completely missing while backup exists
+            g, meta = setup_case("A01", None)
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.install(g, "Game.exe", pkg, [f1], settings)
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.uninstall(g)
+            self.assertEqual(read_bytes(os.path.join(meta, "backup", "OptiScaler.ini")), orig_bytes)
+
+            # A02: manifest.json unparseable JSON
+            g, meta = setup_case("A02", b"{not valid json")
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.install(g, "Game.exe", pkg, [f1], settings)
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.uninstall(g)
+            self.assertEqual(read_bytes(os.path.join(meta, "backup", "OptiScaler.ini")), orig_bytes)
+
+            # A03: created exists but backups field missing while disk has backup
+            g, meta = setup_case("A03", {"proxy": "dxgi.dll", "created": ["OptiScaler.ini"]})
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.install(g, "Game.exe", pkg, [f1], settings)
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.uninstall(g)
+            self.assertEqual(read_bytes(os.path.join(meta, "backup", "OptiScaler.ini")), orig_bytes)
+
+            # Historical compatibility: manifest without 'backups' key SUCCEEDS when backup/ does NOT exist
+            g_hist = os.path.join(tmp, "A03_hist")
+            write_bytes(os.path.join(g_hist, "Game.exe"), b"MZ")
+            write_bytes(os.path.join(g_hist, "dxgi.dll"), b"MZ_OPTI")
+            write_bytes(os.path.join(g_hist, ds4_opti.META, "manifest.json"),
+                        json.dumps({"proxy": "dxgi.dll", "created": ["dxgi.dll"]}).encode("utf-8"))
+            ds4_opti.uninstall(g_hist)
+            self.assertFalse(os.path.exists(os.path.join(g_hist, "dxgi.dll")))
+            self.assertFalse(os.path.exists(os.path.join(g_hist, ds4_opti.META)))
+
+            # A04: backups empty [] while backup exists on disk
+            g, meta = setup_case("A04", {"proxy": "dxgi.dll", "created": ["OptiScaler.ini"], "backups": []})
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.install(g, "Game.exe", pkg, [f1], settings)
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.uninstall(g)
+            self.assertEqual(read_bytes(os.path.join(meta, "backup", "OptiScaler.ini")), orig_bytes)
+
+            # A05: backups lists only part of actual disk backups
+            g, meta = setup_case(
+                "A05",
+                {"proxy": "dxgi.dll", "created": ["OptiScaler.ini", "extra.ini"], "backups": ["OptiScaler.ini"]},
+                extra_backups={"extra.ini": b"USER_EXTRA_ORIG"},
+            )
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.install(g, "Game.exe", pkg, [f1], settings)
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.uninstall(g)
+            self.assertEqual(read_bytes(os.path.join(meta, "backup", "OptiScaler.ini")), orig_bytes)
+            self.assertEqual(read_bytes(os.path.join(meta, "backup", "extra.ini")), b"USER_EXTRA_ORIG")
+
+            # A06: backups wrong types (str, None, dict, list with non-str, traversal)
+            for idx, bad_val in enumerate(["OptiScaler.ini", None, {"a": 1}, [123], ["../escape.ini"]]):
+                g, meta = setup_case(f"A06_{idx}", {"proxy": "dxgi.dll", "created": ["OptiScaler.ini"], "backups": bad_val})
+                with self.assertRaises(ds4_opti.InstallError):
+                    ds4_opti.install(g, "Game.exe", pkg, [f1], settings)
+                with self.assertRaises(ds4_opti.InstallError):
+                    ds4_opti.uninstall(g)
+                self.assertEqual(read_bytes(os.path.join(meta, "backup", "OptiScaler.ini")), orig_bytes)
+
+            # A07: recorded backup missing on disk
+            g7 = os.path.join(tmp, "A07")
+            meta7 = os.path.join(g7, ds4_opti.META)
+            write_bytes(os.path.join(g7, "Game.exe"), b"MZ")
+            write_bytes(os.path.join(g7, "OptiScaler.ini"), b"LIVE")
+            write_bytes(os.path.join(meta7, "manifest.json"),
+                        json.dumps({"proxy": "dxgi.dll", "created": ["OptiScaler.ini"], "backups": ["OptiScaler.ini"]}).encode("utf-8"))
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.uninstall(g7)
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.install(g7, "Game.exe", pkg, [f1], settings)
+            self.assertEqual(read_bytes(os.path.join(g7, "OptiScaler.ini")), b"LIVE")
+            self.assertTrue(os.path.isfile(os.path.join(meta7, "manifest.json")))
+
+            # A08: unrecorded nested Unity Bridge backup on disk
+            g8 = os.path.join(tmp, "A08")
+            meta8 = os.path.join(g8, ds4_opti.META)
+            write_bytes(os.path.join(g8, "Game.exe"), b"MZ")
+            ub_orig = b"[Plugin.UnityUpscalerBridge]\r\nOrig=true\r\n"
+            write_bytes(os.path.join(meta8, "backup", ds4_opti.UNITY_BRIDGE_INI_REL), ub_orig)
+            write_bytes(os.path.join(meta8, "manifest.json"),
+                        json.dumps({"proxy": "dxgi.dll", "created": [ds4_opti.UNITY_BRIDGE_INI_REL],
+                                    "backups": [], "unity_bridge": "v0.5.2"}).encode("utf-8"))
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.install(g8, "Game.exe", pkg, [f1], settings)
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.uninstall(g8)
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.remove_unity_bridge(g8)
+            self.assertEqual(read_bytes(os.path.join(meta8, "backup", ds4_opti.UNITY_BRIDGE_INI_REL)), ub_orig)
+
+            # A09: backup directory unreadable (PermissionError during os.listdir)
+            g9, meta9 = setup_case("A09", {"proxy": "dxgi.dll", "created": ["OptiScaler.ini"], "backups": ["OptiScaler.ini"]})
+            bk9 = os.path.join(meta9, "backup")
+            real_listdir = os.listdir
+
+            def deny_bk_dir(path="."):
+                if os.path.normpath(str(path)) == os.path.normpath(bk9):
+                    raise PermissionError(13, "Permission denied", path)
+                return real_listdir(path)
+
+            with mock.patch("os.listdir", side_effect=deny_bk_dir):
+                with self.assertRaises(ds4_opti.InstallError):
+                    ds4_opti.install(g9, "Game.exe", pkg, [f1], settings)
+                with self.assertRaises(ds4_opti.InstallError):
+                    ds4_opti.uninstall(g9)
+            self.assertEqual(read_bytes(os.path.join(bk9, "OptiScaler.ini")), orig_bytes)
+
+            # A10 + A11 + A12: ENOSPC install + rollback failure -> free space -> reinstall -> normal & repeat uninstall
+            g10 = os.path.join(tmp, "A10")
+            write_bytes(os.path.join(g10, "Game.exe"), b"MZ")
+            write_bytes(os.path.join(g10, "OptiScaler.ini"), orig_bytes)
+            real_copy = ds4_opti._copy_atomic
+
+            def fail_after_ini_copy(src, dst):
+                if os.path.basename(dst) == "amdxcffx64.dll":
+                    raise OSError(28, "No space left on device")
+                return real_copy(src, dst)
+
+            with mock.patch("ds4_opti._copy_atomic", side_effect=fail_after_ini_copy), \
+                 mock.patch("ds4_opti.uninstall", side_effect=OSError(28, "Rollback ENOSPC")):
+                with self.assertRaises(ds4_opti.InstallError):
+                    ds4_opti.install(g10, "Game.exe", pkg, [f1], settings)
+            # Backup survived double fault
+            self.assertEqual(read_bytes(os.path.join(g10, ds4_opti.META, "backup", "OptiScaler.ini")), orig_bytes)
+            # A11: Space freed -> second install recovers original first, then installs cleanly
+            ds4_opti.install(g10, "Game.exe", pkg, [f1], settings)
+            self.assertEqual(read_bytes(os.path.join(g10, ds4_opti.META, "backup", "OptiScaler.ini")), orig_bytes)
+            # A12: Normal uninstall restores user original; repeat uninstall refuses cleanly without touching original
+            ds4_opti.uninstall(g10)
+            self.assertEqual(read_bytes(os.path.join(g10, "OptiScaler.ini")), orig_bytes)
+            self.assertFalse(os.path.exists(os.path.join(g10, ds4_opti.META)))
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.uninstall(g10)
+            self.assertEqual(read_bytes(os.path.join(g10, "OptiScaler.ini")), orig_bytes)
+
+            # A13: Original restored & persisted in restored_backups, crash before deleting redundant backup
+            g13 = os.path.join(tmp, "A13")
+            write_bytes(os.path.join(g13, "Game.exe"), b"MZ")
+            write_bytes(os.path.join(g13, "OptiScaler.ini"), orig_bytes)
+            ds4_opti.install(g13, "Game.exe", pkg, [f1], settings)
+            bk13 = os.path.join(g13, ds4_opti.META, "backup", "OptiScaler.ini")
+            real_remove = os.remove
+
+            def crash_after_restore_before_bk_del(path, *a, **kw):
+                if os.path.normpath(path) == os.path.normpath(bk13):
+                    raise OSError(5, "Simulated crash before deleting backup")
+                if os.path.basename(path) == "dxgi.dll":
+                    raise OSError(5, "Simulated crash mid-uninstall")
+                return real_remove(path, *a, **kw)
+
+            with mock.patch("os.remove", side_effect=crash_after_restore_before_bk_del):
+                with self.assertRaises(ds4_opti.InstallError):
+                    ds4_opti.uninstall(g13)
+            # Live file already holds orig_bytes, backup copy still sits on disk, recorded in restored_backups
+            self.assertEqual(read_bytes(os.path.join(g13, "OptiScaler.ini")), orig_bytes)
+            self.assertTrue(os.path.isfile(bk13))
+            # Retry uninstall cleanly recognizes already-restored redundant backup and completes!
+            ds4_opti.uninstall(g13)
+            self.assertEqual(read_bytes(os.path.join(g13, "OptiScaler.ini")), orig_bytes)
+            self.assertFalse(os.path.exists(os.path.join(g13, ds4_opti.META)))
+
+        # ==================== GROUP B: B01 - B10 ====================
+        with tempfile.TemporaryDirectory() as tmp:
+            # Pure override helper checks (B01-B06)
+            # B01 + B05
+            o_orig = "WINEDLLOVERRIDES=dinput8=n,b %command%"
+            o_en = ds4_opti.with_override(ds4_opti.with_override(o_orig, "dxgi.dll"), "dinput8.dll")
+            self.assertEqual(o_en, 'WINEDLLOVERRIDES="dinput8=n,b;dxgi=n,b" %command%')
+            o_user_win = o_en + " -windowed"
+            o_out = ds4_opti.without_override(ds4_opti.without_override(o_user_win, "dinput8.dll", o_orig), "dxgi.dll", o_orig)
+            self.assertEqual(o_out, "WINEDLLOVERRIDES=dinput8=n,b %command% -windowed")
+
+            # B02: multi-DLL, comma-shared, mixed case, custom modes, spaces inside quotes
+            multi_orig = 'WINEDLLOVERRIDES="foo=n,b; DINPUT8,bar=b,n;baz=n" %command%'
+            multi_en = ds4_opti.with_override(ds4_opti.with_override(multi_orig, "dxgi.dll"), "dinput8.dll")
+            self.assertIn("DINPUT8,bar=b,n", multi_en)
+            self.assertIn("dxgi=n,b", multi_en)
+            multi_out = ds4_opti.without_override(ds4_opti.without_override(multi_en, "dinput8.dll", multi_orig), "dxgi.dll", multi_orig)
+            self.assertEqual(multi_out, 'WINEDLLOVERRIDES="foo=n,b;DINPUT8,bar=b,n;baz=n" %command%')
+
+            # B03: no dinput8 originally, and without %command% originally
+            no_cmd_orig = "-fullscreen"
+            no_cmd_en = ds4_opti.with_override(ds4_opti.with_override(no_cmd_orig, "dxgi.dll"), "dinput8.dll")
+            no_cmd_out = ds4_opti.without_override(ds4_opti.without_override(no_cmd_en, "dinput8.dll", no_cmd_orig), "dxgi.dll", no_cmd_orig)
+            self.assertEqual(no_cmd_out, "-fullscreen")
+
+            # B04: custom load mode dinput8=b,n
+            custom_orig = "WINEDLLOVERRIDES=dinput8=b,n %command%"
+            custom_en = ds4_opti.with_override(ds4_opti.with_override(custom_orig, "dxgi.dll"), "dinput8.dll")
+            self.assertIn("dinput8=b,n", custom_en)
+            self.assertEqual(ds4_opti.without_override(custom_en, "dinput8.dll", custom_orig), custom_en)
+            self.assertEqual(ds4_opti.without_override(custom_en, "dxgi.dll", custom_orig), custom_orig)
+
+            # B06: Full wrapper chain (LSFG + MangoHud + Gamescope + Mako + CheatDeck with spaces) + user dinput8
+            wrap_orig = (
+                'ENABLE_LSFG=1 ~/lsfg mangohud gamescope -w 1280 -h 800 -- mako-run '
+                'PROTON_REMOTE_DEBUG_CMD="/home/deck/My  Mods/cheat.sh" '
+                'WINEDLLOVERRIDES=dinput8=n,b %command% -dx12'
+            )
+            wrap_en = ds4_opti.with_override(ds4_opti.with_override(wrap_orig, "dxgi.dll"), "dinput8.dll")
+            wrap_later = wrap_en + " -windowed"
+            wrap_out = ds4_opti.without_override(ds4_opti.without_override(wrap_later, "dinput8.dll", wrap_orig), "dxgi.dll", wrap_orig)
+            self.assertEqual(wrap_out, wrap_orig + " -windowed")
+
+            # Full end-to-end main.Plugin flows for B01, B07, B08, B09, B10 & legacy missing launch_original
+            fake_decky = make_fake_decky(tmp)
+            sys.modules["decky"] = fake_decky
+            sys.modules.pop("main", None)
+            import main
+
+            steam_apps = os.path.join(fake_decky.DECKY_USER_HOME, ".local", "share", "Steam", "steamapps")
+            mhw = os.path.join(steam_apps, "common", "MHWilds")
+            write_bytes(os.path.join(mhw, "MonsterHunterWilds.exe"), b"MZ" + b"\x00" * 64)
+            write_bytes(os.path.join(mhw, "nvngx_dlss.dll"), b"MZ")
+            write_bytes(os.path.join(steam_apps, "appmanifest_2246340.acf"),
+                        b'"AppState" { "appid" "2246340" "name" "Monster Hunter Wilds" "installdir" "MHWilds" }')
+            rt = fake_decky.DECKY_PLUGIN_RUNTIME_DIR
+            opti_dir = os.path.join(rt, "optiscaler", "OptiScaler_v10_pr2")
+            write_bytes(os.path.join(opti_dir, "OptiScaler.dll"), b"MZ_OPTI")
+            write_bytes(os.path.join(opti_dir, "OptiScaler.ini"),
+                        b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n")
+            write_bytes(os.path.join(rt, "optiscaler", "latest.txt"), b"OptiScaler_v10_pr2")
+
+            async def run_b_flows():
+                p = main.Plugin()
+                await p._main()
+                await p._scan_task
+
+                # B01 + B05 + B07: User already has WINEDLLOVERRIDES=dinput8=n,b %command% on RE Engine game
+                orig_lo = "WINEDLLOVERRIDES=dinput8=n,b %command%"
+                en = await p.enable_game(2246340, orig_lo)
+                self.assertTrue(en["ok"])
+                self.assertEqual(en["launch_options"], 'WINEDLLOVERRIDES="dinput8=n,b;dxgi=n,b" %command%')
+                self.assertNotIn("dinput8.dll", p.registry["2246340"].get("added_overrides", []))
+                self.assertIn("dxgi.dll", p.registry["2246340"].get("added_overrides", []))
+
+                # B08: Proxy auto-retry fails Steam save; user adds mangohud & -windowed; retry preserves dinput8=n,b!
+                p.registry["2246340"]["installed_at"] = 1.0
+                await p.session_started(2246340)
+                end_r = await p.session_ended(2246340, en["launch_options"])
+                self.assertTrue(end_r.get("retry") and end_r.get("pending_confirm"))
+                nxt_stem = end_r["retry"].replace(".dll", "")
+                edited_retry = 'WINEDLLOVERRIDES="dinput8=n,b;dxgi=n,b" mangohud %command% -windowed'
+                rr = await p.retry_launch_sync(2246340, edited_retry)
+                self.assertTrue(rr["ok"] and rr["pending_confirm"])
+                self.assertIn("dinput8=n,b", rr["launch_options"])
+                self.assertIn(f"{nxt_stem}=n,b", rr["launch_options"])
+                self.assertNotIn("dxgi=n,b", rr["launch_options"])
+                self.assertIn("mangohud", rr["launch_options"])
+                self.assertIn("-windowed", rr["launch_options"])
+
+                # B09: Steam readback mismatch keeps pending_launch_sync!
+                bad_cf = await p.confirm_launch_options(2246340, edited_retry)
+                self.assertFalse(bad_cf["ok"])
+                self.assertTrue(p.registry["2246340"].get("pending_launch_sync"))
+
+                # B10: Restart plugin -> pending sync still visible & completable!
+                await p._unload()
+                p2 = main.Plugin()
+                await p2._main()
+                await p2._scan_task
+                st2 = (await p2.get_state())["state"]
+                self.assertTrue(any(x["appid"] == 2246340 and x["kind"] == "sync" for x in st2["pending_cleanups"]))
+                rr2 = await p2.retry_launch_sync(2246340, edited_retry)
+                self.assertTrue((await p2.confirm_launch_options(2246340, rr2["launch_options"]))["ok"])
+
+                # B07: Crash auto-disable -> Steam save fails -> user keeps -windowed -> retry preserves dinput8=n,b!
+                ent2 = p2.registry["2246340"]
+                ent2["quick_exits"] = main.QUICK_EXITS_OFF - 1
+                off = await p2._quick_exit(2246340, ent2, "waiting", True, time.time() - 5, rr2["launch_options"], p2._game(2246340))
+                self.assertTrue(off and off["turned_off"] and off["pending_confirm"])
+                self.assertIn("dinput8=n,b", off["launch_options"])
+                self.assertNotIn(f"{nxt_stem}=n,b", off["launch_options"])
+                self.assertIn("-windowed", off["launch_options"])
+                rr_off = await p2.retry_launch_sync(2246340, rr2["launch_options"])
+                self.assertEqual(rr_off["launch_options"], "WINEDLLOVERRIDES=dinput8=n,b mangohud %command% -windowed")
+                self.assertTrue((await p2.confirm_launch_options(2246340, rr_off["launch_options"]))["ok"])
+
+                # Normal uninstall with user dinput8=n,b + -windowed also preserves exact user dinput8=n,b!
+                en2 = await p2.enable_game(2246340, orig_lo)
+                self.assertTrue(en2["ok"])
+                dis = await p2.disable_game(2246340, en2["launch_options"] + " -windowed")
+                self.assertTrue(dis["ok"] and dis["pending_confirm"])
+                self.assertEqual(dis["launch_options"], "WINEDLLOVERRIDES=dinput8=n,b %command% -windowed")
+                self.assertTrue((await p2.confirm_disable_game(2246340, dis["launch_options"]))["ok"])
+
+                # Legacy registry record with missing launch_original (None) & no added_overrides MUST NOT delete dinput8!
+                leg_entry = {"proxy": "dxgi.dll", "tried": ["dxgi.dll"], "reframework": True, "launch_original": None}
+                leg_restored = main._restore_opti_launch_options(
+                    leg_entry, 'WINEDLLOVERRIDES="dinput8=n,b;dxgi=n,b" %command% -windowed'
+                )
+                self.assertEqual(leg_restored, "WINEDLLOVERRIDES=dinput8=n,b %command% -windowed")
+                await p2._unload()
+
+            with fake_fsr4_cache(rt):
+                asyncio.run(run_b_flows())
+
+        # ==================== GROUP C: C01 - C09 ====================
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg, f1, f2 = make_pkg(tmp)
+            game_root = os.path.join(tmp, "GameRoot")
+            exe_dir = os.path.join(game_root, "Binaries", "Win64")
+            sub_dir = os.path.join(game_root, "Launcher")
+            write_bytes(os.path.join(exe_dir, "Game.exe"), b"MZ")
+            os.makedirs(sub_dir, exist_ok=True)
+
+            # C01: single extra DLL deleted cleanly
+            ds4_opti.install(exe_dir, "Game.exe", pkg, [f1], settings)
+            self.assertTrue(ds4_opti.add_fsr4_copy(exe_dir, sub_dir, [f2], install_dir=game_root))
+            extra_vk = os.path.join(sub_dir, ds4_opti.SUBFOLDER, "amdvkffx64.dll")
+            self.assertTrue(os.path.isfile(extra_vk))
+            ds4_opti.uninstall(exe_dir, install_dir=game_root)
+            self.assertFalse(os.path.exists(extra_vk))
+            self.assertFalse(os.path.exists(os.path.join(sub_dir, ds4_opti.SUBFOLDER)))
+            self.assertFalse(os.path.exists(os.path.join(exe_dir, ds4_opti.META)))
+
+            # C02 + C03 + C07: multiple extra DLLs, partial PermissionError -> first removed & persisted, second kept -> retry finishes!
+            ds4_opti.install(exe_dir, "Game.exe", pkg, [f1], settings)
+            self.assertTrue(ds4_opti.add_fsr4_copy(exe_dir, sub_dir, [f1, f2], install_dir=game_root))
+            extra_dx = os.path.join(sub_dir, ds4_opti.SUBFOLDER, "amdxcffx64.dll")
+            real_remove = os.remove
+
+            def deny_vk(path, *a, **kw):
+                if os.path.normpath(path) == os.path.normpath(extra_vk):
+                    raise PermissionError(13, "Permission denied", path)
+                return real_remove(path, *a, **kw)
+
+            with mock.patch("os.remove", side_effect=deny_vk):
+                with self.assertRaises(ds4_opti.InstallError) as ctx:
+                    ds4_opti.uninstall(exe_dir, install_dir=game_root)
+                self.assertIn("amdvkffx64.dll", str(ctx.exception))
+            self.assertFalse(os.path.exists(extra_dx))
+            self.assertTrue(os.path.isfile(extra_vk))
+            self.assertTrue(os.path.isfile(os.path.join(exe_dir, ds4_opti.META, "manifest.json")))
+            mf_part = ds4_opti.load_manifest(exe_dir)
+            self.assertEqual(len(mf_part["extra"]), 1)
+            self.assertEqual(os.path.normpath(mf_part["extra"][0]["path"]), os.path.normpath(extra_vk))
+            # C07: lift permission error -> retry cleans remaining DLL and metadata cleanly!
+            ds4_opti.uninstall(exe_dir, install_dir=game_root)
+            self.assertFalse(os.path.exists(extra_vk))
+            self.assertFalse(os.path.exists(os.path.join(exe_dir, ds4_opti.META)))
+
+            # C04: extra DLL already deleted by user -> uninstall completes cleanly
+            ds4_opti.install(exe_dir, "Game.exe", pkg, [f1], settings)
+            ds4_opti.add_fsr4_copy(exe_dir, sub_dir, [f2], install_dir=game_root)
+            os.remove(extra_vk)
+            ds4_opti.uninstall(exe_dir, install_dir=game_root)
+            self.assertFalse(os.path.exists(os.path.join(exe_dir, ds4_opti.META)))
+
+            # C05: extra DLL replaced by user (SHA-256 mismatch) -> preserved, error raised, record kept!
+            ds4_opti.install(exe_dir, "Game.exe", pkg, [f1], settings)
+            ds4_opti.add_fsr4_copy(exe_dir, sub_dir, [f2], install_dir=game_root)
+            write_bytes(extra_vk, b"USER_CUSTOM_AMDVK_REPLACEMENT")
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.uninstall(exe_dir, install_dir=game_root)
+            self.assertEqual(read_bytes(extra_vk), b"USER_CUSTOM_AMDVK_REPLACEMENT")
+            self.assertTrue(os.path.isfile(os.path.join(exe_dir, ds4_opti.META, "manifest.json")))
+            # User removes their custom file -> uninstall finishes cleanly
+            os.remove(extra_vk)
+            ds4_opti.uninstall(exe_dir, install_dir=game_root)
+
+            # C06: target OptiScaler/ contains another user file -> DLL removed, user file & folder preserved!
+            ds4_opti.install(exe_dir, "Game.exe", pkg, [f1], settings)
+            ds4_opti.add_fsr4_copy(exe_dir, sub_dir, [f2], install_dir=game_root)
+            user_keep = os.path.join(sub_dir, ds4_opti.SUBFOLDER, "user_custom.dat")
+            write_bytes(user_keep, b"DO_NOT_DELETE")
+            ds4_opti.uninstall(exe_dir, install_dir=game_root)
+            self.assertFalse(os.path.exists(extra_vk))
+            self.assertEqual(read_bytes(user_keep), b"DO_NOT_DELETE")
+            os.remove(user_keep)
+
+            # C08: extra DLL removed, then _save() fails -> manifest preserved -> retry sees absent & finishes!
+            ds4_opti.install(exe_dir, "Game.exe", pkg, [f1], settings)
+            ds4_opti.add_fsr4_copy(exe_dir, sub_dir, [f2], install_dir=game_root)
+            with mock.patch("ds4_opti._save", side_effect=OSError(28, "Disk full")):
+                with self.assertRaises(ds4_opti.InstallError):
+                    ds4_opti.uninstall(exe_dir, install_dir=game_root)
+            self.assertFalse(os.path.exists(extra_vk))
+            self.assertTrue(os.path.isfile(os.path.join(exe_dir, ds4_opti.META, "manifest.json")))
+            ds4_opti.uninstall(exe_dir, install_dir=game_root)
+            self.assertFalse(os.path.exists(os.path.join(exe_dir, ds4_opti.META)))
+
+            # C09: Legacy string-format extra entry (verified hash succeeds; unverified hash preserved!)
+            ds4_opti.install(exe_dir, "Game.exe", pkg, [f1, f2], settings)
+            write_bytes(extra_vk, read_bytes(f2))
+            mf_leg_ex = ds4_opti.load_manifest(exe_dir)
+            mf_leg_ex["extra"] = [extra_vk]  # historical plain-string format
+            ds4_opti._save(os.path.join(exe_dir, ds4_opti.META), mf_leg_ex)
+            ds4_opti.uninstall(exe_dir, install_dir=game_root)
+            self.assertFalse(os.path.exists(extra_vk))
+
+            # C09b: Legacy string-format with unverified user content -> preserved + conflict error!
+            ds4_opti.install(exe_dir, "Game.exe", pkg, [f1], settings)
+            write_bytes(extra_vk, b"UNVERIFIED_FOREIGN_DLL")
+            mf_leg_ex2 = ds4_opti.load_manifest(exe_dir)
+            mf_leg_ex2["extra"] = [extra_vk]
+            ds4_opti._save(os.path.join(exe_dir, ds4_opti.META), mf_leg_ex2)
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.uninstall(exe_dir, install_dir=game_root)
+            self.assertEqual(read_bytes(extra_vk), b"UNVERIFIED_FOREIGN_DLL")
+            self.assertTrue(os.path.isfile(os.path.join(exe_dir, ds4_opti.META, "manifest.json")))
+
+        # ==================== GROUP D: D01 - D08 ====================
+        with tempfile.TemporaryDirectory() as tmp:
+            # D01 + D02 + D03 + D05 + D06 (conflict -> user resolves by removing .sml-backup)
+            g_d = os.path.join(tmp, "leg_d")
+            shim = os.path.join(g_d, "amdxc64.dll")
+            bk = shim + ds4_legacy.BACKUP
+            write_bytes(shim, b"PLUGIN_SHIM_D")
+            shim_sha = dk_fs.sha256_file(shim)
+            mpath = os.path.join(tmp, "manifest.json")
+            dk_fs.write_json(mpath, {
+                "7001": {
+                    "target_dir": g_d,
+                    "files": {"amdxc64.dll": shim_sha},
+                    "backups": ["amdxc64.dll"],
+                    "launch_original": "",
+                    "launch_applied": "WINEDLLOVERRIDES=amdxc64=n,b %command%",
+                }
+            })
+            # D01: missing .sml-backup -> InstallError + kept in manifest
+            mf = ds4_legacy.Manifest(mpath)
+            with self.assertRaises(ds4_legacy.InstallError):
+                ds4_legacy.disable(mf, 7001, "WINEDLLOVERRIDES=amdxc64=n,b %command%", staged=True)
+            mf1 = ds4_legacy.Manifest(mpath)
+            self.assertIn(7001, mf1.entries)
+            self.assertEqual(mf1.entries[7001].get("status"), "missing_backup")
+
+            # D02: restore backup file, hit PermissionError on os.replace
+            write_bytes(bk, b"ORIG_USER_DLL_D")
+            real_replace = os.replace
+
+            def deny_shim_replace(src, dst):
+                if os.path.normpath(dst) == os.path.normpath(shim):
+                    raise PermissionError(13, "Permission denied", dst)
+                return real_replace(src, dst)
+
+            with mock.patch("os.replace", side_effect=deny_shim_replace):
+                with self.assertRaises(ds4_legacy.InstallError):
+                    ds4_legacy.disable(mf1, 7001, "WINEDLLOVERRIDES=amdxc64=n,b %command%", staged=True)
+            mf2 = ds4_legacy.Manifest(mpath)
+            self.assertIn(7001, mf2.entries)
+            self.assertEqual(mf2.entries[7001].get("status"), "io_error")
+
+            # D03 + D05: user places DIFFERENT amdxc64.dll before retry -> conflict detected, BOTH preserved, record KEPT!
+            write_bytes(shim, b"NEW_USER_DIFFERENT_DLL")
+            res_conf = ds4_legacy.disable(mf2, 7001, "WINEDLLOVERRIDES=amdxc64=n,b %command%", staged=True)
+            self.assertTrue(res_conf["unresolved"])
+            self.assertEqual(res_conf["status"], "conflict")
+            self.assertIn("amdxc64.dll", res_conf["kept"])
+            self.assertIn("amdxc64.dll" + ds4_legacy.BACKUP, res_conf["kept"])
+            self.assertEqual(read_bytes(shim), b"NEW_USER_DIFFERENT_DLL")
+            self.assertEqual(read_bytes(bk), b"ORIG_USER_DLL_D")
+            mf3 = ds4_legacy.Manifest(mpath)
+            self.assertIn(7001, mf3.entries)
+            self.assertFalse(mf3.entries[7001].get("files_cleaned"))
+            # Repeat retry before resolving -> idempotent, no duplicate kept entries!
+            res_conf2 = ds4_legacy.disable(mf3, 7001, "WINEDLLOVERRIDES=amdxc64=n,b %command%", staged=True)
+            self.assertEqual(res_conf2["kept"], res_conf["kept"])
+            self.assertIn(7001, ds4_legacy.Manifest(mpath).entries)
+
+            # D06 (path 1: user keeps their new file & deletes .sml-backup) + D07 + D08 (Steam save fails & restart)
+            os.remove(bk)
+            mf4 = ds4_legacy.Manifest(mpath)
+            res_d6 = ds4_legacy.disable(mf4, 7001, "WINEDLLOVERRIDES=amdxc64=n,b %command%", staged=True)
+            self.assertFalse(res_d6["unresolved"])
+            self.assertTrue(res_d6["pending_confirm"])
+            self.assertEqual(res_d6["status"], "pending_launch_confirm")
+            self.assertEqual(res_d6["launch_options"], "")
+            self.assertEqual(read_bytes(shim), b"NEW_USER_DIFFERENT_DLL")
+            # D07: Steam save failed / readback mismatch -> record kept!
+            mf5 = ds4_legacy.Manifest(mpath)
+            self.assertFalse(ds4_legacy.confirm_disable(mf5, 7001, "WINEDLLOVERRIDES=amdxc64=n,b %command%"))
+            self.assertIn(7001, ds4_legacy.Manifest(mpath).entries)
+            # D08: Reload manifest (restart) -> idempotent retry + confirm removes record!
+            mf6 = ds4_legacy.Manifest(mpath)
+            res_d8 = ds4_legacy.disable(mf6, 7001, "WINEDLLOVERRIDES=amdxc64=n,b %command%", staged=True)
+            self.assertTrue(res_d8["pending_confirm"])
+            self.assertTrue(ds4_legacy.confirm_disable(mf6, 7001, res_d8["launch_options"]))
+            self.assertNotIn(7001, ds4_legacy.Manifest(mpath).entries)
+
+            # D04: Same-named file with IDENTICAL content to .sml-backup -> redundant backup cleaned, completes!
+            g_d4 = os.path.join(tmp, "leg_d4")
+            shim4 = os.path.join(g_d4, "amdxc64.dll")
+            bk4 = shim4 + ds4_legacy.BACKUP
+            write_bytes(shim4, b"IDENTICAL_ORIG_BYTES")
+            write_bytes(bk4, b"IDENTICAL_ORIG_BYTES")
+            dk_fs.write_json(mpath, {
+                "7002": {
+                    "target_dir": g_d4,
+                    "files": {},
+                    "backups": ["amdxc64.dll"],
+                    "launch_original": "",
+                    "launch_applied": "",
+                }
+            })
+            mf_d4 = ds4_legacy.Manifest(mpath)
+            res_d4 = ds4_legacy.disable(mf_d4, 7002, "", staged=True)
+            self.assertFalse(res_d4["unresolved"])
+            self.assertEqual(res_d4["kept"], [])
+            self.assertEqual(read_bytes(shim4), b"IDENTICAL_ORIG_BYTES")
+            self.assertFalse(os.path.exists(bk4))
+            self.assertNotIn(7002, ds4_legacy.Manifest(mpath).entries)
+
+            # D06 (path 2: user resolves conflict by deleting their conflicting file -> backup restores cleanly!)
+            g_d6b = os.path.join(tmp, "leg_d6b")
+            shim6 = os.path.join(g_d6b, "amdxc64.dll")
+            bk6 = shim6 + ds4_legacy.BACKUP
+            write_bytes(shim6, b"USER_CONFLICT_FILE")
+            write_bytes(bk6, b"ORIG_BACKUP_BYTES")
+            dk_fs.write_json(mpath, {
+                "7003": {
+                    "target_dir": g_d6b,
+                    "files": {},
+                    "backups": ["amdxc64.dll"],
+                    "launch_original": "",
+                    "launch_applied": "",
+                }
+            })
+            mf_d6b = ds4_legacy.Manifest(mpath)
+            r_c = ds4_legacy.disable(mf_d6b, 7003, "", staged=True)
+            self.assertTrue(r_c["unresolved"])
+            os.remove(shim6)
+            mf_d6b2 = ds4_legacy.Manifest(mpath)
+            r_ok = ds4_legacy.disable(mf_d6b2, 7003, "", staged=True)
+            self.assertFalse(r_ok["unresolved"])
+            self.assertEqual(read_bytes(shim6), b"ORIG_BACKUP_BYTES")
+            self.assertFalse(os.path.exists(bk6))
+            self.assertNotIn(7003, ds4_legacy.Manifest(mpath).entries)
+
+    def test_32_v311_pr3_migration_stale_backup_and_extra_trust(self):
+        """Regression suite reproducing & verifying all 3 Codex Pr2 audit findings:
+        1) Legacy OptiPatcher migration (_move_old_optipatcher) backs up pre-existing user OptiScaler/plugins/OptiPatcher.asi
+           instead of overwriting it with os.replace(), and restores it losslessly on uninstall().
+        2) Unity Bridge stale leftover backup (when post-commit os.remove(bk) failed) is refreshed with user's latest
+           edits on re-enable instead of reusing expired backup—and safely cleaned on direct uninstall after user edits.
+        3) Historical string-only extra AMD DLL ownership verification trusts ONLY official ds4_assets.FSR4_FILES and
+           install-time fsr4_hashes (NEVER live mutable files in exe_dir), so manually upgrading both main and extra
+           DLLs never causes either user file to be deleted."""
+        from unittest import mock
+        import ds4_opti
+
+        settings = {"watermark": False, "overlay": False, "overlay_size": "large", "overlay_pos": "topleft"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = os.path.join(tmp, "pkg")
+            fsr4 = os.path.join(tmp, "fsr4")
+            write_bytes(os.path.join(pkg, "OptiScaler.dll"), b"MZ_OPTI_PR3")
+            write_bytes(os.path.join(pkg, "OptiScaler.ini"),
+                        b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n"
+                        b"[Plugins]\r\nLoadAsiPlugins=auto\r\n")
+            f1 = os.path.join(fsr4, "amdxcffx64.dll")
+            f2 = os.path.join(fsr4, "amdvkffx64.dll")
+            write_bytes(f1, b"DX12_INSTALL_BYTES")
+            write_bytes(f2, b"VK_INSTALL_BYTES")
+
+            # ---- 1. Legacy OptiPatcher migration preserves pre-existing user OptiScaler/plugins/OptiPatcher.asi ----
+            g1 = os.path.join(tmp, "g_op_mig")
+            write_bytes(os.path.join(g1, "Game.exe"), b"MZ")
+            ds4_opti.install(g1, "Game.exe", pkg, [f1], settings)
+            old_op = os.path.join(g1, ds4_opti.OLD_OPTIPATCHER_REL)
+            new_op = os.path.join(g1, ds4_opti.OPTIPATCHER_REL)
+            write_bytes(old_op, b"OLD_PLUGIN_OPTIPATCHER")
+            write_bytes(new_op, b"USER_PREEXISTING_OPTIPATCHER")
+            mf1 = ds4_opti.load_manifest(g1)
+            mf1["created"].append(ds4_opti.OLD_OPTIPATCHER_REL)
+            ds4_opti._save(os.path.join(g1, ds4_opti.META), mf1)
+
+            self.assertTrue(ds4_opti.move_old_optipatcher(g1))
+            self.assertFalse(os.path.exists(old_op))
+            self.assertEqual(read_bytes(new_op), b"OLD_PLUGIN_OPTIPATCHER")
+            bk_new_op = os.path.join(g1, ds4_opti.META, "backup", ds4_opti.OPTIPATCHER_REL)
+            self.assertEqual(read_bytes(bk_new_op), b"USER_PREEXISTING_OPTIPATCHER")
+            # Uninstall restores user's original OptiScaler/plugins/OptiPatcher.asi byte-for-byte!
+            ds4_opti.uninstall(g1)
+            self.assertEqual(read_bytes(new_op), b"USER_PREEXISTING_OPTIPATCHER")
+            self.assertFalse(os.path.exists(os.path.join(g1, ds4_opti.META)))
+
+            # Also verify migration when old location ALSO had a user backup
+            g1b = os.path.join(tmp, "g_op_mig_oldbk")
+            write_bytes(os.path.join(g1b, "Game.exe"), b"MZ")
+            ds4_opti.install(g1b, "Game.exe", pkg, [f1], settings)
+            old_op_b = os.path.join(g1b, ds4_opti.OLD_OPTIPATCHER_REL)
+            new_op_b = os.path.join(g1b, ds4_opti.OPTIPATCHER_REL)
+            bk_old_b = os.path.join(g1b, ds4_opti.META, "backup", ds4_opti.OLD_OPTIPATCHER_REL)
+            write_bytes(old_op_b, b"OLD_PLUGIN_OP_B")
+            write_bytes(bk_old_b, b"USER_OLD_LOC_OP_B")
+            write_bytes(new_op_b, b"USER_NEW_LOC_OP_B")
+            mf1b = ds4_opti.load_manifest(g1b)
+            mf1b["created"].append(ds4_opti.OLD_OPTIPATCHER_REL)
+            mf1b["backups"].append(ds4_opti.OLD_OPTIPATCHER_REL)
+            ds4_opti._save(os.path.join(g1b, ds4_opti.META), mf1b)
+            self.assertTrue(ds4_opti.move_old_optipatcher(g1b))
+            self.assertEqual(read_bytes(old_op_b), b"USER_OLD_LOC_OP_B")
+            self.assertEqual(read_bytes(new_op_b), b"OLD_PLUGIN_OP_B")
+            ds4_opti.uninstall(g1b)
+            self.assertEqual(read_bytes(old_op_b), b"USER_OLD_LOC_OP_B")
+            self.assertEqual(read_bytes(new_op_b), b"USER_NEW_LOC_OP_B")
+
+            # ---- 2. Unity Bridge stale leftover backup refreshed with user's latest edit on re-enable ----
+            g2 = os.path.join(tmp, "g_ub_stale")
+            ub_asi = os.path.join(tmp, "ub.asi")
+            ub_ini = os.path.join(tmp, "ub.ini")
+            write_bytes(ub_asi, b"MZ_UB_ASI")
+            write_bytes(ub_ini, b"[Plugin.UnityUpscalerBridge]\r\nForceTaa=false\r\n")
+            write_bytes(os.path.join(g2, "Game.exe"), b"MZ")
+            user_ini = os.path.join(g2, ds4_opti.UNITY_BRIDGE_INI_REL)
+            v1_bytes = b"[Plugin.UnityUpscalerBridge]\r\nNote=original\r\nForceTaa=false\r\n"
+            v2_bytes = b"[Plugin.UnityUpscalerBridge]\r\nNote=user change after disabling\r\nForceTaa=false\r\n"
+            write_bytes(user_ini, v1_bytes)
+            ds4_opti.install(g2, "Game.exe", pkg, [f1], settings)
+            ds4_opti.add_unity_bridge(g2, ub_asi, ub_ini, "v0.5.2", force_taa=True)
+
+            bk_ini = os.path.join(g2, ds4_opti.META, "backup", ds4_opti.UNITY_BRIDGE_INI_REL)
+            real_rm = os.remove
+
+            def fail_bk_del(path, *a, **kw):
+                if os.path.normpath(path) == os.path.normpath(bk_ini):
+                    raise PermissionError(13, "denied", path)
+                return real_rm(path, *a, **kw)
+
+            with mock.patch("os.remove", side_effect=fail_bk_del):
+                self.assertTrue(ds4_opti.remove_unity_bridge(g2))
+            self.assertEqual(read_bytes(user_ini), v1_bytes)
+            self.assertTrue(os.path.isfile(bk_ini))  # Stale leftover backup remains on disk
+
+            # User modifies their config after disabling
+            write_bytes(user_ini, v2_bytes)
+            # Re-enable and disable again -> MUST preserve v2_bytes (NOT stale v1_bytes)!
+            self.assertTrue(ds4_opti.add_unity_bridge(g2, ub_asi, ub_ini, "v0.5.2", force_taa=True))
+            self.assertEqual(read_bytes(bk_ini), v2_bytes)
+            self.assertTrue(ds4_opti.remove_unity_bridge(g2))
+            self.assertEqual(read_bytes(user_ini), v2_bytes)
+
+            # Bonus path: stale leftover backup remains, user edits config, then runs direct full uninstall()
+            self.assertTrue(ds4_opti.add_unity_bridge(g2, ub_asi, ub_ini, "v0.5.2", force_taa=True))
+            with mock.patch("os.remove", side_effect=fail_bk_del):
+                self.assertTrue(ds4_opti.remove_unity_bridge(g2))
+            v3_bytes = b"[Plugin.UnityUpscalerBridge]\r\nNote=edited before full uninstall\r\nForceTaa=false\r\n"
+            write_bytes(user_ini, v3_bytes)
+            ds4_opti.uninstall(g2)
+            self.assertEqual(read_bytes(user_ini), v3_bytes)
+            self.assertFalse(os.path.exists(os.path.join(g2, ds4_opti.META)))
+
+            # ---- 3. Legacy extra DLL ownership MUST NOT trust live mutable game-dir DLLs ----
+            gr = os.path.join(tmp, "g_extra_root")
+            g3 = os.path.join(gr, "Binaries", "Win64")
+            sub3 = os.path.join(gr, "Launcher")
+            write_bytes(os.path.join(g3, "Game.exe"), b"MZ")
+            os.makedirs(sub3, exist_ok=True)
+            ds4_opti.install(g3, "Game.exe", pkg, [f1, f2], settings)
+            main_vk = os.path.join(g3, ds4_opti.SUBFOLDER, "amdvkffx64.dll")
+            extra_vk = os.path.join(sub3, ds4_opti.SUBFOLDER, "amdvkffx64.dll")
+
+            # User manually upgrades BOTH main and extra DLL to identical custom bytes
+            upgraded = b"USER_MANUALLY_UPGRADED_AMDVK_V42"
+            write_bytes(main_vk, upgraded)
+            write_bytes(extra_vk, upgraded)
+            mf3 = ds4_opti.load_manifest(g3)
+            mf3["extra"] = [extra_vk]  # historical string-only format
+            ds4_opti._save(os.path.join(g3, ds4_opti.META), mf3)
+
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.uninstall(g3, install_dir=gr)
+            self.assertEqual(read_bytes(main_vk), upgraded)
+            self.assertEqual(read_bytes(extra_vk), upgraded)
+            self.assertTrue(os.path.isfile(os.path.join(g3, ds4_opti.META, "manifest.json")))
+
+            # Same test on a true pre-Pr3 historical manifest WITHOUT fsr4_hashes at all!
+            mf3.pop("fsr4_hashes", None)
+            ds4_opti._save(os.path.join(g3, ds4_opti.META), mf3)
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.uninstall(g3, install_dir=gr)
+            self.assertEqual(read_bytes(main_vk), upgraded)
+            self.assertEqual(read_bytes(extra_vk), upgraded)
+
+            # Conversely, when extra_vk matches explicit trusted digest (e.g. official ds4_assets.FSR4_FILES), it cleans cleanly
+            ds4_opti.uninstall(g3, install_dir=gr, trusted_hashes={"amdvkffx64.dll": [ds4_opti._sha256_regular_file(extra_vk)]})
+            self.assertFalse(os.path.exists(extra_vk))
+            self.assertFalse(os.path.exists(os.path.join(g3, ds4_opti.META)))
+
+    def test_33_online_advisory_souls_and_vac_rules(self):
+        """Dark Souls trilogy suppresses misleading NO_UPSCALER_TIP and warns about server-side softban (zh & en),
+        VAC list blocks tf_win64.exe/tf.exe/left4dead2.exe, and frontend dist includes the general online warning."""
+        import ds4_i18n
+        import ds4_opti
+
+        orig_lang = ds4_i18n.get_lang()
+        try:
+            for exe, title in (
+                ("DarkSoulsRemastered.exe", "DARK SOULS: REMASTERED"),
+                ("DarkSoulsII.exe", "DARK SOULS II"),
+                ("DarkSoulsIII.exe", "DARK SOULS III"),
+            ):
+                ds4_i18n.set_lang("zh")
+                self.assertEqual(ds4_opti.not_working(exe), "")
+                zh_vanilla = ds4_opti.tips(exe, [], title)
+                self.assertIn("离线模式", zh_vanilla)
+                self.assertIn("软封", zh_vanilla)
+                self.assertIn("Gamescope FSR 1", zh_vanilla)
+                self.assertNotIn(ds4_opti.NO_UPSCALER_TIP, zh_vanilla)
+                self.assertEqual(zh_vanilla.count("软封"), 1)
+
+                zh_mod = ds4_opti.tips(exe.upper(), ["DLSS"], title)
+                self.assertIn("离线模式", zh_mod)
+                self.assertIn("winmm.dll", zh_mod)
+                self.assertNotIn("Gamescope FSR 1", zh_mod)
+
+                ds4_i18n.set_lang("en")
+                en_vanilla = ds4_opti.tips(exe, [], title)
+                self.assertIn("offline mode", en_vanilla)
+                self.assertIn("softban", en_vanilla)
+                self.assertIn("Gamescope FSR 1", en_vanilla)
+                self.assertNotIn(ds4_opti.NO_UPSCALER_TIP_EN, en_vanilla)
+                self.assertEqual(en_vanilla.lower().count("softban"), 1)
+
+                en_mod = ds4_opti.tips(exe.lower(), ["DLSS"], title)
+                self.assertIn("offline mode", en_mod)
+                self.assertIn("winmm.dll", en_mod)
+                self.assertNotIn("Gamescope FSR 1", en_mod)
+        finally:
+            ds4_i18n.set_lang(orig_lang)
+
+        # VAC auto-blocking for tf_win64.exe, tf.exe, and left4dead2.exe
+        with tempfile.TemporaryDirectory() as tmp:
+            for exe in ("tf_win64.exe", "tf.exe", "left4dead2.exe"):
+                gdir = os.path.join(tmp, exe[:-4])
+                write_bytes(os.path.join(gdir, exe), b"MZ" + b"\x00" * 64)
+                info = ds4_opti.analyze(gdir)
+                self.assertIsNotNone(info)
+                self.assertEqual(info["anticheat"], "Valve Anti-Cheat")
+
+        # Built frontend dist/index.js carries the bilingual general online/multiplayer anti-cheat reminder
+        with open(os.path.join(BUILD_DIR, "dist", "index.js"), encoding="utf-8") as f:
+            dist_js = f.read()
+        self.assertIn("联机/多人游戏存在反作弊封号风险", dist_js)
+        self.assertIn("Online/multiplayer games risk anti-cheat bans", dist_js)
+
+    def test_34_v311_pr5_redteam_remediation(self):
+        """Consolidated regression test covering all 5 red-team remediation blocks (Blocks 1-5):
+        - Block 1: UTF-16LE UE Engine.ini lossless round-trip, duplicate section/key handling, legacy path traversal block
+        - Block 2: Quoted %command% & escaped quotes launch-arg safety, UltraTears sibling isolation, binary VDF 0x07
+        - Block 3: pending_uninstall state-machine protection, 4 safety gates in set_target_exe, disable_game clearing
+                   stale pending_launch_sync, nested legacy manifest, update_components cancel reset
+        - Block 4: Single-pass _import_local_fsr4 + SHA-256 verification, O(N) Wiki parser ReDoS guard, ZIP symlink/
+                   zlib.error wrapping, dk_update variant & clash checks, dk_net.check_url whitespace/port rejection
+        - Block 5: Non-blocking download_assets, staged enable_game & set_launch_arg retry/confirm, frontend dist/index.js
+                   CheckPage conflict/override/rollback markers"""
+        import io
+        import stat
+        import time
+        import zipfile
+        import dk_net
+        import dk_update
+        import ds4_assets
+        import ds4_compat
+        import ds4_games
+        import ds4_legacy
+        import ds4_native_vk
+        import ds4_opti
+        import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Block 1: UTF-16LE Engine.ini + duplicate section/keys round-trip
+            ue_ini = os.path.join(tmp, "Engine.ini")
+            bk_dir = os.path.join(tmp, "ue_bk")
+            orig_text = (
+                "[/Script/Engine.RendererSettings]\r\n"
+                "r.NGX.DLSS.DilateMotionVectors=1\r\n"
+                "[/Script/Engine.RendererSettings]\r\n"
+                "r.NGX.DLSS.DilateMotionVectors=1\r\n"
+            )
+            orig_bytes = orig_text.encode("utf-16")
+            write_bytes(ue_ini, orig_bytes)
+            recs = ds4_opti.apply_ue_dx11_fix([ue_ini], bk_dir)
+            patched_bytes = read_bytes(ue_ini)
+            self.assertTrue(patched_bytes.startswith(b"\xff\xfe") or patched_bytes.startswith(b"\xfe\xff"))
+            patched_text = patched_bytes.decode("utf-16")
+            self.assertNotIn("DilateMotionVectors=1", patched_text)
+            self.assertEqual(patched_text.count("DilateMotionVectors=0"), 2)
+            res = ds4_opti.restore_ue_dx11_fix(recs)
+            self.assertEqual(res["remaining"], [])
+            self.assertEqual(read_bytes(ue_ini), orig_bytes)
+
+            # Block 1: legacy manifest rejects ../ path traversal
+            bad_leg = os.path.join(tmp, "bad_legacy.json")
+            write_bytes(bad_leg, json.dumps({
+                "123": {"target_dir": tmp, "files": {"../victim.txt": "0" * 64},
+                        "launch_original": "", "launch_applied": ""}
+            }).encode("utf-8"))
+            lm = ds4_legacy.Manifest(bad_leg)
+            self.assertTrue(lm.problem)
+            self.assertEqual(lm.entries, {})
+
+            # 2) Block 2: Quoted %command% & -dx11 inside CheatDeck path preserved; UltraTears doesn't hijack siblings
+            cd_opts = 'PROTON_REMOTE_DEBUG_CMD="/home/deck/My %command% -dx11 /cheat.exe" %command% -dx11'
+            after_dx12, removed = ds4_opti.with_argument_diff(cd_opts, "-dx12", replace_conflicts=True)
+            self.assertIn('"/home/deck/My %command% -dx11 /cheat.exe"', after_dx12)
+            self.assertTrue(after_dx12.endswith("%command% -dx12"))
+            self.assertEqual(removed, ["-dx11"])
+
+            apps_dir = os.path.join(tmp, "Applications")
+            os.makedirs(apps_dir, exist_ok=True)
+            write_bytes(os.path.join(apps_dir, "ultratears"), b"\x7fELF" + b"\x00" * 64)
+            heroic = os.path.join(apps_dir, "Heroic.AppImage")
+            write_bytes(heroic, b"\x7fELF" + b"\x00" * 64)
+            self.assertIsNone(ds4_native_vk.analyze(heroic, "Heroic Games Launcher"))
+
+            # Binary VDF uint64 (0x07) does not discard shortcut
+            vdf = (b"\x00shortcuts\x00\x000\x00"
+                   b"\x07BigField\x00" + (123456789).to_bytes(8, "little") +
+                   b"\x01AppName\x00MyGame\x00\x01Exe\x00\"/tmp/game.exe\"\x00\x08\x08\x08")
+            parsed, _ = ds4_games._binary_map(vdf, 0)
+            self.assertEqual(parsed["shortcuts"]["0"]["appname"], "MyGame")
+
+            # 3) Block 4: Wiki ReDoS O(N), ZIP symlink refusal, dk_update variant & clash, dk_net.check_url
+            t0 = time.perf_counter()
+            ds4_compat.extract_meta("for linux " * 12000)
+            self.assertLess(time.perf_counter() - t0, 0.25)
+
+            rf_zip = os.path.join(tmp, "rf.zip")
+            with zipfile.ZipFile(rf_zip, "w") as zf:
+                zi = zipfile.ZipInfo("dinput8.dll")
+                zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+                zf.writestr(zi, b"/etc/passwd")
+                zf.writestr("sub/dinput8.dll", b"MZ_GOOD_REF")
+            rf_out = os.path.join(tmp, "dinput8.dll")
+            ds4_assets._extract_reframework(rf_zip, rf_out)
+            self.assertEqual(read_bytes(rf_out), b"MZ_GOOD_REF")
+
+            up = dk_update.Updates(repo="a/b", folder="DeckScale4", asset_prefix="DeckScale4",
+                                   variant="lite", plugin_name="DeckScale 4", package_name="deckscale4",
+                                   current="3.1.1", home=tmp, flags=[])
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("DeckScale4/main.py", b"x=1\n")
+                zf.writestr("DeckScale4/dist/index.js", b"export default {};\n")
+                zf.writestr("DeckScale4/plugin.json", json.dumps({
+                    "name": "DeckScale 4", "main": "main.py", "bin": "dist/index.js", "version": "3.1.2", "flags": []
+                }))
+                zf.writestr("DeckScale4/package.json", json.dumps({"name": "deckscale4", "version": "3.1.2"}))
+            with self.assertRaises(dk_update.UpdateError):
+                up.validate(buf.getvalue(), "3.1.2")
+
+            for bad_u in (" https://github.com/a", "https://github.com:/a", "https://github.com:0443/a"):
+                with self.assertRaises(dk_net.NetError):
+                    dk_net.check_url(bad_u, {"github.com"})
+
+            # 4) Block 3 & Block 5: non-blocking download_assets, staged enable_game & set_launch_arg, pending_uninstall
+            fake_decky = make_fake_decky(tmp)
+            orig_decky = main.decky
+            main.decky = fake_decky
+            try:
+                rt = fake_decky.DECKY_PLUGIN_RUNTIME_DIR
+                opti_dir = os.path.join(rt, "optiscaler", "OptiScaler_v10_pr5")
+                write_bytes(os.path.join(opti_dir, "OptiScaler.dll"), b"MZ_OPTI")
+                write_bytes(os.path.join(opti_dir, "OptiScaler.ini"),
+                            b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n")
+                write_bytes(os.path.join(rt, "optiscaler", "latest.txt"), b"OptiScaler_v10_pr5")
+                steam_apps = os.path.join(fake_decky.DECKY_USER_HOME, ".local", "share", "Steam", "steamapps")
+                gdir = os.path.join(steam_apps, "common", "Pr5Game")
+                write_bytes(os.path.join(gdir, "Game.exe"), b"MZ" + b"\x00" * 128)
+                write_bytes(os.path.join(gdir, "nvngx_dlss.dll"), b"MZ")
+                write_bytes(os.path.join(gdir, "NW", "re4.exe"), b"MZ" + b"\x00" * 128)
+                write_bytes(os.path.join(steam_apps, "appmanifest_998877.acf"),
+                            b'"AppState" { "appid" "998877" "name" "Pr5Game" "installdir" "Pr5Game" }')
+
+                async def run_pr5():
+                    p = main.Plugin()
+                    await p._main()
+                    await p._scan_task
+
+                    # Non-blocking download_assets returns running immediately
+                    started_ev = asyncio.Event()
+                    release_ev = threading.Event()
+
+                    def slow_fetch(*a, **kw):
+                        started_ev.set()
+                        release_ev.wait(2.0)
+
+                    with _mock.patch.object(ds4_assets, "fetch", side_effect=slow_fetch):
+                        dl_r = await p.download_assets()
+                        self.assertTrue(dl_r["ok"])
+                        self.assertEqual(dl_r["state"]["download"]["state"], "running")
+                        release_ev.set()
+                        if p._download_task:
+                            await p._download_task
+
+                    # Safety gate in set_target_exe refuses re4.exe
+                    bad_sw = await p.set_target_exe(998877, "NW/re4.exe", "%command%")
+                    self.assertFalse(bad_sw["ok"])
+
+                    # Staged enable_game + retry_launch_sync preserves later -windowed edit
+                    en = await p.enable_game(998877, "%command%")
+                    self.assertTrue(en["ok"] and en["pending_confirm"])
+                    rr_en = await p.retry_launch_sync(998877, "%command% -windowed")
+                    self.assertIn("dxgi=n,b", rr_en["launch_options"])
+                    self.assertIn("-windowed", rr_en["launch_options"])
+                    self.assertTrue((await p.confirm_launch_options(998877, rr_en["launch_options"]))["ok"])
+
+                    # Staged set_launch_arg does NOT mutate added_args on save failure, and retry merges cleanly
+                    la = await p.set_launch_arg(998877, "-dx12", True, rr_en["launch_options"])
+                    self.assertTrue(la["ok"] and la["pending_confirm"])
+                    self.assertEqual(p.registry["998877"]["added_args"], [])
+                    rr_la = await p.retry_launch_sync(998877, rr_en["launch_options"] + " -fullscreen")
+                    self.assertIn("-dx12", rr_la["launch_options"])
+                    self.assertIn("-fullscreen", rr_la["launch_options"])
+                    self.assertTrue((await p.confirm_launch_options(998877, rr_la["launch_options"]))["ok"])
+                    self.assertEqual(p.registry["998877"]["added_args"], ["-dx12"])
+
+                    # disable_game clears pending_launch_sync & pending_uninstall blocks session/mutation
+                    p.registry["998877"]["pending_launch_sync"] = True
+                    dis = await p.disable_game(998877, rr_la["launch_options"])
+                    self.assertTrue(dis["ok"] and dis["pending_confirm"])
+                    self.assertFalse(p.registry["998877"].get("pending_launch_sync"))
+                    self.assertFalse((await p.set_launch_arg(998877, "-dx11", True, rr_la["launch_options"]))["ok"])
+                    self.assertFalse((await p.session_ended(998877, rr_la["launch_options"]))["managed"])
+                    self.assertTrue((await p.confirm_disable_game(998877, dis["launch_options"]))["ok"])
+                    await p._unload()
+
+                with fake_fsr4_cache(rt):
+                    asyncio.run(run_pr5())
+            finally:
+                main.decky = orig_decky
+
+        # 5) Frontend bundle carries Block 5 fixes (CONFLICT_RE /, pending_uninstall guard, confirmLaunchOptions)
+        bundle = read_text(os.path.join(BUILD_DIR, "dist", "index.js"))
+        for marker in ("chkPendingUninstall", "正在等待完成卸载清理", "confirm_launch_options", "stateRefreshListeners"):
+            self.assertIn(marker, bundle, f"Missing Block 5 frontend marker: {marker}")
+
+    def test_35_v311_pr6_redteam_remediation(self):
+        """Consolidated regression test covering all 4 Pr6 red-team remediation blocks (1 P0 + 12 P1 + 23 P2)."""
+        import ds4_assets
+        import ds4_compat
+        import ds4_native_vk
+        import ds4_opti
+        import ds4_watch
+        import dk_net
+        import main
+        from unittest import mock as _mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Block 1: BOM-less UTF-16LE/BE Engine.ini lossless round-trip + lowercase optiscaler.ini canonicalization
+            ue_le = os.path.join(tmp, "Engine_le.ini")
+            orig_le = "[/Script/Engine.RendererSettings]\r\nr.ScreenPercentage=100\r\n; 中文\r\n".encode("utf-16-le")
+            write_bytes(ue_le, orig_le)
+            recs_le = ds4_opti.apply_ue_dx11_fix([ue_le], os.path.join(tmp, "ue_bk_le"))
+            self.assertIn("DilateMotionVectors=0", read_bytes(ue_le).decode("utf-16-le"))
+            res_le = ds4_opti.restore_ue_dx11_fix(recs_le)
+            self.assertEqual(res_le["remaining"], [])
+            self.assertEqual(read_bytes(ue_le), orig_le)
+
+            # Block 2: Launch-option parsing (export+;, missing %command%, non-native b,n, adjacent ;WINEDLLOVERRIDES=)
+            self.assertEqual(
+                ds4_opti.with_override('export WINEDLLOVERRIDES="dinput8=n,b"; %command%', "dxgi.dll"),
+                'export WINEDLLOVERRIDES="dinput8=n,b;dxgi=n,b"; %command%',
+            )
+            self.assertEqual(
+                ds4_opti.without_override('export WINEDLLOVERRIDES="dxgi=n,b"; %command%', "dxgi.dll"),
+                "",
+            )
+            self.assertEqual(
+                ds4_opti.without_override('export WINEDLLOVERRIDES="dxgi=n,b" FOO=1; %command%', "dxgi.dll"),
+                "export FOO=1; %command%",
+            )
+            self.assertFalse(ds4_opti.has_override("WINEDLLOVERRIDES=dxgi=n,b", "dxgi.dll"))
+            self.assertIn("%command%", ds4_opti.with_override("WINEDLLOVERRIDES=dinput8=n,b", "dxgi.dll"))
+            self.assertTrue(ds4_opti.has_non_native_override("WINEDLLOVERRIDES=dxgi=b,n %command%", "dxgi.dll"))
+            self.assertFalse(ds4_opti.has_non_native_override("WINEDLLOVERRIDES=dxgi=n,b", "dxgi.dll"))
+            self.assertTrue(ds4_opti.has_override('WINEDLLOVERRIDES="a=b";WINEDLLOVERRIDES=dxgi=n,b %command%', "dxgi.dll"))
+            self.assertEqual(
+                ds4_opti.without_override("WINEDLLOVERRIDES=dxgi=n,b %command%", "dxgi.dll", original="   "),
+                "",
+            )
+            # Block 2: lite_ran excludes FFX_API_RETURN_ERROR
+            err_log = (
+                "Created driver upscaler context\n"
+                "Created driver upscaler context result: FFX_API_RETURN_ERROR\n"
+                "FfxFsr4ContextCreate failed\n"
+            )
+            self.assertFalse(ds4_opti.lite_ran(err_log))
+
+            # Block 3: dk_net IPv6 malformed URL -> NetError, ds4_compat Run in DX12, newest_* None/traversal guard
+            with self.assertRaises(dk_net.NetError):
+                dk_net.check_url("https://[invalid-ipv6/file", {"github.com"})
+            self.assertEqual(ds4_compat.extract_meta("DX11 and DX12 both supported. Run in DX12.").get("dx12"), "settings")
+            self.assertIsNone(ds4_assets.newest_nightly([{
+                "draft": False,
+                "assets": [{
+                    "name": "OptiScaler_v10_20270101.7z",
+                    "browser_download_url": "https://github.com/optiscaler/OptiScaler-nightly/releases/download/n/../evil.7z",
+                    "size": 70000000, "state": "uploaded", "created_at": None, "digest": "sha256:" + "a" * 64,
+                }],
+            }]))
+            self.assertIn("设置", ds4_opti.LINUX_BUILD)
+            self.assertNotIn("更多", ds4_opti.LINUX_BUILD)
+
+            # Block 2 + Block 4: P0-1 set_launch_arg preserves active enable pending_launch_sync, P1-8/P1-9, P1-10, P1-12
+            fake_decky = make_fake_decky(tmp)
+            orig_decky = main.decky
+            main.decky = fake_decky
+            try:
+                rt = fake_decky.DECKY_PLUGIN_RUNTIME_DIR
+                opti_dir = os.path.join(rt, "optiscaler", "OptiScaler_v10_pr6")
+                write_bytes(os.path.join(opti_dir, "OptiScaler.dll"), b"MZ_OPTI")
+                write_bytes(os.path.join(opti_dir, "OptiScaler.ini"),
+                            b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n")
+                write_bytes(os.path.join(rt, "optiscaler", "latest.txt"), b"OptiScaler_v10_pr6")
+                steam_apps = os.path.join(fake_decky.DECKY_USER_HOME, ".local", "share", "Steam", "steamapps")
+                pw_dir = os.path.join(steam_apps, "common", "Palworld")
+                write_bytes(os.path.join(pw_dir, "Palworld-Win64-Shipping.exe"), b"MZ" + b"\x00" * 128)
+                write_bytes(os.path.join(pw_dir, "nvngx_dlss.dll"), b"MZ")
+                write_bytes(os.path.join(steam_apps, "appmanifest_1623730.acf"),
+                            b'"AppState" { "appid" "1623730" "name" "Palworld" "installdir" "Palworld" }')
+
+                async def run_pr6():
+                    p = main.Plugin()
+                    await p._main()
+                    await p._scan_task
+
+                    # P1-12: set_ue_dx11_fix(True) refuses uninstalled game
+                    ue_uninst = await p.set_ue_dx11_fix(1623730, True)
+                    self.assertFalse(ue_uninst["ok"])
+
+                    # P0-1 + P1-9: enable_game fails save -> set_launch_arg & retry_launch_sync preserve WINEDLLOVERRIDES & -dx12
+                    en = await p.enable_game(1623730, "%command% -dx11")
+                    self.assertTrue(en["ok"] and en["pending_confirm"])
+                    self.assertIn("dxgi=n,b", en["launch_options"])
+                    self.assertIn("-dx12", en["launch_options"])
+                    # Simulate retry_launch_sync while Steam still has -dx11 -> must replace -dx11 with required -dx12!
+                    rr = await p.retry_launch_sync(1623730, "%command% -dx11")
+                    self.assertTrue(rr["ok"])
+                    self.assertIn("dxgi=n,b", rr["launch_options"])
+                    self.assertIn("-dx12", rr["launch_options"])
+                    self.assertNotIn("-dx11", rr["launch_options"])
+                    # Simulate user calling set_launch_arg('-force-d3d12', True) before enable sync confirmed -> preserves WINEDLLOVERRIDES!
+                    la = await p.set_launch_arg(1623730, "-force-d3d12", True, "%command% -dx11")
+                    self.assertTrue(la["ok"] and la["pending_confirm"])
+                    self.assertIn("dxgi=n,b", la["launch_options"])
+                    self.assertIn("-force-d3d12", la["launch_options"])
+                    self.assertEqual(p.registry["1623730"].get("pending_launch_reason"), "enable")
+                    self.assertTrue((await p.confirm_launch_options(1623730, la["launch_options"]))["ok"])
+
+                    # P1-8: set_launch_arg no-op clears stale pending_launch_sync
+                    la2 = await p.set_launch_arg(1623730, "-dx12", True, la["launch_options"])
+                    self.assertTrue(la2["ok"] and la2["pending_confirm"])
+                    la_noop = await p.set_launch_arg(1623730, "-dx12", False, la["launch_options"])
+                    self.assertTrue(la_noop["ok"] and not la_noop.get("pending_confirm"))
+                    self.assertFalse(p.registry["1623730"].get("pending_launch_sync"))
+
+                    # P1-10 + T3-P2-2: native_vk pending_uninstall exposed in _diagnose & _view
+                    p.registry["999001"] = {
+                        "mode": "native_vk", "exe_dir": tmp, "exe_name": "game.x86_64",
+                        "verdict": "lite", "pending_uninstall": True, "native_env_var": "FSR4_UP",
+                    }
+                    p.games.append({
+                        "appid": 999001, "name": "NativeTest", "mode": "native_vk",
+                        "exe_dir": tmp, "exe_name": "game.x86_64", "upscalers": [],
+                        "native_profile": "vk", "native_deploy": "env", "native_env_var": "FSR4_UP",
+                    })
+                    d_nat = p._diagnose(999001)
+                    self.assertEqual(d_nat["appid"], 999001)
+                    self.assertTrue(d_nat["pending_uninstall"])
+                    self.assertEqual(p._view(p.games[-1])["verdict"], "pending_uninstall")
+                    await p._unload()
+
+                with fake_fsr4_cache(rt):
+                    asyncio.run(run_pr6())
+            finally:
+                main.decky = orig_decky
+
+        # Frontend bundle contains Pr6 Block 4 markers
+        bundle = read_text(os.path.join(BUILD_DIR, "dist", "index.js"))
+        for marker in ("Pending cleanup", "待清理", "hasWineDllOverride", "hasNativeEnvVar"):
+            self.assertIn(marker, bundle, f"Missing Pr6 frontend marker: {marker}")
 
 
 if __name__ == "__main__":

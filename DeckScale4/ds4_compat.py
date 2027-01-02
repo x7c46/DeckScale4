@@ -2,7 +2,7 @@
 # Copyright (c) 2026 x7c46
 """Shared OptiScaler Compatibility List parser, structured SteamOS/FSR 4 rule extractor, and runtime loader.
 
-Used both offline (scripts/sync_compat.py) and on-demand inside the plugin (manual compat DB update in "More").
+Used both offline (scripts/sync_compat.py) and on-demand inside the plugin (manual compat DB update in "Settings").
 Parses https://github.com/optiscaler/OptiScaler/wiki/Compatibility-List (main table) into a compact compat.json
 while filtering out Windows-only / Xbox Game Pass / Frame Generation noise."""
 
@@ -20,14 +20,12 @@ WIKI_RAW_URL = "https://raw.githubusercontent.com/wiki/optiscaler/OptiScaler/Com
 WIKI_HOSTS = frozenset({"raw.githubusercontent.com"})
 MIN_GAMES = 400
 MAX_WIKI_BYTES = 4 << 20
+MAX_COMPAT_BYTES = 8 << 20
+MAX_NOTE_CHARS = 4096
 PROXY_VALID = ("dxgi.dll", "winmm.dll", "version.dll", "dbghelp.dll", "d3d12.dll", "wininet.dll", "winhttp.dll")
 
 _XBOX_RE = re.compile(r"\b(?:xbox|gamepass|game\s+pass|ms\s+store|microsoft\s+store|windows\s+store)\b", re.I)
-_LINUX_PROXY_RE = re.compile(
-    r"(?:for\s+linux|on\s+linux|works\s+on\s+linux|linux\s*:|steamos)[^.;\n]*?"
-    r"\b(dxgi|winmm|version|dbghelp|d3d12|wininet|winhttp)\.dll\b",
-    re.I,
-)
+_LINUX_KW_RE = re.compile(r"(?:for\s+linux|on\s+linux|works\s+on\s+linux|linux\s*:|steamos)", re.I)
 _GENERAL_PROXY_VERB_RE = re.compile(
     r"\b(?:must\s+be\s+renamed\s+to|requires?\s+(?:opti(?:scaler)?\s+)?as|use\s+opti(?:scaler)?\s+as|"
     r"install(?:\s+opti(?:scaler)?)?\s+as|recommended\s+to\s+use\s+opti(?:scaler)?\s+as|"
@@ -35,6 +33,17 @@ _GENERAL_PROXY_VERB_RE = re.compile(
     re.I,
 )
 _PROXY_DLL_RE = re.compile(r"\b(dxgi|winmm|version|dbghelp|d3d12|wininet|winhttp)\.dll\b", re.I)
+_MD_LINK_RE = re.compile(r"\[([^\[\]]+)\]\([^()\n]*\)")
+_DX12_BAD_RE = re.compile(
+    r"dx12\s+can(?:'t|not)\s+be\s+forced|dx12\s+can\s+be\s+forced\s+but\s+is\s+unstable|random(?:ly)?\s+crash",
+    re.I,
+)
+_FORCING_DX12_RE = re.compile(r"\bforcing\s+dx12\b", re.I)
+_FOR_LINUX_RE = re.compile(r"\bfor\s+linux\b", re.I)
+_PROTON_11_RE = re.compile(r"\bproton\s+11\b", re.I)
+_ONLINE_GAME_RE = re.compile(r"\bonline\s+game\b", re.I)
+_OWN_RISK_RE = re.compile(r"\b(?:own\s+risk|own\s+discretion)\b", re.I)
+_INGAME_AA_RE = re.compile(r"\b(?:aa|taa|txaa|antialiasing)\b", re.I)
 
 
 def strip_md_link(cell):
@@ -66,24 +75,36 @@ def parse_inputs(cell):
 
 def extract_meta(notes):
     """Extract high-confidence, SteamOS-relevant structured rules and FSR 4 tips from the Wiki Notes column.
-    Deliberately excludes Xbox/Game Pass-only rules, Windows 10 Agility SDK, and Frame Generation (OptiFG/HUDFix)."""
+    Deliberately excludes Xbox/Game Pass-only rules, Windows 10 Agility SDK, and Frame Generation (OptiFG/HUDFix).
+    Strictly linear-time O(N) against adversarial / oversized Wiki cell text (no catastrophic regex backtracking)."""
     meta = {}
     if not notes:
         return meta
-    n = re.sub(r"<br\s*/?>", ". ", notes, flags=re.I)
-    n = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", n)
+    raw_notes = notes[:MAX_NOTE_CHARS]
+    n = re.sub(r"<br\s*/?>", ". ", raw_notes, flags=re.I)
+    n = _MD_LINK_RE.sub(r"\1", n)
     n = re.sub(r"[*_`]", "", n)
     nl = n.lower()
 
     # 1. Recommended proxy DLL (Linux-specific first, else unconditional non-Xbox rule)
-    lp = _LINUX_PROXY_RE.search(nl)
-    if lp:
-        meta["proxy"] = lp.group(1).lower() + ".dll"
+    linux_dll = ""
+    if ".dll" in nl:
+        for clause in re.split(r"\.(?!dll\b)|[;\n]+", nl):
+            if ".dll" not in clause:
+                continue
+            lm = _LINUX_KW_RE.search(clause)
+            if lm:
+                pm = _PROXY_DLL_RE.search(clause, lm.end())
+                if pm:
+                    linux_dll = pm.group(1).lower() + ".dll"
+                    break
+    if linux_dll:
+        meta["proxy"] = linux_dll
         meta["proxy_linux"] = True
-    else:
+    elif ".dll" in nl:
         for sent in re.split(r"\.\s+|[!;\n]+", n):
             sl = sent.lower()
-            if _XBOX_RE.search(sl) or " or " in sl:
+            if ".dll" not in sl or _XBOX_RE.search(sl) or " or " in sl:
                 continue
             if _GENERAL_PROXY_VERB_RE.search(sl):
                 m = _PROXY_DLL_RE.search(sl)
@@ -115,21 +136,29 @@ def extract_meta(notes):
         meta["reframework"] = True
 
     # 4. DX12 recommendation (critical on SteamOS RADV where DX11->DX12 interop drops performance / shimmers)
+    def _forcing_dx12_crashes(text):
+        if "crash" not in text or "dx12" not in text:
+            return False
+        for sent in text.split("."):
+            if "crash" in sent:
+                fm = _FORCING_DX12_RE.search(sent)
+                if fm and "crash" in sent[fm.end():]:
+                    return True
+        return False
+
     if "linux requires dx12" in nl:
         meta["dx12"] = "linux_required"
-    elif not re.search(
-        r"dx12\s+can(?:'t|not)\s+be\s+forced|forcing\s+dx12[^.]*crash|"
-        r"dx12\s+can\s+be\s+forced\s+but\s+is\s+unstable|random(?:ly)?\s+crash",
-        nl,
-    ):
+    elif not (_DX12_BAD_RE.search(nl) or _forcing_dx12_crashes(nl)):
         if re.search(r"-force-d3d12|\bforce-d3d12\b", nl):
             meta["dx12"] = "-force-d3d12"
         elif re.search(r"(?:^|[\s(])-dx12\b", nl):
             meta["dx12"] = "-dx12"
-        elif re.search(r"\b(?:use|run\s+(?:in\s+)?|launch\s+with)\s+dx12\b", nl):
-            idx = nl.find("dx12")
-            if idx < 0 or "dx11" not in nl[max(0, idx - 25):idx]:
-                meta["dx12"] = "settings"
+        else:
+            m_dx12 = re.search(r"\b(?:use|run(?:\s+in)?|launch\s+with)\s+dx12\b", nl)
+            if m_dx12:
+                idx = m_dx12.start()
+                if "dx11" not in nl[max(0, idx - 25):idx]:
+                    meta["dx12"] = "settings"
 
     # 5. FSR 4 Non-Linear Color Space hint (flickering / black screen / ghosting fix)
     if re.search(r"non-?linear", nl) and ("fsr4" in nl or "fsr 4" in nl or "flicker" in nl or "flash" in nl):
@@ -141,7 +170,7 @@ def extract_meta(notes):
             meta["fsr4_nl"] = "auto"
 
     # 6. Unreal Engine DX11 dilated motion vector shimmer note
-    if "fsr4-shimmering-on-ue-dx11" in notes.lower() or "ue dx11 note" in nl:
+    if "fsr4-shimmering-on-ue-dx11" in raw_notes.lower() or "ue dx11 note" in nl:
         meta["ue_dx11"] = True
 
     # 7. Offline / anti-cheat / online-risk guidance
@@ -149,12 +178,18 @@ def extract_meta(notes):
         meta["online"] = "offline"
     elif re.search(r"\b(?:disable\s+eac|eac\s+is\s+disabled|disabling\s+battleye|eac\s+bypass)\b", nl):
         meta["online"] = "disable_ac"
-    elif re.search(r"\bonline\s+game.*(?:own\s+risk|own\s+discretion)\b", nl):
-        meta["online"] = "risk"
+    elif "own " in nl:
+        om = _ONLINE_GAME_RE.search(nl)
+        if om and _OWN_RISK_RE.search(nl, om.end()):
+            meta["online"] = "risk"
 
     # 8. Linux-specific Proton requirement note
-    if re.search(r"for\s+linux[^.]*proton\s+11", nl):
-        meta["linux_proton"] = "Proton 11+"
+    if "proton" in nl and "11" in nl:
+        for sent in nl.split("."):
+            fm = _FOR_LINUX_RE.search(sent)
+            if fm and _PROTON_11_RE.search(sent, fm.end()):
+                meta["linux_proton"] = "Proton 11+"
+                break
 
     return meta
 
@@ -169,8 +204,8 @@ def _split_table_row(line):
 
 
 def _clean_notes(notes):
-    n = re.sub(r"<br\s*/?>", ". ", notes or "", flags=re.I)
-    n = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", n)
+    n = re.sub(r"<br\s*/?>", ". ", (notes or "")[:MAX_NOTE_CHARS], flags=re.I)
+    n = _MD_LINK_RE.sub(r"\1", n)
     return re.sub(r"[*_`]", "", n).strip()
 
 
@@ -242,7 +277,8 @@ def _parse_bridge_tables(md_text):
                 info["dx11"] = True
             if "engine.ini" in nl:
                 info["engine_ini"] = True
-            if re.search(r"\bin-game:.*(?:aa|taa|txaa|antialiasing)\b", nl):
+            ig_idx = nl.find("in-game:")
+            if ig_idx >= 0 and (ig_idx == 0 or not nl[ig_idx - 1].isalnum()) and _INGAME_AA_RE.search(nl, ig_idx + 8):
                 info["in_game_aa"] = True
         elif section == "unity":
             if len(parts) < 6:
@@ -356,19 +392,58 @@ def canonical_compat_sha256(data):
     return hashlib.sha256(payload).hexdigest()
 
 
+def compat_schema(data):
+    """Return strictly validated positive integer schema version from a compat.json dict, or 0 if invalid."""
+    if not isinstance(data, dict):
+        return 0
+    raw = data.get("schema", 1)
+    return raw if type(raw) is int and raw >= 1 else 0
+
+
+def validate_compat_data(data):
+    """Strict structural validation for compat.json payloads (guards startup & remote updates against malformed JSON)."""
+    if not isinstance(data, dict):
+        return False
+    if "schema" in data and not (type(data["schema"]) is int and data["schema"] >= 1):
+        return False
+    games = data.get("games")
+    if not isinstance(games, list) or len(games) < MIN_GAMES:
+        return False
+    for g in games:
+        if not (isinstance(g, list) and len(g) >= 3 and isinstance(g[0], str) and g[0]
+                and isinstance(g[1], str) and isinstance(g[2], list)
+                and all(isinstance(x, str) for x in g[2])):
+            return False
+        if len(g) >= 4 and not isinstance(g[3], bool):
+            return False
+        if len(g) >= 5 and not isinstance(g[4], dict):
+            return False
+    bridges = data.get("bridges")
+    if bridges is not None:
+        if not isinstance(bridges, list):
+            return False
+        for b in bridges:
+            if not (isinstance(b, list) and len(b) >= 2 and isinstance(b[0], str) and b[0]
+                    and isinstance(b[1], str)):
+                return False
+            if len(b) >= 3 and not isinstance(b[2], dict):
+                return False
+    return True
+
+
 def load_compat_file(path):
-    """Read and validate a compat.json file. Returns dict or None."""
-    if not path or not os.path.isfile(path):
+    """Read and validate a compat.json file (size-bounded, schema & row validated). Returns dict or None."""
+    if not path or os.path.islink(path) or not os.path.isfile(path):
         return None
     try:
+        if os.path.getsize(path) > MAX_COMPAT_BYTES:
+            return None
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        if not isinstance(data, dict) or not isinstance(data.get("games"), list):
-            return None
-        if len(data["games"]) < MIN_GAMES:
+        if not validate_compat_data(data):
             return None
         return data
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, RecursionError):
         return None
 
 
@@ -384,8 +459,8 @@ def pick_best_compat_path(bundled_path, data_dir=None):
     bundled_data = load_compat_file(bundled_path)
     if not bundled_data:
         return user_path
-    u_schema = int(user_data.get("schema", 1) or 1)
-    b_schema = int(bundled_data.get("schema", 1) or 1)
+    u_schema = compat_schema(user_data)
+    b_schema = compat_schema(bundled_data)
     if u_schema < b_schema:
         return bundled_path
     if u_schema > b_schema:
@@ -412,7 +487,7 @@ def compat_info(path):
         "count": len(games),
         "bridges_count": len(bridges),
         "total_count": len(games) + len(bridges),
-        "schema": int(data.get("schema", 1) or 1),
+        "schema": compat_schema(data),
         "rules_count": rules_count,
     }
 
@@ -503,12 +578,16 @@ def format_meta_tips(meta, skip_ini_note=False, skip_proxy_note=False):
                 f"Auto-selected community-recommended proxy {proxy}.",
             ))
     ini = meta.get("ini")
-    if ini and not skip_ini_note:
-        summary = "、".join(f"{k}={v}" for _, k, v in ini) if not ds4_i18n.is_en() else ", ".join(f"{k}={v}" for _, k, v in ini)
-        parts.append(ds4_i18n.tr(
-            f"已自动写入社区推荐稳定项（{summary}）。",
-            f"Auto-applied community stability setting(s): {summary}.",
-        ))
+    if isinstance(ini, list) and ini and not skip_ini_note:
+        valid_ini = [row for row in ini if isinstance(row, (list, tuple)) and len(row) == 3
+                     and all(isinstance(x, str) for x in row)]
+        if valid_ini:
+            summary = ("、".join(f"{k}={v}" for _, k, v in valid_ini)
+                       if not ds4_i18n.is_en() else ", ".join(f"{k}={v}" for _, k, v in valid_ini))
+            parts.append(ds4_i18n.tr(
+                f"已自动写入社区推荐稳定项（{summary}）。",
+                f"Auto-applied community stability setting(s): {summary}.",
+            ))
     # DX12 guidance (critical on SteamOS RADV)
     dx12 = meta.get("dx12")
     if dx12 == "linux_required":

@@ -16,6 +16,7 @@ Completely separate from the Windows/Proton OptiScaler path:
 import os
 import posixpath
 import re
+import secrets
 import shutil
 import time
 
@@ -47,7 +48,7 @@ def _match_ultratears(exe_path, exe_dir, base_low, name_low, siblings_low):
     dir_low = os.path.basename(exe_dir.rstrip("/\\")).lower()
     return (bool(re.search(r"ultra[_-]?tears", base_low))
             or bool(re.search(r"ultra[_-]?tears", dir_low))
-            or any(re.search(r"ultra[_-]?tears", s) for s in siblings_low))
+            or bool(re.search(r"ultra[_-]?tears", name_low)))
 
 
 def _match_totk_recomp(exe_path, exe_dir, base_low, name_low, siblings_low):
@@ -281,12 +282,14 @@ def split_shell_tokens(text):
 
 
 def unquote_value(raw):
-    """Unquote a single shell value (handles single/double quotes and backslash escapes)."""
+    """Unquote a single shell value (POSIX rules: inside double quotes only \\", \\\\, \\$, \\`, \\<nl> unescape)."""
     out = []
     quote = None
     esc = False
     for ch in (raw or ""):
         if esc:
+            if quote == '"' and ch not in ('"', "\\", "$", "`", "\n"):
+                out.append("\\")
             out.append(ch)
             esc = False
             continue
@@ -310,6 +313,8 @@ def unquote_value(raw):
             quote = ch
         else:
             out.append(ch)
+    if esc:
+        out.append("\\")
     return "".join(out)
 
 
@@ -330,15 +335,19 @@ def format_env_token(key, value, always_quote=True):
     return f'{key}="{escaped}"'
 
 
+_UPPER_ENV_RE = re.compile(r"^[A-Z_][A-Z0-9_]*=")
+
+
 def extract_env_var(options, key):
-    """Return the unquoted value of KEY from launch options, or "" if absent."""
+    """Return the effective (last) unquoted value of KEY before %command%, or "" if absent."""
     tokens = split_shell_tokens(options)
     cmd_idx = tokens.index("%command%") if "%command%" in tokens else len(tokens)
+    result = ""
     for tok in tokens[:cmd_idx]:
         k, v = parse_env_token(tok)
         if k == key:
-            return v
-    return ""
+            result = v
+    return result
 
 
 def has_env_var(options, key):
@@ -350,8 +359,47 @@ def has_env_var(options, key):
     return any(parse_env_token(tok)[0] == key for tok in tokens[:cmd_idx])
 
 
+def _token_ends_stmt(tok):
+    """True when shell token tok ends with an unquoted statement separator (; / && / ||)."""
+    if tok in (";", "&&", "||"):
+        return True
+    i, n = 0, len(tok)
+    last_sep = False
+    while i < n:
+        ch = tok[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                if tok[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif tok[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            last_sep = False
+        elif ch == "'":
+            end_q = tok.find("'", i + 1)
+            i = n if end_q < 0 else end_q + 1
+            last_sep = False
+        elif ch == "\\" and i + 1 < n:
+            i += 2
+            last_sep = False
+        elif ch == ";":
+            i += 1
+            last_sep = (i == n)
+        elif ch in ("&", "|") and i + 1 < n and tok[i + 1] == ch:
+            i += 2
+            last_sep = (i == n)
+        else:
+            i += 1
+            last_sep = False
+    return last_sep
+
+
 def with_env_vars(options, env_map):
-    """Insert or update KEY="VALUE" assignments before %command%, preserving all other user options."""
+    """Insert or update KEY="VALUE" assignments before wrappers and %command%, deduplicating existing keys
+    and preserving all other user options, prior shell statements (e.g. `cmd1; %command%`), and game arguments."""
     if not env_map:
         return (options or "").strip()
     tokens = split_shell_tokens((options or "").strip())
@@ -360,31 +408,53 @@ def with_env_vars(options, env_map):
         prefix = list(tokens[:cmd_idx])
         suffix = list(tokens[cmd_idx + 1:])
     else:
-        # Without %command%, leading KEY=VALUE tokens (if user forgot %command%) stay in prefix;
-        # regular program args stay after %command% so Steam passes them to the executable.
+        # Without %command%, only promote leading uppercase POSIX ENV=VALUE assignments; lowercase game flags
+        # like `scene_upscaler=fsr4 -fullscreen` stay after %command% so Steam passes them to the executable.
         prefix = []
         suffix = []
         in_prefix = True
         for tok in tokens:
-            k, _ = parse_env_token(tok)
-            if in_prefix and k is not None:
+            if in_prefix and _UPPER_ENV_RE.match(tok):
                 prefix.append(tok)
             else:
                 in_prefix = False
                 suffix.append(tok)
 
-    remaining = dict(env_map)
-    new_prefix = []
-    for tok in prefix:
-        k, _ = parse_env_token(tok)
-        if k in remaining:
-            new_prefix.append(format_env_token(k, remaining.pop(k)))
-        else:
-            new_prefix.append(tok)
-    for k, v in remaining.items():
-        new_prefix.append(format_env_token(k, v))
+    # Keep any preceding shell statements (`mkdir -p /tmp/x; ...`) before our env vars so the env vars apply to %command%
+    stmt_head_end = 0
+    for idx, tok in enumerate(prefix):
+        if _token_ends_stmt(tok):
+            stmt_head_end = idx + 1
+    stmt_head = prefix[:stmt_head_end]
+    stmt_tail = prefix[stmt_head_end:]
 
-    return " ".join(new_prefix + ["%command%"] + suffix).strip()
+    # Split final statement prefix into leading env assignments and wrapper commands (~/lsfg, mako-run, gamescope, etc.)
+    split_at = 0
+    while split_at < len(stmt_tail) and parse_env_token(stmt_tail[split_at])[0] is not None:
+        split_at += 1
+    env_part = stmt_tail[:split_at]
+    wrap_part = stmt_tail[split_at:]
+
+    # Deduplicate all existing occurrences of env_map keys in env_part (and any misplaced KEY=... in wrap_part)
+    # and place updated/new assignments cleanly before wrappers so /bin/sh exports them to the wrapper chain.
+    keys = set(env_map.keys())
+    emitted = set()
+    new_env = []
+    for tok in env_part:
+        k, _ = parse_env_token(tok)
+        if k in keys:
+            if k not in emitted:
+                new_env.append(format_env_token(k, env_map[k]))
+                emitted.add(k)
+            continue
+        new_env.append(tok)
+    clean_wrap = [tok for tok in wrap_part if parse_env_token(tok)[0] not in keys]
+    for k, v in env_map.items():
+        if k not in emitted:
+            new_env.append(format_env_token(k, v))
+            emitted.add(k)
+
+    return " ".join(stmt_head + new_env + clean_wrap + ["%command%"] + suffix).strip()
 
 
 def without_env_vars(options, env_keys, original=None, applied=None):
@@ -463,23 +533,50 @@ def _sha256_cached(path):
 
 
 def _copy_so_atomic(src, dst, src_hash=None, dst_hash=None):
-    """Copy .so atomically with 0755 permissions, skipping write when SHA-256 already matches."""
+    """Copy .so atomically with 0755 permissions (O_CREAT|O_EXCL|O_NOFOLLOW + fsync), refusing symlinks."""
+    if os.path.islink(dst) or (os.path.lexists(dst) and not os.path.isfile(dst)):
+        raise NativeInstallError(ds4_i18n.tr(
+            f"目标 {os.path.basename(dst)} 不是常规文件，已拒绝修改。",
+            f"Target {os.path.basename(dst)} is not a regular file; refused to modify.",
+        ))
     src_hash = src_hash or _sha256_cached(src)
     if os.path.isfile(dst):
+        cur = dst_hash if dst_hash is not None else dk_fs.sha256_file(dst)
+        if cur == src_hash:
+            try:
+                os.chmod(dst, 0o755)
+            except OSError:
+                pass
+            return src_hash
+    parent = os.path.dirname(dst)
+    os.makedirs(parent, exist_ok=True)
+    tmp = os.path.join(parent, f".{os.path.basename(dst)}.{os.getpid()}.{secrets.token_hex(6)}.ds4-tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(tmp, flags, 0o600)
         try:
-            cur = dst_hash if dst_hash is not None else _sha256_cached(dst)
-            if cur == src_hash:
+            wf = os.fdopen(fd, "wb")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        try:
+            with wf, open(src, "rb") as rf:
+                shutil.copyfileobj(rf, wf, 1024 * 1024)
+                wf.flush()
                 try:
-                    os.chmod(dst, 0o755)
+                    os.fsync(wf.fileno())
                 except OSError:
                     pass
-                return src_hash
-        except OSError:
-            pass
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    tmp = f"{dst}.ds4-tmp-{os.getpid()}"
-    try:
-        shutil.copyfile(src, tmp)
+        except BaseException:
+            if os.path.lexists(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+            raise
         try:
             os.chmod(tmp, 0o755)
         except OSError:
@@ -524,13 +621,6 @@ def install(game, so_src, data_dir, launch_options, existing_entry=None):
     appid = game["appid"]
     exe_dir = game["exe_dir"]
     log_file = log_path_for(data_dir, appid)
-    os.makedirs(os.path.dirname(log_file), exist_ok=True)
-    # Start a clean fsr4up log on fresh install/reinstall so stale history never leaks in.
-    try:
-        if os.path.exists(log_file):
-            os.remove(log_file)
-    except OSError:
-        pass
 
     prev = existing_entry or {}
     original_opts = prev.get("launch_original", launch_options)
@@ -538,6 +628,13 @@ def install(game, so_src, data_dir, launch_options, existing_entry=None):
     env_map = {}
 
     try:
+        os.makedirs(os.path.dirname(log_file), exist_ok=True)
+        # Start a clean fsr4up log on fresh install/reinstall so stale history never leaks in.
+        try:
+            if os.path.exists(log_file):
+                os.remove(log_file)
+        except OSError:
+            pass
         src_hash = _sha256_cached(so_src)
         if profile["deploy"] == "env":
             target_so = shared_so_path(data_dir)
@@ -547,18 +644,35 @@ def install(game, so_src, data_dir, launch_options, existing_entry=None):
         elif profile["deploy"] == "drop_in":
             target_so = os.path.join(exe_dir, SO_NAME)
             cur_hash = None
-            # Back up a preexisting user .so (never overwrite an earlier backup on reinstall).
+            backup_valid = bool(backup_so and os.path.isfile(backup_so) and not os.path.islink(backup_so))
+            # Back up a preexisting user .so (never overwrite a valid earlier backup on reinstall,
+            # never skip backup when target_so is unreadable, and reject symlinks/directories!).
             if os.path.lexists(target_so):
+                if os.path.islink(target_so) or not os.path.isfile(target_so):
+                    raise NativeInstallError(ds4_i18n.tr(
+                        f"目标 {SO_NAME} 不是常规文件，已拒绝覆盖。",
+                        f"Target {SO_NAME} is not a regular file; refused to overwrite.",
+                    ))
                 prev_installed = prev.get("so_sha256", "")
-                try:
-                    cur_hash = _sha256_cached(target_so) if os.path.isfile(target_so) else ""
-                except OSError:
-                    cur_hash = ""
+                cur_hash = dk_fs.sha256_file(target_so)
+                if backup_so and not backup_valid:
+                    if cur_hash not in (prev_installed, src_hash):
+                        # Stale missing backup while user replaced target_so: back up user's current file cleanly!
+                        backup_so = ""
+                    else:
+                        raise NativeInstallError(ds4_i18n.tr(
+                            f"缺少原有 {SO_NAME} 备份文件，已拒绝覆盖重装，请先恢复备份后再试。",
+                            f"Original {SO_NAME} backup is missing; refusing reinstall until backup is restored.",
+                        ))
                 if not backup_so and cur_hash not in (prev_installed, src_hash):
                     bpath = backup_path_for(data_dir, appid)
-                    os.makedirs(os.path.dirname(bpath), exist_ok=True)
-                    shutil.copy2(target_so, bpath)
+                    _copy_so_atomic(target_so, bpath, src_hash=cur_hash)
                     backup_so = bpath
+            elif backup_so and not backup_valid:
+                raise NativeInstallError(ds4_i18n.tr(
+                    f"缺少原有 {SO_NAME} 备份文件，已拒绝覆盖重装，请先恢复备份后再试。",
+                    f"Original {SO_NAME} backup is missing; refusing reinstall until backup is restored.",
+                ))
             so_hash = _copy_so_atomic(so_src, target_so, src_hash=src_hash, dst_hash=cur_hash)
             env_map[LOG_ENV] = log_file
         else:
@@ -597,57 +711,89 @@ def install(game, so_src, data_dir, launch_options, existing_entry=None):
 
 
 def uninstall(entry, launch_options):
-    """Safely remove native Vulkan FSR 4.1.2 Lite and restore any backed-up user .so and launch options.
+    """Idempotently remove native Vulkan FSR 4.1.2 Lite and restore any backed-up user .so and launch options.
+    - When entry['files_cleaned'] is already True (retry after a failed Steam launch-option save), skips file work.
+    - Never deletes a user-replaced drop_in .so (hash mismatch).
+    - If a recorded backup_so is missing before restoration, raises NativeInstallError and leaves files & record intact.
     Returns restored launch_options string."""
     deploy = entry.get("native_deploy", "")
     target_so = entry.get("target_so", "")
     backup_so = entry.get("backup_so", "")
     expected_hash = entry.get("so_sha256", "")
 
-    if deploy == "drop_in" and target_so:
-        removed_ours = False
-        if os.path.lexists(target_so):
-            try:
-                cur_hash = dk_fs.sha256_file(target_so) if os.path.isfile(target_so) else ""
-            except OSError as e:
-                raise NativeInstallError(ds4_i18n.tr(
-                    f"无法校验 {SO_NAME}（{dk_fs.shown(e)}）。",
-                    f"Could not verify {SO_NAME} ({dk_fs.shown(e)}).",
-                )) from e
-            # Only delete if it still matches what we installed; never delete a user-replaced file!
-            if not expected_hash or cur_hash == expected_hash:
+    if not entry.get("files_cleaned"):
+        if deploy == "drop_in" and target_so:
+            user_replaced = False
+            if os.path.lexists(target_so):
+                if os.path.islink(target_so) or not os.path.isfile(target_so):
+                    raise NativeInstallError(ds4_i18n.tr(
+                        f"目标 {SO_NAME} 不是常规文件，已拒绝修改并保留恢复记录。",
+                        f"Target {SO_NAME} is not a regular file; refused to modify and kept recovery record.",
+                    ))
+                try:
+                    cur_hash = dk_fs.sha256_file(target_so)
+                except OSError as e:
+                    raise NativeInstallError(ds4_i18n.tr(
+                        f"无法校验 {SO_NAME}（{dk_fs.shown(e)}）。",
+                        f"Could not verify {SO_NAME} ({dk_fs.shown(e)}).",
+                    )) from e
+                if expected_hash and cur_hash != expected_hash:
+                    user_replaced = True
+
+            # Pre-flight: if an original user .so backup was recorded and the user didn't replace target_so,
+            # verify the backup exists BEFORE deleting or overwriting anything.
+            target_dir = os.path.dirname(target_so)
+            if user_replaced:
+                # User intentionally replaced target_so with their own .so: preserve it and clean any orphaned backup.
+                if backup_so and os.path.isfile(backup_so) and not os.path.islink(backup_so):
+                    try:
+                        os.remove(backup_so)
+                        os.rmdir(os.path.dirname(backup_so))
+                    except OSError:
+                        pass
+            elif not os.path.lexists(target_so) and not os.path.isdir(target_dir):
+                # Entire game folder was deleted/uninstalled: don't recreate it just to drop a 69 MB backup.
+                if backup_so and os.path.isfile(backup_so) and not os.path.islink(backup_so):
+                    try:
+                        os.remove(backup_so)
+                        os.rmdir(os.path.dirname(backup_so))
+                    except OSError:
+                        pass
+            elif backup_so:
+                if not os.path.isfile(backup_so) or os.path.islink(backup_so):
+                    raise NativeInstallError(ds4_i18n.tr(
+                        f"缺少原始 {SO_NAME} 备份文件，已保留当前文件与恢复记录，请恢复备份后重试。",
+                        f"Original {SO_NAME} backup is missing; kept current file and recovery record so you can retry.",
+                    ))
+                try:
+                    bk_hash = dk_fs.sha256_file(backup_so)
+                    _copy_so_atomic(backup_so, target_so, src_hash=bk_hash)
+                    try:
+                        os.remove(backup_so)
+                        os.rmdir(os.path.dirname(backup_so))
+                    except OSError:
+                        pass
+                except OSError as e:
+                    raise NativeInstallError(ds4_i18n.tr(
+                        f"无法恢复原 {SO_NAME} 备份（{dk_fs.shown(e)}）。",
+                        f"Could not restore original {SO_NAME} backup ({dk_fs.shown(e)}).",
+                    )) from e
+            elif os.path.lexists(target_so):
                 try:
                     os.remove(target_so)
-                    removed_ours = True
                 except OSError as e:
                     raise NativeInstallError(ds4_i18n.tr(
                         f"无法移除 {SO_NAME}（{dk_fs.shown(e)}）。",
                         f"Could not remove {SO_NAME} ({dk_fs.shown(e)}).",
                     )) from e
-        else:
-            removed_ours = True
 
-        if backup_so and os.path.isfile(backup_so) and removed_ours and not os.path.lexists(target_so):
+        # Clean up the plugin's per-game fsr4up log.
+        log_file = entry.get("log_path", "")
+        if log_file and os.path.isfile(log_file):
             try:
-                os.makedirs(os.path.dirname(target_so), exist_ok=True)
-                shutil.move(backup_so, target_so)
-                try:
-                    os.rmdir(os.path.dirname(backup_so))
-                except OSError:
-                    pass
-            except OSError as e:
-                raise NativeInstallError(ds4_i18n.tr(
-                    f"无法恢复原 {SO_NAME} 备份（{dk_fs.shown(e)}）。",
-                    f"Could not restore original {SO_NAME} backup ({dk_fs.shown(e)}).",
-                )) from e
-
-    # Clean up the plugin's per-game fsr4up log.
-    log_file = entry.get("log_path", "")
-    if log_file and os.path.isfile(log_file):
-        try:
-            os.remove(log_file)
-        except OSError:
-            pass
+                os.remove(log_file)
+            except OSError:
+                pass
 
     return without_env_vars(
         launch_options,
@@ -664,11 +810,11 @@ def sync_installed_so(entry, so_src):
         return False
     deploy = entry.get("native_deploy", "")
     target_so = entry.get("target_so", "")
-    if not target_so or not os.path.isfile(target_so):
+    if not target_so or os.path.islink(target_so) or not os.path.isfile(target_so):
         return False
     try:
         src_hash = _sha256_cached(so_src)
-        cur_hash = _sha256_cached(target_so)
+        cur_hash = dk_fs.sha256_file(target_so)
     except OSError:
         return False
     if cur_hash == src_hash:
@@ -690,7 +836,7 @@ def sync_installed_so(entry, so_src):
 def files_status(entry):
     """Return (files_ok, missing_list) for diagnostics."""
     target_so = entry.get("target_so", "")
-    if not target_so or not os.path.isfile(target_so):
+    if not target_so or os.path.islink(target_so) or not os.path.isfile(target_so):
         return False, [target_so or SO_NAME]
     return True, []
 

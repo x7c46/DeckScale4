@@ -41,7 +41,8 @@ Guarantees:
   (a full disk, a fetch process that cannot start) without its path (dk_fs.shown); the caller says what it fetched.
 
 Deliberately not here: retries (the user presses again), GitHub release parsing and per-request redirect
-policies such as Legion's metadata/archive (the shared updater passes `hosts` and `redirects`), proxies, cookies,
+policies such as Legion's metadata/archive (the shared updater passes `hosts` and `redirects`), custom proxy
+configuration (urllib honors OS HTTPS_PROXY env vars while still enforcing TLS & host allowlists), cookies,
 HTTP auth.
 """
 
@@ -106,12 +107,28 @@ def tls_context():
 
 def check_url(url, hosts=None):
     """url when it is an allowed https URL, else NetError."""
-    if not isinstance(url, str) or len(url) > 8192 or any(ord(c) < 32 or ord(c) == 127 for c in url):
+    if (not isinstance(url, str) or not url or len(url) > 8192
+            or any(c.isspace() or ord(c) < 32 or 127 <= ord(c) <= 159 for c in url)):
         raise NetError("not a valid address")
-    parts = urllib.parse.urlsplit(url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError as e:
+        raise NetError("not a valid address") from e
     try:
         port = parts.port
     except ValueError:
+        port = -1
+    netloc = parts.netloc
+    if netloc.startswith("["):
+        _, _, after_v6 = netloc.partition("]")
+        port_raw = after_v6[1:] if after_v6.startswith(":") else None
+        if after_v6 and not after_v6.startswith(":"):
+            port = -1
+    elif ":" in netloc:
+        _, _, port_raw = netloc.rpartition(":")
+    else:
+        port_raw = None
+    if port_raw is not None and port_raw != "443":
         port = -1
     if parts.scheme != "https" or parts.username is not None or parts.password is not None or \
             port not in (None, 443) or not parts.hostname or parts.fragment or url.endswith("#"):
@@ -182,10 +199,10 @@ def _fetch(request, body, opener=None):
         if r.status != (206 if part else 200):
             return {"kind": "http", "code": r.status}
         expected = r.headers.get("Content-Length")
-        expected = int(expected) if expected and expected.isdigit() else None
+        expected = int(expected) if expected and expected.isascii() and expected.isdigit() else None
         if expected is not None and expected > limit:
             return {"kind": "large"}
-        read = getattr(r, "read1", r.read)
+        read = getattr(r, "read1", None) or r.read
         while chunk := read(min(CHUNK, limit + 1 - size)):
             if time.monotonic() >= deadline:
                 return {"kind": "deadline"}

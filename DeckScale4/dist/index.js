@@ -64,13 +64,21 @@ const downloadProgress = rpc("download_progress");
 const cancelDownload = rpc("cancel_download");
 const enableGame = rpc("enable_game");
 const disableGame = rpc("disable_game");
+const confirmDisableGame = rpc("confirm_disable_game");
+const retryLaunchSync = rpc("retry_launch_sync");
+const confirmLaunchOptions = rpc("confirm_launch_options");
 const cleanupLegacy = rpc("cleanup_legacy");
+const confirmCleanupLegacy = rpc("confirm_cleanup_legacy");
 const removeManual = rpc("remove_manual");
 const setSetting = rpc("set_setting");
 const setSharpness = rpc("set_sharpness");
 const setNonLinear = rpc("set_non_linear");
+const setUeDx11Fix = rpc("set_ue_dx11_fix");
+const setOverlayMenu = rpc("set_overlay_menu");
 const setUnityBridge = rpc("set_unity_bridge");
 const setUnityForceTaa = rpc("set_unity_force_taa");
+const setLaunchArg = rpc("set_launch_arg");
+const setTargetExe = rpc("set_target_exe");
 const note = rpc("note");
 const resolveRunning = rpc("resolve_running");
 const diagnose = rpc("diagnose");
@@ -93,6 +101,7 @@ function readLaunchOptions(appid, expected) {
         let done = false;
         let last;
         let settleTimer;
+        let reg;
         const finish = () => {
             if (done)
                 return;
@@ -107,22 +116,42 @@ function readLaunchOptions(appid, expected) {
                 resolve(last);
         };
         const timer = setTimeout(finish, 3000);
-        const reg = SteamClient.Apps.RegisterForAppDetails(appid, (details) => {
-            if (done)
-                return;
-            last = details?.strLaunchOptions ?? "";
-            if (expected === undefined || last === expected)
-                finish();
-            else if (settleTimer === undefined)
-                settleTimer = setTimeout(finish, 1000);
-        });
+        try {
+            reg = SteamClient.Apps.RegisterForAppDetails(appid, (details) => {
+                if (done)
+                    return;
+                last = details?.strLaunchOptions ?? "";
+                const matched = expected === undefined || last === expected || (!last.trim() && !expected.trim());
+                if (matched)
+                    finish();
+                else if (settleTimer === undefined)
+                    settleTimer = setTimeout(finish, 1000);
+            });
+        }
+        catch (err) {
+            done = true;
+            clearTimeout(timer);
+            if (settleTimer !== undefined)
+                clearTimeout(settleTimer);
+            reject(err instanceof Error ? err : new Error("Steam did not return launch options"));
+        }
     });
 }
 async function saveLaunchOptions(appid, options) {
     note(`saving launch options for ${appid}`);
-    SteamClient.Apps.SetAppLaunchOptions(appid, options);
+    try {
+        SteamClient.Apps.SetAppLaunchOptions(appid, options);
+    }
+    catch {
+        return { ok: false, actual: null, errorKind: "set_failed" };
+    }
     const actual = await readLaunchOptions(appid, options).catch(() => null);
-    return actual === options;
+    if (actual === null)
+        return { ok: false, actual: null, errorKind: "timeout" };
+    if (actual !== options && (actual.trim() || options.trim())) {
+        return { ok: false, actual, errorKind: "mismatch" };
+    }
+    return { ok: true, actual };
 }
 
 // SPDX-License-Identifier: BSD-3-Clause
@@ -182,22 +211,387 @@ async function restartGame(appid, running, wait = (ms) => new Promise((r) => win
     return true;
 }
 
+const LAUNCH_ARG_CHOICES = ["-dx12", "-force-d3d12", "-dx11"];
 const ICON = { good: "✓", warn: "!", bad: "✕" };
 const COLOR = { good: "#39996d", warn: "#d4a13e", bad: "#d96b75" };
-const CONFLICT_RE = /(?:^|[\s"';])(mako-run|lsfg-vk|lsfg)(?=[\s"';=]|$)/gi;
+const CONFLICT_CMD_RE = /^(mako-run|lsfg-vk|lsfg)$/i;
+const ENV_ASSIGN_RE = /^([A-Za-z_][A-Za-z0-9_]*)=/;
+const UNQUOTED_OVR_ENTRY_RE = /^[A-Za-z0-9_.,+-]+=[A-Za-z,]+$/;
+const NATIVE_MODE_RE = /^(?:n|native)(?:$|[\s,])/i;
 function escapeRe(s) {
     return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
+function splitCommand(options) {
+    const text = (options || "").trim();
+    const re = /"(?:\\.|[^"\\])*"|'[^']*'|(?:^|\s)(%command%)(?=\s|$)/g;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+        if (m[1]) {
+            const idx = m.index + m[0].indexOf(m[1]);
+            return {
+                prefix: text.slice(0, idx).trim(),
+                hasCmd: true,
+                suffix: text.slice(idx + m[1].length).trim(),
+            };
+        }
+    }
+    return { prefix: "", hasCmd: false, suffix: text };
+}
+function unquoteShValue(raw) {
+    let out = "";
+    let i = 0;
+    const n = raw.length;
+    while (i < n) {
+        const ch = raw[i];
+        if (ch === '"') {
+            i += 1;
+            while (i < n && raw[i] !== '"') {
+                if (raw[i] === "\\" && i + 1 < n && '\\"$`\n'.includes(raw[i + 1])) {
+                    out += raw[i + 1];
+                    i += 2;
+                }
+                else {
+                    out += raw[i];
+                    i += 1;
+                }
+            }
+            if (i < n)
+                i += 1;
+        }
+        else if (ch === "'") {
+            i += 1;
+            const endQ = raw.indexOf("'", i);
+            if (endQ < 0) {
+                out += raw.slice(i);
+                break;
+            }
+            out += raw.slice(i, endQ);
+            i = endQ + 1;
+        }
+        else if (ch === "\\" && i + 1 < n) {
+            out += raw[i + 1];
+            i += 2;
+        }
+        else {
+            out += ch;
+            i += 1;
+        }
+    }
+    return out;
+}
+function splitShellTokens(text) {
+    const tokens = [];
+    let cur = "";
+    let inTok = false;
+    let i = 0;
+    const n = text.length;
+    while (i < n) {
+        const ch = text[i];
+        if (/\s/.test(ch)) {
+            if (inTok) {
+                tokens.push(cur);
+                cur = "";
+                inTok = false;
+            }
+            i += 1;
+            continue;
+        }
+        inTok = true;
+        if (ch === '"') {
+            cur += ch;
+            i += 1;
+            while (i < n) {
+                if (text[i] === "\\" && i + 1 < n) {
+                    cur += text.slice(i, i + 2);
+                    i += 2;
+                }
+                else {
+                    cur += text[i];
+                    const done = text[i] === '"';
+                    i += 1;
+                    if (done)
+                        break;
+                }
+            }
+        }
+        else if (ch === "'") {
+            const endQ = text.indexOf("'", i + 1);
+            if (endQ < 0) {
+                cur += text.slice(i);
+                break;
+            }
+            cur += text.slice(i, endQ + 1);
+            i = endQ + 1;
+        }
+        else if (ch === "\\" && i + 1 < n) {
+            cur += text.slice(i, i + 2);
+            i += 2;
+        }
+        else {
+            cur += ch;
+            i += 1;
+        }
+    }
+    if (inTok)
+        tokens.push(cur);
+    return tokens;
+}
+function trimOverrideRaw(raw) {
+    let pos = 0;
+    const n = raw.length;
+    while (pos < n) {
+        const ch = raw[pos];
+        if (ch === '"') {
+            pos += 1;
+            while (pos < n) {
+                if (raw[pos] === "\\" && pos + 1 < n)
+                    pos += 2;
+                else if (raw[pos] === '"') {
+                    pos += 1;
+                    break;
+                }
+                else
+                    pos += 1;
+            }
+        }
+        else if (ch === "'") {
+            const endQ = raw.indexOf("'", pos + 1);
+            pos = endQ < 0 ? n : endQ + 1;
+        }
+        else if (ch === "\\" && pos + 1 < n) {
+            pos += 2;
+        }
+        else if (ch === "&" || ch === "|") {
+            return raw.slice(0, pos);
+        }
+        else if (ch === ";") {
+            const rest = raw.slice(pos + 1);
+            if (!rest)
+                return raw.slice(0, pos);
+            const nextSeg = rest.split(";", 1)[0];
+            if (UNQUOTED_OVR_ENTRY_RE.test(nextSeg))
+                pos += 1;
+            else
+                return raw.slice(0, pos);
+        }
+        else {
+            pos += 1;
+        }
+    }
+    return raw;
+}
+function lastStmtSepEnd(text) {
+    let i = 0;
+    const n = text.length;
+    let lastEnd = 0;
+    while (i < n) {
+        const ch = text[i];
+        if (ch === '"') {
+            i += 1;
+            while (i < n) {
+                if (text[i] === "\\" && i + 1 < n)
+                    i += 2;
+                else if (text[i] === '"') {
+                    i += 1;
+                    break;
+                }
+                else
+                    i += 1;
+            }
+        }
+        else if (ch === "'") {
+            const endQ = text.indexOf("'", i + 1);
+            i = endQ < 0 ? n : endQ + 1;
+        }
+        else if (ch === "\\" && i + 1 < n) {
+            i += 2;
+        }
+        else if (ch === ";") {
+            i += 1;
+            lastEnd = i;
+        }
+        else if ((ch === "&" || ch === "|") && i + 1 < n && text[i + 1] === ch) {
+            i += 2;
+            lastEnd = i;
+        }
+        else {
+            i += 1;
+        }
+    }
+    return lastEnd;
+}
+function hasNativeEnvVar(options, key) {
+    if (!key)
+        return false;
+    const { prefix, hasCmd } = splitCommand(options);
+    if (!hasCmd || !prefix)
+        return false;
+    for (const tok of splitShellTokens(prefix)) {
+        const m = ENV_ASSIGN_RE.exec(tok);
+        if (m && m[1] === key)
+            return true;
+    }
+    return false;
+}
+function hasWineDllOverride(options, proxy) {
+    if (!proxy)
+        return false;
+    const { prefix, hasCmd } = splitCommand(options);
+    if (!hasCmd || !prefix)
+        return false;
+    const target = proxy.replace(/\.dll$/i, "").toLowerCase();
+    const re = /"(?:\\.|[^"\\])*"|'[^']*'|(?:^|[\s;&|])(WINEDLLOVERRIDES=(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s"'])*)/g;
+    const spans = [];
+    let m;
+    while ((m = re.exec(prefix)) !== null) {
+        if (!m[1])
+            continue;
+        const tokStart = m.index + m[0].indexOf(m[1]);
+        const fullRaw = m[1].slice("WINEDLLOVERRIDES=".length);
+        const trimmed = trimOverrideRaw(fullRaw);
+        const tokEnd = tokStart + "WINEDLLOVERRIDES=".length + trimmed.length;
+        spans.push({ start: tokStart, end: tokEnd, raw: trimmed });
+        if (trimmed.length !== fullRaw.length) {
+            re.lastIndex = tokEnd;
+        }
+    }
+    if (!spans.length)
+        return false;
+    const sepEnd = lastStmtSepEnd(prefix);
+    let effective = null;
+    if (sepEnd === 0) {
+        effective = spans[spans.length - 1];
+    }
+    else {
+        for (let i = spans.length - 1; i >= 0; i -= 1) {
+            const sp = spans[i];
+            if (sp.end >= sepEnd) {
+                effective = sp;
+                break;
+            }
+            const stmtStart = lastStmtSepEnd(prefix.slice(0, sp.start));
+            if (/^\s*export(?:\s|$)/.test(prefix.slice(stmtStart, sp.start))) {
+                effective = sp;
+                break;
+            }
+        }
+    }
+    if (!effective)
+        return false;
+    for (const part of unquoteShValue(effective.raw).split(";")) {
+        const trimmed = part.trim();
+        if (!trimmed)
+            continue;
+        const eq = trimmed.indexOf("=");
+        if (eq < 0)
+            continue;
+        const mode = trimmed.slice(eq + 1).trim();
+        if (!NATIVE_MODE_RE.test(mode))
+            continue;
+        const dlls = trimmed
+            .slice(0, eq)
+            .split(",")
+            .map((d) => d.trim().replace(/\.dll$/i, "").toLowerCase())
+            .filter(Boolean);
+        if (dlls.includes(target))
+            return true;
+    }
+    return false;
+}
+function hasLaunchArg(options, arg) {
+    if (!arg)
+        return false;
+    const { suffix } = splitCommand(options);
+    const re = new RegExp(`"(?:\\\\.|[^"\\\\])*"|'[^']*'|(?:^|\\s)(${escapeRe(arg)})(?=\\s|$)`, "gi");
+    let m;
+    while ((m = re.exec(suffix)) !== null) {
+        if (m[1])
+            return true;
+    }
+    return false;
+}
+function splitPrefixWordsForConflict(text) {
+    const words = [];
+    let cur = "";
+    let inTok = false;
+    let i = 0;
+    const n = text.length;
+    while (i < n) {
+        const ch = text[i];
+        if (/\s/.test(ch) || ch === ";" || ch === "&" || ch === "|") {
+            if (inTok) {
+                words.push(cur);
+                cur = "";
+                inTok = false;
+            }
+            i += 1;
+            continue;
+        }
+        inTok = true;
+        if (ch === '"') {
+            cur += ch;
+            i += 1;
+            while (i < n) {
+                if (text[i] === "\\" && i + 1 < n) {
+                    cur += text.slice(i, i + 2);
+                    i += 2;
+                }
+                else {
+                    cur += text[i];
+                    const done = text[i] === '"';
+                    i += 1;
+                    if (done)
+                        break;
+                }
+            }
+        }
+        else if (ch === "'") {
+            const endQ = text.indexOf("'", i + 1);
+            if (endQ < 0) {
+                cur += text.slice(i);
+                break;
+            }
+            cur += text.slice(i, endQ + 1);
+            i = endQ + 1;
+        }
+        else if (ch === "\\" && i + 1 < n) {
+            cur += text.slice(i, i + 2);
+            i += 2;
+        }
+        else {
+            cur += ch;
+            i += 1;
+        }
+    }
+    if (inTok)
+        words.push(cur);
+    return words;
+}
 function findConflictTokens(options) {
+    const { prefix, hasCmd } = splitCommand(options);
+    if (!hasCmd || !prefix)
+        return [];
     const seen = new Set();
     const out = [];
-    const text = options || "";
-    for (const m of text.matchAll(CONFLICT_RE)) {
-        const tok = m[1];
-        const low = tok.toLowerCase();
-        if (!seen.has(low)) {
-            seen.add(low);
-            out.push(tok);
+    for (const tok of splitPrefixWordsForConflict(prefix)) {
+        const envM = ENV_ASSIGN_RE.exec(tok);
+        if (envM) {
+            const key = envM[1];
+            if (CONFLICT_CMD_RE.test(key) && !seen.has(key.toLowerCase())) {
+                seen.add(key.toLowerCase());
+                out.push(key);
+            }
+            continue;
+        }
+        const clean = unquoteShValue(tok);
+        const base = clean.split("/").pop() || "";
+        const m = CONFLICT_CMD_RE.exec(base);
+        if (m) {
+            const low = m[1].toLowerCase();
+            if (!seen.has(low)) {
+                seen.add(low);
+                out.push(m[1]);
+            }
         }
     }
     return out;
@@ -239,19 +633,21 @@ function buildChecks(d, options, L) {
     if (!d.installed) {
         return [{ tone: "bad", title: L.chkNotInstalledTitle, detail: L.chkNotInstalledDesc }];
     }
+    if (d.pending_uninstall) {
+        return [{ tone: "warn", title: L.chkPendingUninstallTitle, detail: L.chkPendingUninstallDesc }];
+    }
     const out = [];
     if (d.native_vk) {
         out.push(d.files_ok
             ? { tone: "good", title: L.chkNativeFilesOk, detail: L.chkNativeFilesOkDesc(d.native_target_so || "amd_fidelityfx_upscaler_vk.so") }
             : { tone: "bad", title: L.chkNativeFilesBad, detail: L.chkNativeFilesBadDesc, fixable: true });
         if (d.native_env_var) {
-            const envEsc = escapeRe(d.native_env_var);
-            const hasEnv = new RegExp(`(?:^|\\s)${envEsc}=`, "i").test(options || "") && /%command%/.test(options || "");
+            const hasEnv = hasNativeEnvVar(options, d.native_env_var);
             out.push(hasEnv
                 ? { tone: "good", title: L.chkNativeEnvOk(d.native_env_var), detail: L.chkNativeEnvOkDesc }
                 : { tone: "bad", title: L.chkNativeEnvBad(d.native_env_var), detail: L.chkNativeEnvBadDesc, fixable: true });
         }
-        const hasLog = /(?:^|\s)FSR4UP_LOG=/.test(options || "") && /%command%/.test(options || "");
+        const hasLog = hasNativeEnvVar(options, "FSR4UP_LOG");
         out.push(hasLog
             ? { tone: "good", title: L.chkNativeLogOk, detail: L.chkNativeLogOkDesc }
             : { tone: "warn", title: L.chkNativeLogWarn, detail: L.chkNativeLogWarnDesc, fixable: true });
@@ -274,8 +670,7 @@ function buildChecks(d, options, L) {
             ? { tone: "good", title: d.opti_build, detail: L.chkOptiBuildMatch }
             : { tone: "good", title: d.opti_build, detail: L.chkOptiBuildDiff(d.opti_current) });
     }
-    const name = escapeRe(d.proxy.replace(/\.dll$/i, ""));
-    out.push(new RegExp(`WINEDLLOVERRIDES=["']?([^\\s"']*[;,])?${name}(,[^;="']*)*=n\\b`, "i").test(options)
+    out.push(hasWineDllOverride(options, d.proxy)
         ? { tone: "good", title: L.chkLaunchOk, detail: L.chkLaunchOkDesc }
         : { tone: "bad", title: L.chkLaunchBad, detail: L.chkLaunchBadDesc, fixable: true });
     const conflicts = findConflictTokens(options);
@@ -297,17 +692,23 @@ function buildChecks(d, options, L) {
         out.push({ tone: "bad", title: L.chkRdr2VulkanTitle, detail: L.chkRdr2VulkanDesc });
     }
     if (d.compat_dx12 === "linux_required") {
-        const hasDx12 = /(?:^|\s)-dx12(?:\s|$)/i.test(options || "");
+        const hasDx12 = hasLaunchArg(options, "-dx12");
         out.push(hasDx12
             ? { tone: "good", title: L.chkCompatDx12OkTitle("-dx12"), detail: L.chkCompatDx12OkDesc }
             : { tone: "bad", title: L.chkCompatDx12ReqTitle, detail: L.chkCompatDx12ReqDesc });
     }
     else if (d.compat_dx12 === "-dx12" || d.compat_dx12 === "-force-d3d12") {
         const arg = d.compat_dx12;
-        const hasArg = new RegExp(`(?:^|\\s)${escapeRe(arg)}(?:\\s|$)`, "i").test(options || "");
+        const hasArg = hasLaunchArg(options, arg);
         out.push(hasArg
             ? { tone: "good", title: L.chkCompatDx12OkTitle(arg), detail: L.chkCompatDx12OkDesc }
             : { tone: "warn", title: L.chkCompatDx12RecTitle(arg), detail: L.chkCompatDx12RecDesc(arg) });
+    }
+    else if (d.recommended_arg === "-dx11") {
+        const hasDx11 = hasLaunchArg(options, "-dx11");
+        out.push(hasDx11
+            ? { tone: "good", title: L.chkCompatDx11OkTitle, detail: L.chkCompatDx11OkDesc }
+            : { tone: "warn", title: L.chkCompatDx11RecTitle, detail: L.chkCompatDx11RecDesc });
     }
     out.push(protonCheck(d.proton, L));
     if (d.upscalers.length) {
@@ -328,17 +729,30 @@ function buildChecks(d, options, L) {
     out.push(last[d.verdict] ?? { tone: "warn", title: L.chkUnplayedTitle, detail: L.chkOptiUnplayedDesc });
     return out;
 }
-const CheckPage = ({ appid, onFix, L }) => {
+const CheckPage = ({ appid, onFix, onMutated, L }) => {
     const [report, setReport] = SP_REACT.useState(null);
     const [options, setOptions] = SP_REACT.useState("");
     const [error, setError] = SP_REACT.useState("");
     const [working, setWorking] = SP_REACT.useState(false);
-    const [saved, setSaved] = SP_REACT.useState("");
+    const [argBusy, setArgBusy] = SP_REACT.useState(false);
+    const [argNote, setArgNote] = SP_REACT.useState(null);
+    const [saved, setSaved] = SP_REACT.useState(null);
     const [launchOpen, setLaunchOpen] = SP_REACT.useState(false);
     const [details, setDetails] = SP_REACT.useState(false);
+    const loadSeqRef = SP_REACT.useRef(0);
+    const mountedRef = SP_REACT.useRef(true);
+    SP_REACT.useEffect(() => {
+        mountedRef.current = true;
+        return () => {
+            mountedRef.current = false;
+        };
+    }, []);
     const load = SP_REACT.useCallback(async () => {
+        const seq = ++loadSeqRef.current;
         setError("");
         const [r, o] = await Promise.all([diagnose(appid), readLaunchOptions(appid).catch(() => "")]);
+        if (!mountedRef.current || seq !== loadSeqRef.current)
+            return;
         if (r.ok && r.report) {
             setReport(r.report);
             setOptions(o);
@@ -347,6 +761,127 @@ const CheckPage = ({ appid, onFix, L }) => {
             setError(r.error ?? L.checkLoadError);
         }
     }, [appid, L.checkLoadError]);
+    const toggleArg = SP_REACT.useCallback(async (arg, enable) => {
+        if (argBusy || working)
+            return;
+        setArgBusy(true);
+        setArgNote(null);
+        try {
+            let currentOpts;
+            try {
+                currentOpts = await readLaunchOptions(appid);
+            }
+            catch {
+                if (mountedRef.current)
+                    setArgNote({ ok: false, text: L.steamLaunchOptsFail });
+                return;
+            }
+            const r = await setLaunchArg(appid, arg, enable, currentOpts);
+            if (!r.ok || r.launch_options === undefined) {
+                if (mountedRef.current)
+                    setArgNote({ ok: false, text: r.error || L.unknownError });
+                return;
+            }
+            let verifiedOpts = currentOpts;
+            if (r.launch_options !== currentOpts) {
+                const savedRes = await saveLaunchOptions(appid, r.launch_options);
+                if (!savedRes.ok) {
+                    if (mountedRef.current) {
+                        setArgNote({
+                            ok: false,
+                            text: r.pending_confirm ? L.steamSaveOptsPending(savedRes.errorKind) : L.steamSaveOptsFail,
+                        });
+                    }
+                    await onMutated?.();
+                    return;
+                }
+                verifiedOpts = savedRes.actual ?? r.launch_options;
+            }
+            if (r.pending_confirm) {
+                const fin = await confirmLaunchOptions(appid, verifiedOpts);
+                if (!fin.ok) {
+                    if (mountedRef.current)
+                        setArgNote({ ok: false, text: fin.error || L.steamSaveOptsPending("mismatch") });
+                    await onMutated?.();
+                    return;
+                }
+            }
+            loadSeqRef.current += 1;
+            if (mountedRef.current)
+                setOptions(verifiedOpts);
+            await onMutated?.();
+            if (mountedRef.current) {
+                setArgNote({ ok: true, text: enable ? L.launchArgAddedToast(arg) : L.launchArgRemovedToast(arg) });
+            }
+        }
+        catch {
+            if (mountedRef.current)
+                setArgNote({ ok: false, text: L.steamLaunchOptsFail });
+        }
+        finally {
+            if (mountedRef.current)
+                setArgBusy(false);
+        }
+    }, [appid, argBusy, working, onMutated, L]);
+    const switchExe = SP_REACT.useCallback(async (relExe) => {
+        if (argBusy || working)
+            return;
+        setArgBusy(true);
+        setArgNote(null);
+        try {
+            let currentOpts;
+            try {
+                currentOpts = await readLaunchOptions(appid);
+            }
+            catch {
+                if (mountedRef.current)
+                    setArgNote({ ok: false, text: L.steamLaunchOptsFail });
+                return;
+            }
+            const r = await setTargetExe(appid, relExe, currentOpts);
+            if (r.launch_options !== undefined && r.launch_options !== currentOpts) {
+                const savedRes = await saveLaunchOptions(appid, r.launch_options);
+                if (!savedRes.ok) {
+                    const errTxt = r.ok
+                        ? L.steamSaveOptsPending(savedRes.errorKind)
+                        : `${r.error || L.unknownError} (${L.steamSaveOptsPending(savedRes.errorKind)})`;
+                    if (mountedRef.current)
+                        setArgNote({ ok: false, text: errTxt });
+                    await onMutated?.();
+                    await load();
+                    return;
+                }
+                const verifiedOpts = savedRes.actual ?? r.launch_options;
+                if (r.pending_confirm) {
+                    const fin = await confirmLaunchOptions(appid, verifiedOpts);
+                    if (!fin.ok && r.ok) {
+                        if (mountedRef.current) {
+                            setArgNote({ ok: false, text: fin.error || L.steamSaveOptsPending("mismatch") });
+                        }
+                        await onMutated?.();
+                        await load();
+                        return;
+                    }
+                }
+                loadSeqRef.current += 1;
+                if (mountedRef.current)
+                    setOptions(verifiedOpts);
+            }
+            await onMutated?.();
+            await load();
+            if (!mountedRef.current)
+                return;
+            if (!r.ok) {
+                setArgNote({ ok: false, text: r.error || L.unknownError });
+                return;
+            }
+            setArgNote({ ok: true, text: L.targetExeSwitchedNote(relExe) });
+        }
+        finally {
+            if (mountedRef.current)
+                setArgBusy(false);
+        }
+    }, [appid, argBusy, working, onMutated, load, L]);
     SP_REACT.useEffect(() => {
         load();
     }, [load]);
@@ -357,21 +892,50 @@ const CheckPage = ({ appid, onFix, L }) => {
         return (SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Spinner, {}) }) }));
     }
     const list = buildChecks(report, options, L);
-    const fixable = report.installed && list.some((c) => c.fixable);
+    const fixable = report.installed && !report.pending_uninstall && list.some((c) => c.fixable);
+    const missingRecArg = !report.native_vk && !report.pending_uninstall && report.recommended_arg && !hasLaunchArg(options, report.recommended_arg)
+        ? report.recommended_arg
+        : "";
     const issues = list.filter((c) => c.tone !== "good").length;
     const cardTone = issues === 0 ? "good" : list.some((c) => c.tone === "bad") ? "bad" : "warn";
     const foldedLogs = report.log_lines.map((line) => foldLogLine(line, report.exe_dir));
-    return (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { className: `ds4-card ${cardTone}`, children: [SP_JSX.jsxs("div", { className: "ds4-nowtop", children: [SP_JSX.jsx("div", { className: "ds4-game", style: { flex: 1, minWidth: 0 }, children: report.name }), SP_JSX.jsx("span", { className: `ds4-state ${issues === 0 ? "good" : cardTone}`, children: issues === 0 ? L.allChecksOk : L.checksNeedAttention(issues) })] }), fixable && (SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "ds4-primary next", onClick: async () => {
-                                    if (working)
+    return (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { className: `ds4-card ${cardTone}`, children: [SP_JSX.jsxs("div", { className: "ds4-nowtop", children: [SP_JSX.jsx("div", { className: "ds4-game", style: { flex: 1, minWidth: 0 }, children: report.name }), SP_JSX.jsx("span", { className: `ds4-state ${issues === 0 ? "good" : cardTone}`, children: issues === 0 ? L.allChecksOk : L.checksNeedAttention(issues) })] }), fixable && (SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "ds4-primary next", disabled: working || argBusy, onClick: async () => {
+                                    if (working || argBusy)
                                         return;
                                     setWorking(true);
-                                    await onFix();
-                                    setWorking(false);
-                                    load();
-                                }, children: working ? L.fixing : L.fixSetupBtn })), SP_JSX.jsxs(DFL.Focusable, { "flow-children": "horizontal", className: "ds4-btn-grid", children: [SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "ds4-primary quiet ds4-btn-sm", onClick: load, children: L.recheckBtn }), SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "ds4-primary quiet ds4-btn-sm", onClick: async () => {
+                                    setArgNote(null);
+                                    try {
+                                        const fixErr = await onFix();
+                                        if (fixErr && mountedRef.current)
+                                            setArgNote({ ok: false, text: fixErr });
+                                        await onMutated?.();
+                                        await load();
+                                    }
+                                    finally {
+                                        if (mountedRef.current)
+                                            setWorking(false);
+                                    }
+                                }, children: working ? L.fixing : L.fixSetupBtn })), missingRecArg && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: `ds4-primary next${!report.recommended_arg_required && fixable ? " quiet" : ""}`, disabled: argBusy || working, onClick: () => toggleArg(missingRecArg, true), children: argBusy ? L.updatingLaunchArgBtn : L.addLaunchArgBtn(missingRecArg, !!report.recommended_arg_required) }), SP_JSX.jsx("div", { className: "ds4-tipbox", children: L.addLaunchArgRestartHint })] })), SP_JSX.jsxs(DFL.Focusable, { "flow-children": "horizontal", className: "ds4-btn-grid", children: [SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "ds4-primary quiet ds4-btn-sm", disabled: working || argBusy, onClick: () => {
+                                            if (working || argBusy)
+                                                return;
+                                            load();
+                                        }, children: L.recheckBtn }), SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "ds4-primary quiet ds4-btn-sm", onClick: async () => {
                                             const r = await saveReport(appid);
-                                            setSaved(r.ok ? (r.saved ?? "") : (r.error ?? ""));
-                                        }, children: L.saveReportBtn })] }), saved && (SP_JSX.jsxs("div", { className: "ds4-note", children: [L.savedToPrefix, saved.replace(/^\/home\/[^/]+/, "~")] }))] }) }) }), SP_JSX.jsx("div", { className: "ds4-sect", children: L.diagDetailsHeader }), SP_JSX.jsxs(DFL.PanelSection, { children: [list.map((c, i) => (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { focusable: true, className: "ds4-inforow", label: SP_JSX.jsxs("span", { children: [SP_JSX.jsx("span", { style: { color: COLOR[c.tone], fontWeight: 500, marginRight: 8 }, children: ICON[c.tone] }), c.title] }), description: c.detail }) }, i))), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { focusable: true, highlightOnFocus: true, className: "ds4-linkrow", onActivate: () => setLaunchOpen(!launchOpen), label: L.launchOptsTitle, description: L.launchOptsDesc, childrenLayout: "inline", childrenContainerWidth: "min", verticalAlignment: "center", children: SP_JSX.jsx("span", { className: "ds4-chev", style: { transform: launchOpen ? "rotate(90deg)" : "none" }, children: "\u203A" }) }) }, "launch-head"), launchOpen && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { focusable: true, className: "ds4-logrow", bottomSeparator: "none", description: SP_JSX.jsx("div", { className: "ds4-logbox", children: options.trim() || L.launchOptsEmpty }) }) }, "launch-body"))] }), foldedLogs.length > 0 && (SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { focusable: true, highlightOnFocus: true, className: "ds4-linkrow", onActivate: () => setDetails(!details), label: report.native_vk ? L.nativeLogTitle : L.optiLogTitle, description: report.native_vk ? L.nativeLogDesc : L.optiLogDesc, childrenLayout: "inline", childrenContainerWidth: "min", verticalAlignment: "center", children: SP_JSX.jsx("span", { className: "ds4-chev", style: { transform: details ? "rotate(90deg)" : "none" }, children: "\u203A" }) }) }, "log-head"), details && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { focusable: true, className: "ds4-logrow", bottomSeparator: "none", description: SP_JSX.jsx("div", { className: "ds4-logbox", children: foldedLogs.join("\n") }) }) }, "log-body"))] }))] }));
+                                            if (!mountedRef.current)
+                                                return;
+                                            setSaved(r.ok
+                                                ? { ok: true, text: `${L.savedToPrefix}${(r.saved ?? "").replace(/^\/home\/[^/]+/, "~")}` }
+                                                : { ok: false, text: r.error || L.unknownError });
+                                        }, children: L.saveReportBtn })] }), argNote && SP_JSX.jsx("div", { className: `ds4-note ${argNote.ok ? "good" : "bad"}`, children: argNote.text }), saved && SP_JSX.jsx("div", { className: `ds4-note ${saved.ok ? "good" : "bad"}`, children: saved.text })] }) }) }), SP_JSX.jsx("div", { className: "ds4-sect", children: L.diagDetailsHeader }), SP_JSX.jsxs(DFL.PanelSection, { children: [list.map((c, i) => (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { focusable: true, className: "ds4-inforow", label: SP_JSX.jsxs("span", { children: [SP_JSX.jsx("span", { style: { color: COLOR[c.tone], fontWeight: 500, marginRight: 8 }, children: ICON[c.tone] }), c.title] }), description: c.detail }) }, i))), !report.native_vk && !report.pending_uninstall && report.exe_candidates && report.exe_candidates.length > 1 && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.DropdownItem, { label: L.targetExeLabel, description: L.targetExeDesc(report.exe_rel || report.exe_name), disabled: argBusy || working, rgOptions: report.exe_candidates.map((c) => ({
+                                data: c.rel,
+                                label: c.mb > 0 ? `${c.rel} (${c.mb} MB)` : c.rel,
+                            })), selectedOption: report.exe_rel || report.exe_candidates[0].rel, onChange: (o) => {
+                                if (o.data && o.data !== report.exe_rel)
+                                    switchExe(o.data);
+                            } }) }, "target-exe")), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { focusable: true, highlightOnFocus: true, className: "ds4-linkrow", onActivate: () => setLaunchOpen(!launchOpen), label: L.launchOptsTitle, description: L.launchOptsDesc, childrenLayout: "inline", childrenContainerWidth: "min", verticalAlignment: "center", children: SP_JSX.jsx("span", { className: "ds4-chev", style: { transform: launchOpen ? "rotate(90deg)" : "none" }, children: "\u203A" }) }) }, "launch-head"), launchOpen && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { focusable: true, className: "ds4-logrow", bottomSeparator: "none", description: SP_JSX.jsxs("div", { children: [!report.native_vk && !report.pending_uninstall && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx("div", { className: "ds4-arg-hint", children: L.quickLaunchArgsHint }), SP_JSX.jsx(DFL.Focusable, { "flow-children": "horizontal", className: "ds4-arg-grid", children: LAUNCH_ARG_CHOICES.map((arg) => {
+                                                    const active = hasLaunchArg(options, arg);
+                                                    return (SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: `ds4-arg-btn${active ? " active" : ""}`, disabled: argBusy || working, onClick: () => toggleArg(arg, !active), children: active ? `✓ ${arg}` : `+ ${arg}` }, arg));
+                                                }) }), SP_JSX.jsx("div", { className: "ds4-arg-hint", children: L.addLaunchArgRestartHint })] })), SP_JSX.jsx("div", { className: "ds4-logbox", children: options.trim() || L.launchOptsEmpty })] }) }) }, "launch-body"))] }), foldedLogs.length > 0 && (SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { focusable: true, highlightOnFocus: true, className: "ds4-linkrow", onActivate: () => setDetails(!details), label: report.native_vk ? L.nativeLogTitle : L.optiLogTitle, description: report.native_vk ? L.nativeLogDesc : L.optiLogDesc, childrenLayout: "inline", childrenContainerWidth: "min", verticalAlignment: "center", children: SP_JSX.jsx("span", { className: "ds4-chev", style: { transform: details ? "rotate(90deg)" : "none" }, children: "\u203A" }) }) }, "log-head"), details && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { focusable: true, className: "ds4-logrow", bottomSeparator: "none", description: SP_JSX.jsx("div", { className: "ds4-logbox", children: foldedLogs.join("\n") }) }) }, "log-body"))] }))] }));
 };
 
 // SPDX-License-Identifier: BSD-3-Clause
@@ -565,6 +1129,20 @@ const ZH = {
     steamNoLaunchOpts: "Steam 未返回启动选项",
     steamLaunchOptsFail: "Steam 未返回启动选项，请重试。",
     steamSaveOptsFail: "Steam 未保存启动选项，请在游戏属性中手动确认。",
+    steamSaveOptsPending: (kind) => kind === "timeout"
+        ? "等待 Steam 回读启动选项超时，已保留待清理记录，请稍后重试。"
+        : kind === "mismatch"
+            ? "Steam 启动选项回读与预期不一致，已保留待清理记录，请重试。"
+            : "调用 Steam 保存启动选项失败，已保留待清理记录，请重试。",
+    pendingCleanupTitle: "有未完成的启动项同步 / 清理",
+    pendingCleanupDesc: (n, names, hasSync, hasUninstall) => hasSync && !hasUninstall
+        ? `${n} 款游戏（${names}）的 Steam 启动选项尚未保存成功，已保留待同步记录。点击下方按钮重试同步。`
+        : hasSync && hasUninstall
+            ? `${n} 款游戏（${names}）存在未完成的卸载清理或启动项同步。点击下方按钮一次性重试完成。`
+            : `${n} 款游戏（${names}）的文件已还原，但 Steam 启动选项尚未保存成功。点击下方按钮重试完成清理。`,
+    retryPendingCleanupBtn: "重试完成启动项清理",
+    pendingCleanupDoneToast: (n) => `已完成 ${n} 款游戏的待清理启动项恢复。`,
+    pendingCleanupIncompleteToast: "仍有游戏启动选项未能保存成功，已保留待清理记录以便稍后重试。",
     back: "返回",
     homeBack: "返回",
     retry: "重试",
@@ -618,6 +1196,7 @@ const ZH = {
     chipFsr4NonLite: "FSR 4",
     chipPickUpscaler: "请选择超分",
     chipNeedFix: "需要修复",
+    chipPendingUninstall: "待清理",
     chipUnplayed: "尚未游玩",
     beforeStart: "开始之前",
     cleanLegacyTitle: "清理 1.x 旧版残留",
@@ -625,6 +1204,12 @@ const ZH = {
     cleaning: "正在清理…",
     cleanNow: "立即清理",
     legacyKeptToast: (files) => `已安全保留存在冲突的旧版文件/备份，请手动确认：${files}`,
+    legacyConflictToast: (files) => `旧版恢复存在文件冲突，已保留两份文件与恢复记录，请手动保留其一后重试：${files}`,
+    nativeResidualTitle: "检测到完整版（Full）残留的原生 Vulkan 配置",
+    nativeResidualDesc: (n, names) => `当前为轻量版（Lite），但仍有 ${n} 款原生 Linux 游戏（${names}）保留着 fsr4up-vk 组件或环境变量。建议点击下方按钮一键清理残留，或重新安装 Full 完整版继续管理。`,
+    cleanNativeResidualBtn: "清理原生组件残留",
+    nativeResidualCleanedToast: (n) => `已清理 ${n} 款原生 Linux Vulkan 游戏的残留组件与启动项。`,
+    nativeResidualIncompleteToast: "部分原生残留未能完全清理，请检查对应游戏启动选项或切回 Full 版卸载。",
     firstSetup: "首次设置",
     downloadingTitle: (done, total) => `正在下载… ${done} / ${total}`,
     downloadTitle: "下载 OptiScaler 与 FSR 4",
@@ -644,8 +1229,8 @@ const ZH = {
     liteEditionNativeNote: "当前为轻量版（Lite，仅 Proton），未内置 Linux 原生 Vulkan 库。如需适配原生重编译游戏，请前往 GitHub Releases 安装完整版（Full）ZIP，或手动将 amd_fidelityfx_upscaler_vk.so 放入 assets/ 目录。",
     manualOptiNote: "检测到此游戏目录已手动安装过其他 OptiScaler，请先点击下方按钮将其安全移出（仅备份，绝不删除）。",
     defaultNativeInstallTip: "安装后请重启游戏，并在画面设置中选择 FSR 4。",
-    defaultProtonInstallTip: (pick) => `安装后请重启游戏，并在画面设置中选择 ${pick}。`,
-    defaultUnityInstallTip: "已检测到 64 位 Unity 游戏，安装并重启后请启用 TAA（若无 TAA 选项可开启下方 ForceTaa）。",
+    defaultProtonInstallTip: (pick) => `安装后请重启游戏，并在画面设置中选择 ${pick}。联机/多人游戏存在反作弊封号风险，建议仅用于单机或离线模式。`,
+    defaultUnityInstallTip: "已检测到 64 位 Unity 游戏，安装并重启后请启用 TAA（若无 TAA 选项可开启下方 ForceTaa）。联机/多人游戏存在反作弊封号风险，建议仅用于单机或离线模式。",
     noStandaloneDll: "未检测到独立超分 DLL",
     metaMethod: "方式",
     metaProxy: "代理",
@@ -657,6 +1242,12 @@ const ZH = {
     removeOldOptiBtn: "移出旧版 OptiScaler",
     restartingBtn: "正在重启…",
     restartNowBtn: "立即重启游戏",
+    addLaunchArgBtn: (arg, req) => `一键添加 ${arg} 启动项${req ? "（必需）" : ""}`,
+    addLaunchArgRestartHint: "提示：写入或修改启动项后，请重启游戏使其生效。",
+    updatingLaunchArgBtn: "正在写入启动项…",
+    launchArgAddedToast: (arg) => `已添加 ${arg} 启动项（已完整保留 Mako / CheatDeck / LSFG 等原有参数），请重启游戏生效。`,
+    launchArgRemovedToast: (arg) => `已移除 ${arg} 启动项，请重启游戏生效。`,
+    quickLaunchArgsHint: "一键切换后端参数（仅追加在 %command% 后，不影响 Mako / CheatDeck / LSFG；修改后请重启游戏）：",
     checkSetupLink: "检查配置与日志 ›",
     liveMonitorHint: "实时监测中",
     restartConfirmTitle: (name) => `确定重启《${name}》？`,
@@ -675,6 +1266,12 @@ const ZH = {
     nonLinearLabel: (mode) => `FSR 4 抗闪烁 (Non-Linear ${mode})`,
     nonLinearOffDesc: "过场闪屏时开启，重启生效",
     nonLinearOnDesc: (key) => `已启用 ${key}=true（重启生效），若鬼影加重请关闭`,
+    ueDx11FixLabel: "UE DX11 防闪烁 (Engine.ini)",
+    ueDx11FixOffDesc: "自动留存安全备份并仅写入 DilateMotionVectors=0，关闭或卸载时精准还原该项（不覆盖你的其他修改），重启生效",
+    ueDx11FixOnDesc: "已写入 r.NGX.DLSS.DilateMotionVectors=0（重启生效，关闭或卸载仅还原此项，保留后续自定参数）",
+    overlayMenuLabel: "OptiScaler 调试菜单 (Insert)",
+    overlayMenuOnDesc: "允许游戏中按 Insert 呼出菜单；如遇覆层闪退请关闭（重启生效）",
+    overlayMenuOffDesc: "已禁用游戏内菜单，可避免覆层冲突闪退（重启生效）",
     unitySectionHeader: "Unity 桥接选项（实验性）",
     unityBridgeLabel: "启用 UnityUpscalerBridge",
     unityBridgeDesc: "按需下载 320 KB · 接管 Unity TAA 管线",
@@ -706,6 +1303,10 @@ const ZH = {
     overlayPosLabel: "浮层位置",
     overlayCorners: [["topleft", "左上角"], ["topright", "右上角"], ["bottomleft", "左下角"], ["bottomright", "右下角"]],
     watermarkLabel: "显示 AMD 水印",
+    experimentalHeader: "实验性功能（小样本 / 持续验证中）",
+    experimentalToggleLabel: "启用实验性功能区",
+    experimentalToggleDesc: "集中开关 UnityUpscalerBridge、第三方 Mod 扩展列表及实验性原生重编译适配（如 totk-pc-recomp）。",
+    experimentalSummaryNote: "已解锁：Unity 2019.4+ TAA 桥接、Wiki 桥接/Mod 扩展库及实验性原生 Vulkan 配置（已安装游戏关闭本开关后仍可正常卸载管理）。",
     moreHeader: "组件与维护（仅手动点击联网）",
     updateComponentsLabel: "手动更新组件与兼容库",
     updatingComponentsLabel: "正在更新组件、兼容库并清理旧缓存…",
@@ -741,6 +1342,9 @@ const ZH = {
     recheckBtn: "重新检查",
     savedToPrefix: "已保存至：",
     diagDetailsHeader: "诊断明细",
+    targetExeLabel: "目标主程序 (.exe)",
+    targetExeDesc: (rel) => `当前目标：${rel}。若自动识别到了启动器，可在此手动切换并自动迁移。`,
+    targetExeSwitchedNote: (rel) => `已切换目标主程序为 ${rel}，请重启游戏使其生效。`,
     launchOptsTitle: "当前启动选项预览",
     launchOptsDesc: "点击展开查看完整 Steam 启动参数。",
     launchOptsEmpty: "（无自定义启动选项）",
@@ -750,6 +1354,8 @@ const ZH = {
     optiLogDesc: "上次游玩关键日志（游戏根目录已折叠为 <GameDir>）。",
     chkNotInstalledTitle: "尚未安装",
     chkNotInstalledDesc: "请先在「概览」页为此游戏安装 FSR 4.1 Lite。",
+    chkPendingUninstallTitle: "正在等待完成卸载清理",
+    chkPendingUninstallDesc: "该游戏文件已还原，仅剩 Steam 启动选项待同步。请先返回「概览」页点击重试完成清理。",
     chkNativeFilesOk: "原生 FSR 4.1.2 文件完整",
     chkNativeFilesOkDesc: (p) => `库文件已就位：${p}。`,
     chkNativeFilesBad: "缺少原生 FSR 4.1.2 文件",
@@ -799,6 +1405,10 @@ const ZH = {
     chkCompatDx12RecDesc: (arg) => `未检测到 ${arg}。SteamOS RADV 下 DX11 互操作易掉帧或闪烁，建议在 %command% 后添加 ${arg}。`,
     chkCompatDx12OkTitle: (arg) => `已配置 DX12 启动参数（${arg}）`,
     chkCompatDx12OkDesc: "游戏将优先以原生 DirectX 12 运行 FSR 4.1 Lite。",
+    chkCompatDx11RecTitle: "建议添加 -dx11 启动参数（Luma / Mod）",
+    chkCompatDx11RecDesc: "检测到 Luma 或社区 Mod 规则建议以 DX11 运行，点击上方一键添加按钮即可写入 %command% 后。",
+    chkCompatDx11OkTitle: "已配置 DX11 启动参数（-dx11）",
+    chkCompatDx11OkDesc: "游戏将以 DirectX 11 运行以配合 Luma / Mod 串联。",
     chkProtonNever: "Proton：尚未启动过",
     chkProtonNeverDesc: "请先启动一次游戏，让 Steam 初始化 Proton 环境。",
     chkProtonSupported: "已支持。",
@@ -825,7 +1435,7 @@ const ZH = {
     creditFsr4ModelTitle: "FSR 4 模型文件",
     creditFsr4ModelDesc: "AMD 官方签名版 FSR 4.1.2 DLL，从独立 GitHub 资源仓（x7c46/deckscale4-assets）拉取，全程大小与 SHA-256 校验。",
     creditRefTitle: "REFramework",
-    creditRefDesc: "由 praydog 开发（MIT）。已内置离线版 nightly-01481，仅在 RE 引擎游戏需要时按需启用。",
+    creditRefDesc: "由 praydog 开发（MIT）。已内置离线版 nightly-01482，仅在 RE 引擎游戏需要时按需启用。",
     creditOpTitle: "OptiPatcher",
     creditOpDesc: (tag) => `由 OptiScaler 团队开发（MIT）。当前：${tag}，用于为部分游戏在 AMD 显卡上解锁 DLSS 选项。`,
     creditUbTitle: "UnityUpscalerBridge",
@@ -834,6 +1444,8 @@ const ZH = {
     creditCompatDesc: (count, bridges, date, rules) => `来源：OptiScaler Wiki Compatibility-List。已同步 ${count || 0} 款主表 + ${bridges || 0} 款桥接/Mod 扩展表${date ? `（${date}）` : ""}${rules ? `，含 ${rules} 款 SteamOS / FSR 4 自动规则` : ""}。`,
     creditLicenseTitle: "开源协议与声明",
     creditLicenseDesc: "BSD-3-Clause（x7c46/DeckScale4，详见 LICENSE 与 NOTICE）。7-Zip 作者 Igor Pavlov（LGPL）。独立开源项目，与 AMD、Valve、OptiScaler 无官方关联。",
+    creditEditionSwitchTitle: "Full / Lite 版本切换提醒",
+    creditEditionSwitchDesc: "从完整版（Full）切换为轻量版（Lite）前，请先卸载所有原生 Linux Vulkan 游戏，避免残留的 amd_fidelityfx_upscaler_vk.so 与启动环境变量继续生效；若已直接覆盖，Lite 版概览页会自动提示一键清理残留。",
     toastActiveTitle: (m) => (m ? `FSR 4.1.2 Lite 已生效 · ${m} 分钟后` : "FSR 4.1.2 Lite 已生效"),
     toastActiveFallback: (name) => `${name} · FSR 4.1.2 Lite`,
     toastNotActiveTitle: (name) => `FSR4 尚未生效 · ${name}`,
@@ -841,6 +1453,7 @@ const ZH = {
     toastTurnedOffFallback: "游戏启动后立即退出，已自动为您关闭该游戏的 FSR 4.1 Lite。",
     toastRetryTitle: `${PLUGIN_DISPLAY_NAME}：请再试一次`,
     toastRetryFallback: "请重新启动一次游戏。",
+    toastLaunchSaveFailedTitle: `${PLUGIN_DISPLAY_NAME}：启动项保存失败`,
     toastSessionInactiveTitle: `${PLUGIN_DISPLAY_NAME} 尚未生效`,
     toastSessionInactiveFallback: "请打开「检查配置」查看原因。",
     currentGameFallback: "当前游戏",
@@ -852,6 +1465,20 @@ const EN = {
     steamNoLaunchOpts: "Steam did not return launch options",
     steamLaunchOptsFail: "Steam did not return launch options. Please try again.",
     steamSaveOptsFail: "Steam did not save the launch options. Check the game's Properties.",
+    steamSaveOptsPending: (kind) => kind === "timeout"
+        ? "Timed out waiting for Steam launch options readback; kept pending cleanup record so you can retry."
+        : kind === "mismatch"
+            ? "Steam launch options readback did not match expected value; kept pending cleanup record so you can retry."
+            : "Failed to save Steam launch options; kept pending cleanup record so you can retry.",
+    pendingCleanupTitle: "Pending launch-option sync / cleanup",
+    pendingCleanupDesc: (n, names, hasSync, hasUninstall) => hasSync && !hasUninstall
+        ? `Steam launch options for ${n} game(s) (${names}) were not saved yet. Click below to retry syncing them.`
+        : hasSync && hasUninstall
+            ? `${n} game(s) (${names}) have pending uninstall cleanups or launch-option syncs. Click below to retry.`
+            : `Files for ${n} game(s) (${names}) were restored, but Steam launch options were not saved yet. Click below to retry cleanup.`,
+    retryPendingCleanupBtn: "Retry launch-option cleanup",
+    pendingCleanupDoneToast: (n) => `Finished pending launch-option cleanup for ${n} game(s).`,
+    pendingCleanupIncompleteToast: "Some Steam launch options still could not be saved; kept pending cleanup records for retry.",
     back: "Back",
     homeBack: "Back",
     retry: "Try again",
@@ -905,6 +1532,7 @@ const EN = {
     chipFsr4NonLite: "FSR 4",
     chipPickUpscaler: "Pick upscaler",
     chipNeedFix: "Needs fix",
+    chipPendingUninstall: "Pending cleanup",
     chipUnplayed: "Not played",
     beforeStart: "Before you start",
     cleanLegacyTitle: "Clean up 1.x leftovers",
@@ -912,6 +1540,12 @@ const EN = {
     cleaning: "Cleaning…",
     cleanNow: "Clean up now",
     legacyKeptToast: (files) => `Preserved conflicting legacy file(s)/backup(s) for review: ${files}`,
+    legacyConflictToast: (files) => `Legacy restore conflict — kept both files and recovery record. Keep one manually and retry: ${files}`,
+    nativeResidualTitle: "Native Vulkan configs left from Full edition",
+    nativeResidualDesc: (n, names) => `You are running the Lite edition, but ${n} native Linux game(s) (${names}) still have fsr4up-vk files or launch env vars configured. Clean them up below or reinstall the Full edition to keep managing them.`,
+    cleanNativeResidualBtn: "Clean native leftovers",
+    nativeResidualCleanedToast: (n) => `Cleaned native Vulkan leftovers and launch options for ${n} game(s).`,
+    nativeResidualIncompleteToast: "Some native leftovers could not be cleaned. Check launch options or switch back to Full.",
     firstSetup: "First-time setup",
     downloadingTitle: (done, total) => `Downloading… ${done} / ${total}`,
     downloadTitle: "Download OptiScaler & FSR 4",
@@ -931,8 +1565,8 @@ const EN = {
     liteEditionNativeNote: "You are using the Lite (Proton-only) edition without the native Linux Vulkan library. Install the Full edition ZIP from GitHub Releases or place amd_fidelityfx_upscaler_vk.so in assets/.",
     manualOptiNote: "Another OptiScaler installation was detected in this game folder. Move it out first (files are backed up, never deleted).",
     defaultNativeInstallTip: "Restart the game after installing, then select FSR 4 in graphics settings.",
-    defaultProtonInstallTip: (pick) => `Restart the game after installing, then pick ${pick} in graphics settings.`,
-    defaultUnityInstallTip: "64-bit Unity game detected. After installing & restarting, enable TAA (or toggle ForceTaa below if no TAA option exists).",
+    defaultProtonInstallTip: (pick) => `Restart the game after installing, then pick ${pick} in graphics settings. Online/multiplayer games risk anti-cheat bans—use for single-player or offline mode only.`,
+    defaultUnityInstallTip: "64-bit Unity game detected. After installing & restarting, enable TAA (or toggle ForceTaa below if no TAA option exists). Online/multiplayer games risk anti-cheat bans—use for single-player or offline mode only.",
     noStandaloneDll: "No standalone upscaler DLL",
     metaMethod: "Mode",
     metaProxy: "Proxy",
@@ -944,6 +1578,12 @@ const EN = {
     removeOldOptiBtn: "Move out old OptiScaler",
     restartingBtn: "Restarting…",
     restartNowBtn: "Restart game now",
+    addLaunchArgBtn: (arg, req) => `Add ${arg} launch option${req ? " (Required)" : ""}`,
+    addLaunchArgRestartHint: "Note: Please restart the game after adding or changing launch options.",
+    updatingLaunchArgBtn: "Updating launch options…",
+    launchArgAddedToast: (arg) => `Added ${arg} launch option (Mako / CheatDeck / LSFG prefixes preserved). Please restart the game.`,
+    launchArgRemovedToast: (arg) => `Removed ${arg} launch option. Please restart the game.`,
+    quickLaunchArgsHint: "One-click backend flags (appended after %command%, safe with Mako / CheatDeck / LSFG; restart game to apply):",
     checkSetupLink: "Check setup & logs ›",
     liveMonitorHint: "Live monitor",
     restartConfirmTitle: (name) => `Restart ${name}?`,
@@ -962,6 +1602,12 @@ const EN = {
     nonLinearLabel: (mode) => `FSR 4 anti-flicker (Non-Linear ${mode})`,
     nonLinearOffDesc: "Enable if cutscenes flicker (restart to apply)",
     nonLinearOnDesc: (key) => `${key}=true active (restart to apply); turn off if ghosting rises`,
+    ueDx11FixLabel: "UE DX11 anti-shimmer (Engine.ini)",
+    ueDx11FixOffDesc: "Saves a safety backup & sets only DilateMotionVectors=0; disabling/uninstalling reverts only this key (preserves later edits)",
+    ueDx11FixOnDesc: "r.NGX.DLSS.DilateMotionVectors=0 active (restart to apply; disable/uninstall reverts only this key)",
+    overlayMenuLabel: "OptiScaler debug menu (Insert)",
+    overlayMenuOnDesc: "Allow opening menu in-game via Insert; turn off if overlay crashes (restart to apply)",
+    overlayMenuOffDesc: "In-game menu disabled to avoid overlay conflicts (restart to apply)",
     unitySectionHeader: "Unity Bridge (Experimental)",
     unityBridgeLabel: "Enable UnityUpscalerBridge",
     unityBridgeDesc: "On-demand 320 KB · hooks Unity TAA pipeline",
@@ -993,6 +1639,10 @@ const EN = {
     overlayPosLabel: "Overlay position",
     overlayCorners: [["topleft", "Top left"], ["topright", "Top right"], ["bottomleft", "Bottom left"], ["bottomright", "Bottom right"]],
     watermarkLabel: "Show AMD watermark",
+    experimentalHeader: "Experimental features (small sample)",
+    experimentalToggleLabel: "Enable experimental features",
+    experimentalToggleDesc: "Unlocks UnityUpscalerBridge, 3rd-party bridge/mod listings, and experimental native profiles (e.g. totk-pc-recomp).",
+    experimentalSummaryNote: "Unlocked: Unity 2019.4+ TAA bridge, Wiki bridge/mod listings, and experimental native Vulkan profiles (already-installed games stay manageable even if turned off).",
     moreHeader: "Components & maintenance (manual only)",
     updateComponentsLabel: "Update components & compat list",
     updatingComponentsLabel: "Updating components, compat list & cleaning caches…",
@@ -1028,6 +1678,9 @@ const EN = {
     recheckBtn: "Recheck",
     savedToPrefix: "Saved to: ",
     diagDetailsHeader: "Diagnostic details",
+    targetExeLabel: "Target executable (.exe)",
+    targetExeDesc: (rel) => `Current: ${rel}. If auto-detection picked a launcher, switch here to migrate automatically.`,
+    targetExeSwitchedNote: (rel) => `Switched target executable to ${rel}. Please restart the game.`,
     launchOptsTitle: "Current launch options",
     launchOptsDesc: "Tap to inspect full Steam launch options.",
     launchOptsEmpty: "(No custom launch options)",
@@ -1037,6 +1690,8 @@ const EN = {
     optiLogDesc: "Key lines from last session (game root folded as <GameDir>).",
     chkNotInstalledTitle: "Not installed",
     chkNotInstalledDesc: "Install FSR 4.1 Lite for this game from Overview first.",
+    chkPendingUninstallTitle: "Uninstall cleanup pending",
+    chkPendingUninstallDesc: "Files are already restored and only Steam launch options remain to be synced. Return to Overview and retry cleanup first.",
     chkNativeFilesOk: "Native FSR 4.1.2 library intact",
     chkNativeFilesOkDesc: (p) => `Library in place: ${p}.`,
     chkNativeFilesBad: "Native FSR 4.1.2 library missing",
@@ -1086,6 +1741,10 @@ const EN = {
     chkCompatDx12RecDesc: (arg) => `${arg} not found in launch options. DX11 interop can stutter or shimmer on SteamOS RADV; consider appending ${arg} after %command%.`,
     chkCompatDx12OkTitle: (arg) => `DX12 launch option configured (${arg})`,
     chkCompatDx12OkDesc: "The game will run native DirectX 12 for best FSR 4.1 Lite performance.",
+    chkCompatDx11RecTitle: "Recommended -dx11 launch option (Luma / Mod)",
+    chkCompatDx11RecDesc: "Luma / mod rules recommend running under DX11. Use the one-click button above to append -dx11 after %command%.",
+    chkCompatDx11OkTitle: "DX11 launch option configured (-dx11)",
+    chkCompatDx11OkDesc: "Game will run under DirectX 11 for Luma / mod chaining.",
     chkProtonNever: "Proton: not launched yet",
     chkProtonNeverDesc: "Launch the game once so Steam initializes its Proton prefix.",
     chkProtonSupported: "Supported.",
@@ -1112,7 +1771,7 @@ const EN = {
     creditFsr4ModelTitle: "FSR 4 Model DLLs",
     creditFsr4ModelDesc: "Unmodified AMD-signed FSR 4.1.2 DLLs fetched from dedicated GitHub asset release (x7c46/deckscale4-assets), strictly size & SHA-256 verified.",
     creditRefTitle: "REFramework",
-    creditRefDesc: "By praydog (MIT). Bundled offline nightly-01481, provisioned on demand for RE Engine games.",
+    creditRefDesc: "By praydog (MIT). Bundled offline nightly-01482, provisioned on demand for RE Engine games.",
     creditOpTitle: "OptiPatcher",
     creditOpDesc: (tag) => `By the OptiScaler team (MIT). Current: ${tag}; exposes DLSS on AMD GPUs where required.`,
     creditUbTitle: "UnityUpscalerBridge",
@@ -1121,6 +1780,8 @@ const EN = {
     creditCompatDesc: (count, bridges, date, rules) => `From OptiScaler Wiki (${count || 0} main + ${bridges || 0} bridge/mod entries${date ? `, ${date}` : ""}${rules ? `, ${rules} SteamOS rules` : ""}).`,
     creditLicenseTitle: "License & Disclaimer",
     creditLicenseDesc: "BSD-3-Clause (x7c46/DeckScale4; see LICENSE & NOTICE). 7-Zip by Igor Pavlov (LGPL). Independent open-source project; not affiliated with AMD, Valve, or OptiScaler.",
+    creditEditionSwitchTitle: "Switching Between Full & Lite",
+    creditEditionSwitchDesc: "Before switching from Full to Lite, uninstall any configured native Linux Vulkan games first so amd_fidelityfx_upscaler_vk.so and launch env vars do not remain active. If you already switched directly, Lite automatically shows a one-click cleanup banner on Overview.",
     toastActiveTitle: (m) => (m ? `FSR 4.1.2 Lite Active · ${m}m` : "FSR 4.1.2 Lite Active"),
     toastActiveFallback: (name) => `${name} · FSR 4.1.2 Lite`,
     toastNotActiveTitle: (name) => `FSR4 Inactive · ${name}`,
@@ -1128,6 +1789,7 @@ const EN = {
     toastTurnedOffFallback: "The game exited right after launch; FSR 4.1 Lite was disabled automatically.",
     toastRetryTitle: `${PLUGIN_DISPLAY_NAME}: try once more`,
     toastRetryFallback: "Please launch the game once more.",
+    toastLaunchSaveFailedTitle: `${PLUGIN_DISPLAY_NAME}: Launch options failed`,
     toastSessionInactiveTitle: `${PLUGIN_DISPLAY_NAME} did not activate`,
     toastSessionInactiveFallback: "Open Check setup to see why.",
     currentGameFallback: "Current game",
@@ -1255,6 +1917,17 @@ const CSS = `
 .ds4-root .ds4-primary.next { margin-top: 6px !important; }
 .ds4-btn-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin-top: 8px; }
 .ds4-root .ds4-btn-sm { min-height: 32px !important; padding: 6px 8px !important; font-size: 12.5px !important; }
+.ds4-arg-hint { font-size: 11.5px; font-weight: 400; color: var(--soft); line-height: 1.4; margin: 0 0 6px; }
+.ds4-arg-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; margin-bottom: 8px; }
+.ds4-root .ds4-arg-btn { width: 100% !important; min-width: 0 !important; min-height: 29px !important; height: 29px !important;
+  padding: 0 4px !important; border-radius: 6px !important; font-family: var(--font) !important;
+  font-size: 11.5px !important; font-weight: 500 !important; line-height: 1 !important; white-space: nowrap !important;
+  background: var(--btn-quiet) !important; color: var(--text) !important;
+  border: 1px solid var(--line) !important; box-shadow: 0 1px 2px rgba(0,0,0,.20) !important; }
+.ds4-root .ds4-arg-btn.active { background: var(--accent) !important; color: #fff !important;
+  border-color: rgba(255,255,255,.16) !important; }
+.ds4-root .ds4-arg-btn:hover, .ds4-root .ds4-arg-btn.gpfocus, .ds4-root .ds4-arg-btn:focus {
+  background: #eef2f7 !important; color: #0f151d !important; border-color: #eef2f7 !important; box-shadow: none !important; }
 
 .ds4-gamerow { display: inline-flex; align-items: center; gap: 7px; min-width: 0; font-family: var(--font); font-weight: 500; font-size: 13.5px; }
 .ds4-root .ds4-status { display: flex; align-items: center; gap: 6px; margin: 0 16px 6px; padding: 0;
@@ -1475,7 +2148,15 @@ function pickText(upscalers, L) {
     const list = names.length === 1 ? names[0] : `${names.slice(0, -1).join(L.listSep)}${L.orWord}${names[names.length - 1]}`;
     return names.includes("FSR") ? list : L.notBuiltInFsr(list);
 }
-const listed = (g) => g.upscalers.length > 0 || g.installed || Boolean(g.bridge_kind) || g.hdr === "luma";
+const listed = (g, experimental) => {
+    if (g.installed)
+        return true;
+    if (g.native_experimental && !experimental)
+        return false;
+    if (g.upscalers.length > 0 || g.hdr === "luma")
+        return true;
+    return experimental && Boolean(g.bridge_kind);
+};
 function channelBadge(g, L) {
     if (g.native_vk)
         return ["good", L.badgeNative];
@@ -1490,6 +2171,8 @@ function channelBadge(g, L) {
 function chipFor(g, L) {
     if (!g.installed)
         return ["", ""];
+    if (g.pending_uninstall)
+        return ["warn", L.chipPendingUninstall];
     switch (g.verdict) {
         case "lite":
             return ["good", L.pillActive];
@@ -1525,7 +2208,7 @@ function livePill(live, L) {
     }
 }
 const StatusPill = ({ tone, label, isRestart }) => (SP_JSX.jsxs("div", { className: `ds4-live ${tone}`, children: [isRestart ? (SP_JSX.jsxs("svg", { "aria-hidden": "true", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "2.6", strokeLinecap: "round", strokeLinejoin: "round", children: [SP_JSX.jsx("path", { d: "M20 12a8 8 0 1 1-2.34-5.66" }), SP_JSX.jsx("path", { d: "M20 4v5h-5" })] })) : (SP_JSX.jsx("span", { className: `ds4-dot ${tone}${tone === "good" ? " live" : ""}` })), label] }));
-const rowChip = (g, live, L) => (g.installed && live?.appid === g.appid ? livePill(live.status, L) : null) ?? chipFor(g, L);
+const rowChip = (g, live, L) => (g.installed && !g.pending_uninstall && live?.appid === g.appid ? livePill(live.status, L) : null) ?? chipFor(g, L);
 function buildTelemetry(g, now, L) {
     let chTop = L.channelProtonTop;
     let chBottom = L.channelProtonBottom;
@@ -1542,7 +2225,7 @@ function buildTelemetry(g, now, L) {
         chBottom = L.channelUnityBottom;
     }
     const tel = now?.telemetry;
-    if (g.installed && now?.status === "active" && tel?.render && tel?.display) {
+    if (g.installed && !g.pending_uninstall && now?.status === "active" && tel?.render && tel?.display) {
         return {
             chTop,
             chBottom,
@@ -1552,7 +2235,7 @@ function buildTelemetry(g, now, L) {
         };
     }
     if (g.installed) {
-        const [, statusLbl] = livePill(now?.status, L) ?? chipFor(g, L);
+        const [, statusLbl] = (!g.pending_uninstall ? livePill(now?.status, L) : null) ?? chipFor(g, L);
         const proxyTop = g.native_vk
             ? g.native_deploy === "env"
                 ? L.nativeEnvLabel
@@ -1585,6 +2268,7 @@ function buildTelemetry(g, now, L) {
         m2Bottom: "FSR 4.1.2 Lite",
     };
 }
+const stateRefreshListeners = new Set();
 const Content = () => {
     const visible = useQuickAccessVisible();
     const [state, setStateRaw] = SP_REACT.useState(lastState);
@@ -1604,6 +2288,9 @@ const Content = () => {
     const [pluginUpdate, setPluginUpdate] = SP_REACT.useState(null);
     const [downloadingPlugin, setDownloadingPlugin] = SP_REACT.useState(false);
     const [pluginSaved, setPluginSaved] = SP_REACT.useState(null);
+    const [runningOpts, setRunningOpts] = SP_REACT.useState(null);
+    const [argBusy, setArgBusy] = SP_REACT.useState(false);
+    const [argNotice, setArgNotice] = SP_REACT.useState(null);
     const clientLocale = SP_REACT.useMemo(() => detectClientLocale(), []);
     const lang = resolveLang(state?.settings?.language ?? "auto", clientLocale);
     const L = stringsFor(lang);
@@ -1685,92 +2372,383 @@ const Content = () => {
             refresh();
     }, [visible, refresh]);
     SP_REACT.useEffect(() => {
+        const onExternalRefresh = () => {
+            if (visible)
+                refresh();
+        };
+        stateRefreshListeners.add(onExternalRefresh);
+        return () => {
+            stateRefreshListeners.delete(onExternalRefresh);
+        };
+    }, [visible, refresh]);
+    const prevPage = SP_REACT.useRef(null);
+    SP_REACT.useEffect(() => {
+        if (prevPage.current === "check" && page === null) {
+            refresh();
+        }
+        prevPage.current = page;
+    }, [page, refresh]);
+    // Read current Steam launch options for the active Proton game when a recommended launch flag exists
+    const runningRecArg = SP_REACT.useMemo(() => {
+        if (!Number.isFinite(runningAppid) || !state)
+            return "";
+        const g = state.games.find((x) => x.appid === runningAppid);
+        return g && !g.native_vk ? g.recommended_arg || "" : "";
+    }, [runningAppid, state]);
+    SP_REACT.useEffect(() => {
+        if (!visible || page !== null || !Number.isFinite(runningAppid) || !runningRecArg)
+            return;
+        let stop = false;
+        readLaunchOptions(runningAppid)
+            .then((opts) => {
+            if (!stop)
+                setRunningOpts({ appid: runningAppid, opts });
+        })
+            .catch(() => { });
+        return () => {
+            stop = true;
+        };
+    }, [visible, page, runningAppid, runningRecArg, state?.games.find((g) => g.appid === runningAppid)?.installed]);
+    SP_REACT.useEffect(() => {
         if (state?.download.state !== "running")
             return;
         let stop = false;
+        let inFlight = false;
         const t = window.setInterval(async () => {
-            const r = await downloadProgress();
-            if (stop || !r.ok || !r.download)
+            if (stop || inFlight)
                 return;
-            if (lastState)
-                setState({ ...lastState, download: r.download, assets_ready: !!r.assets_ready });
-            if (r.download.state !== "running")
-                refresh();
+            inFlight = true;
+            try {
+                const r = await downloadProgress();
+                if (stop || !r.ok || !r.download)
+                    return;
+                if (lastState)
+                    setState({ ...lastState, download: r.download, assets_ready: !!r.assets_ready });
+                if (r.download.state !== "running")
+                    refresh();
+            }
+            finally {
+                inFlight = false;
+            }
         }, 400);
         return () => {
             stop = true;
             window.clearInterval(t);
         };
     }, [state?.download.state, refresh, setState]);
+    const finishStagedDisable = async (appid) => {
+        if (sharpTimer.current) {
+            clearTimeout(sharpTimer.current);
+            sharpTimer.current = null;
+        }
+        setSharpMoving((m) => (m?.appid === appid ? null : m));
+        setArgNotice((n) => (n?.appid === appid ? null : n));
+        let currentOpts;
+        try {
+            currentOpts = await readLaunchOptions(appid);
+        }
+        catch {
+            setFailed((f) => ({ ...f, [appid]: L.steamLaunchOptsFail }));
+            notify(PLUGIN_DISPLAY_NAME, L.steamLaunchOptsFail);
+            return L.steamLaunchOptsFail;
+        }
+        const r = take(await disableGame(appid, currentOpts), appid);
+        if (!r.ok) {
+            const msg = reason(r, L.unknownError);
+            notify(PLUGIN_DISPLAY_NAME, msg);
+            return msg;
+        }
+        let verifiedOpts = currentOpts;
+        if (r.launch_options !== undefined && r.launch_options !== currentOpts) {
+            const saved = await saveLaunchOptions(appid, r.launch_options);
+            if (!saved.ok) {
+                const msg = L.steamSaveOptsPending(saved.errorKind);
+                setFailed((f) => ({ ...f, [appid]: msg }));
+                notify(PLUGIN_DISPLAY_NAME, msg);
+                return msg;
+            }
+            verifiedOpts = saved.actual ?? r.launch_options;
+        }
+        if (r.pending_confirm) {
+            const fin = take(await confirmDisableGame(appid, verifiedOpts), appid);
+            if (!fin.ok) {
+                const msg = reason(fin, L.unknownError);
+                notify(PLUGIN_DISPLAY_NAME, msg);
+                return msg;
+            }
+        }
+        return "";
+    };
     const apply = async (game, on) => {
+        if (!on)
+            return finishStagedDisable(game.appid);
         let currentOpts;
         try {
             currentOpts = await readLaunchOptions(game.appid);
         }
         catch {
             setFailed((f) => ({ ...f, [game.appid]: L.steamLaunchOptsFail }));
-            return false;
+            return L.steamLaunchOptsFail;
         }
-        const r = take(await (on ? enableGame(game.appid, currentOpts) : disableGame(game.appid, currentOpts)), game.appid);
-        if (r.ok && r.launch_options !== undefined && r.launch_options !== currentOpts) {
-            if (!(await saveLaunchOptions(game.appid, r.launch_options))) {
-                setFailed((f) => ({ ...f, [game.appid]: L.steamSaveOptsFail }));
-                return false;
+        const r = take(await enableGame(game.appid, currentOpts), game.appid);
+        if (!r.ok)
+            return reason(r, L.unknownError);
+        let verifiedOpts = currentOpts;
+        if (r.launch_options !== undefined && r.launch_options !== currentOpts) {
+            const saved = await saveLaunchOptions(game.appid, r.launch_options);
+            if (!saved.ok) {
+                const msg = r.pending_confirm ? L.steamSaveOptsPending(saved.errorKind) : L.steamSaveOptsFail;
+                setFailed((f) => ({ ...f, [game.appid]: msg }));
+                notify(L.toastLaunchSaveFailedTitle, msg);
+                return msg;
+            }
+            verifiedOpts = saved.actual ?? r.launch_options;
+        }
+        if (r.pending_confirm) {
+            const fin = take(await confirmLaunchOptions(game.appid, verifiedOpts), game.appid);
+            if (!fin.ok) {
+                const msg = reason(fin, L.steamSaveOptsPending("mismatch"));
+                notify(L.toastLaunchSaveFailedTitle, msg);
+                return msg;
             }
         }
-        return r.ok;
+        return "";
+    };
+    const applyLaunchArg = async (game, arg, enable) => {
+        if (argBusy || busy !== null)
+            return;
+        setArgBusy(true);
+        try {
+            let currentOpts;
+            try {
+                currentOpts = await readLaunchOptions(game.appid);
+            }
+            catch {
+                setFailed((f) => ({ ...f, [game.appid]: L.steamLaunchOptsFail }));
+                return;
+            }
+            const r = take(await setLaunchArg(game.appid, arg, enable, currentOpts), game.appid);
+            if (r.ok && r.launch_options !== undefined) {
+                let verifiedOpts = currentOpts;
+                if (r.launch_options !== currentOpts) {
+                    const saved = await saveLaunchOptions(game.appid, r.launch_options);
+                    if (!saved.ok) {
+                        const msg = r.pending_confirm ? L.steamSaveOptsPending(saved.errorKind) : L.steamSaveOptsFail;
+                        setFailed((f) => ({ ...f, [game.appid]: msg }));
+                        return;
+                    }
+                    verifiedOpts = saved.actual ?? r.launch_options;
+                }
+                if (r.pending_confirm) {
+                    const fin = take(await confirmLaunchOptions(game.appid, verifiedOpts), game.appid);
+                    if (!fin.ok) {
+                        setFailed((f) => ({ ...f, [game.appid]: reason(fin, L.steamSaveOptsPending("mismatch")) }));
+                        return;
+                    }
+                }
+                setRunningOpts({ appid: game.appid, opts: verifiedOpts });
+                const msg = enable ? L.launchArgAddedToast(arg) : L.launchArgRemovedToast(arg);
+                setArgNotice({ appid: game.appid, text: msg });
+                notify(PLUGIN_DISPLAY_NAME, msg);
+            }
+        }
+        finally {
+            setArgBusy(false);
+        }
     };
     const toggle = async (game, on) => {
-        if (busy !== null)
+        if (busy !== null || argBusy)
             return;
         setBusy(game.appid);
-        await apply(game, on);
-        setBusy(null);
+        try {
+            await apply(game, on);
+        }
+        finally {
+            setBusy(null);
+        }
     };
     const removeOld = async (game) => {
-        if (busy !== null)
+        if (busy !== null || argBusy)
             return;
         setBusy(game.appid);
-        const r = take(await removeManual(game.appid), game.appid);
-        setBusy(null);
-        if (r.ok)
-            notify(PLUGIN_DISPLAY_NAME, L.removedOldToast(game.name));
+        try {
+            const r = take(await removeManual(game.appid), game.appid);
+            if (r.ok)
+                notify(PLUGIN_DISPLAY_NAME, L.removedOldToast(game.name));
+        }
+        finally {
+            setBusy(null);
+        }
     };
     const uninstallAll = async () => {
-        if (busy !== null || !state)
+        if (busy !== null || argBusy || !state)
             return;
         const list = state.games.filter((g) => g.installed);
         setBusy(-1);
         let n = 0;
         let incomplete = false;
-        for (const g of list) {
-            setBulk(`${++n}/${list.length}`);
-            if (!(await apply(g, false)))
-                incomplete = true;
+        try {
+            for (const g of list) {
+                setBulk(`${++n}/${list.length}`);
+                if (await apply(g, false))
+                    incomplete = true;
+            }
         }
-        setBulk("");
-        setBusy(null);
+        finally {
+            setBulk("");
+            setBusy(null);
+        }
         notify(PLUGIN_DISPLAY_NAME, incomplete ? L.uninstallAllIncompleteToast : L.uninstallAllDoneToast(n));
     };
+    const [legacyNotice, setLegacyNotice] = SP_REACT.useState("");
     const cleanLegacy = async () => {
-        if (busy !== null || !state)
+        if (busy !== null || argBusy || !state)
             return;
         setBusy(-1);
-        const preserved = [];
-        for (const appid of state.legacy) {
-            const currentOpts = await readLaunchOptions(appid).catch(() => null);
-            if (currentOpts === null)
-                continue;
-            const r = take(await cleanupLegacy(appid, currentOpts));
-            if (r.ok && r.launch_options !== undefined && r.launch_options !== currentOpts) {
-                await saveLaunchOptions(appid, r.launch_options);
+        setLegacyNotice("");
+        const preserved = new Set();
+        const unresolvedNotes = [];
+        let incomplete = false;
+        let launchFail = false;
+        try {
+            for (const appid of state.legacy) {
+                const currentOpts = await readLaunchOptions(appid).catch(() => null);
+                if (currentOpts === null) {
+                    incomplete = true;
+                    launchFail = true;
+                    continue;
+                }
+                const r = take(await cleanupLegacy(appid, currentOpts), appid);
+                if (!r.ok) {
+                    incomplete = true;
+                    if (r.error)
+                        unresolvedNotes.push(r.error);
+                    continue;
+                }
+                if (r.kept?.length)
+                    r.kept.forEach((f) => preserved.add(f));
+                if (r.unresolved) {
+                    incomplete = true;
+                    if (r.message)
+                        unresolvedNotes.push(r.message);
+                }
+                let verifiedOpts = currentOpts;
+                if (r.launch_options !== undefined && r.launch_options !== currentOpts) {
+                    const saved = await saveLaunchOptions(appid, r.launch_options);
+                    if (!saved.ok) {
+                        incomplete = true;
+                        launchFail = true;
+                        const msg = L.steamSaveOptsPending(saved.errorKind);
+                        setFailed((f) => ({ ...f, [appid]: msg }));
+                        notify(L.toastLaunchSaveFailedTitle, msg);
+                        continue;
+                    }
+                    verifiedOpts = saved.actual ?? r.launch_options;
+                }
+                if (r.pending_confirm) {
+                    const fin = take(await confirmCleanupLegacy(appid, verifiedOpts), appid);
+                    if (!fin.ok) {
+                        incomplete = true;
+                        launchFail = true;
+                    }
+                }
             }
-            if (r.ok && r.kept?.length)
-                preserved.push(...r.kept);
         }
-        setBusy(null);
-        if (preserved.length)
-            notify(PLUGIN_DISPLAY_NAME, L.legacyKeptToast(preserved.join(L.listSep)));
+        finally {
+            setBusy(null);
+        }
+        const keptList = Array.from(preserved);
+        const uniqueNotes = Array.from(new Set(unresolvedNotes));
+        if (uniqueNotes.length)
+            setLegacyNotice(uniqueNotes.join(" "));
+        if (keptList.length && uniqueNotes.length) {
+            notify(PLUGIN_DISPLAY_NAME, L.legacyConflictToast(keptList.join(L.listSep)));
+        }
+        else if (keptList.length) {
+            notify(PLUGIN_DISPLAY_NAME, L.legacyKeptToast(keptList.join(L.listSep)));
+        }
+        else if (incomplete) {
+            notify(launchFail ? L.toastLaunchSaveFailedTitle : PLUGIN_DISPLAY_NAME, uniqueNotes[0] || L.pendingCleanupIncompleteToast);
+        }
+    };
+    const cleanNativeResidual = async () => {
+        if (busy !== null || argBusy || !state?.native_residual?.length)
+            return;
+        setBusy(-1);
+        let cleaned = 0;
+        let incomplete = false;
+        try {
+            for (const item of state.native_residual) {
+                if (!(await finishStagedDisable(item.appid)))
+                    cleaned += 1;
+                else
+                    incomplete = true;
+            }
+        }
+        finally {
+            setBusy(null);
+        }
+        notify(PLUGIN_DISPLAY_NAME, incomplete ? L.nativeResidualIncompleteToast : L.nativeResidualCleanedToast(cleaned));
+    };
+    const cleanPendingCleanups = async () => {
+        if (busy !== null || argBusy || !state?.pending_cleanups?.length)
+            return;
+        setBusy(-1);
+        let cleaned = 0;
+        let incomplete = false;
+        try {
+            for (const item of state.pending_cleanups) {
+                if (item.kind === "sync") {
+                    // Always re-read live Steam launch options and merge ONLY the plugin delta so user edits are never overwritten
+                    const currentOpts = await readLaunchOptions(item.appid).catch(() => null);
+                    if (currentOpts === null) {
+                        incomplete = true;
+                        setFailed((f) => ({ ...f, [item.appid]: L.steamLaunchOptsFail }));
+                        notify(L.toastLaunchSaveFailedTitle, L.steamLaunchOptsFail);
+                        continue;
+                    }
+                    const r = take(await retryLaunchSync(item.appid, currentOpts), item.appid);
+                    if (!r.ok) {
+                        incomplete = true;
+                        notify(L.toastLaunchSaveFailedTitle, reason(r, L.unknownError));
+                        continue;
+                    }
+                    const target = r.launch_options ?? currentOpts;
+                    let verifiedOpts = currentOpts;
+                    if (target !== currentOpts) {
+                        const saved = await saveLaunchOptions(item.appid, target);
+                        if (!saved.ok) {
+                            incomplete = true;
+                            const msg = L.steamSaveOptsPending(saved.errorKind);
+                            setFailed((f) => ({ ...f, [item.appid]: msg }));
+                            notify(L.toastLaunchSaveFailedTitle, msg);
+                            continue;
+                        }
+                        verifiedOpts = saved.actual ?? target;
+                    }
+                    if (r.pending_confirm) {
+                        const fin = take(await confirmLaunchOptions(item.appid, verifiedOpts), item.appid);
+                        if (fin.ok)
+                            cleaned += 1;
+                        else
+                            incomplete = true;
+                    }
+                    else {
+                        cleaned += 1;
+                    }
+                }
+                else {
+                    if (!(await finishStagedDisable(item.appid)))
+                        cleaned += 1;
+                    else
+                        incomplete = true;
+                }
+            }
+        }
+        finally {
+            setBusy(null);
+        }
+        notify(PLUGIN_DISPLAY_NAME, incomplete ? L.pendingCleanupIncompleteToast : L.pendingCleanupDoneToast(cleaned));
     };
     const rescan = async () => {
         if (scanning)
@@ -1855,19 +2833,31 @@ const Content = () => {
         setSharpMoving(value === null ? null : { appid: g.appid, value });
         sharpTimer.current = setTimeout(async () => {
             sharpTimer.current = null;
+            if (lastState && !lastState.games.some((x) => x.appid === g.appid && x.installed && !x.pending_uninstall)) {
+                setSharpMoving((m) => (m?.appid === g.appid ? null : m));
+                return;
+            }
             take(await setSharpness(g.appid, value), g.appid);
             setSharpMoving((m) => (m && m.appid === g.appid && m.value === value ? null : m));
         }, wait);
     };
-    const restartNow = (g) => confirmAction(L.restartConfirmTitle(g.name), L.restartConfirmDesc, L.restartConfirmOk, L.cancel, async () => {
-        setRestarting(true);
-        note(`Restart now: closing ${g.appid}`);
-        const ok = await restartGame(g.appid, () => !!DFL.Router.MainRunningApp);
-        note(ok ? `Restart now: started ${g.appid} again` : `Restart now: ${g.appid} didn't close`);
-        setRestarting(false);
-        if (!ok)
-            notify(PLUGIN_DISPLAY_NAME, L.restartFailedToast(g.name));
-    });
+    const restartNow = (g) => {
+        if (restarting)
+            return;
+        confirmAction(L.restartConfirmTitle(g.name), L.restartConfirmDesc, L.restartConfirmOk, L.cancel, async () => {
+            setRestarting(true);
+            try {
+                note(`Restart now: closing ${g.appid}`);
+                const ok = await restartGame(g.appid, () => !!DFL.Router.MainRunningApp);
+                note(ok ? `Restart now: started ${g.appid} again` : `Restart now: ${g.appid} didn't close`);
+                if (!ok)
+                    notify(PLUGIN_DISPLAY_NAME, L.restartFailedToast(g.name));
+            }
+            finally {
+                setRestarting(false);
+            }
+        });
+    };
     const wrap = (body) => (SP_JSX.jsxs("div", { className: "ds4-root", lang: L.langAttr, ref: rootRef, onFocus: onFocusReveal, children: [styleEl, body] }));
     if (!state) {
         return wrap(statusPlaceholder({
@@ -1885,14 +2875,21 @@ const Content = () => {
                 e.preventDefault();
                 e.stopPropagation();
                 navigate(null);
-            }, children: SP_JSX.jsx(CheckPage, { appid: checkId, L: L, onFix: async () => {
-                    if (!g || busy !== null)
-                        return;
+            }, children: SP_JSX.jsx(CheckPage, { appid: checkId, L: L, onMutated: refresh, onFix: async () => {
+                    if (!g || busy !== null || argBusy)
+                        return "";
                     setBusy(g.appid);
-                    if (g.installed)
-                        await apply(g, false);
-                    await apply({ ...g, installed: false }, true);
-                    setBusy(null);
+                    try {
+                        if (g.installed) {
+                            const offErr = await apply(g, false);
+                            if (offErr)
+                                return offErr;
+                        }
+                        return await apply({ ...g, installed: false }, true);
+                    }
+                    finally {
+                        setBusy(null);
+                    }
                 } }) }));
     }
     // Subpage 2: About (top bar unified, no duplicate back bar!)
@@ -1905,19 +2902,20 @@ const Content = () => {
                                         state.optiscaler,
                                         state.native_vk_ready ? "fsr4up-vk 4.1.2" : "Proton Lite",
                                         state.unity_bridge ? `Unity Bridge ${state.unity_bridge}` : "",
-                                        "REFramework 01481",
+                                        "REFramework 01482",
                                     ]
                                         .filter(Boolean)
-                                        .join(" · ") })] }) }) }), SP_JSX.jsx("div", { className: "ds4-sect", children: L.creditsHeader }), SP_JSX.jsxs(DFL.PanelSection, { children: [infoRow("OptiScaler", L.creditOptiScaler(state.optiscaler)), infoRow(L.creditUbTitle, L.creditUbDesc(state.unity_bridge || "v0.5.2")), infoRow(L.creditFsr4upTitle, L.creditFsr4upDesc), infoRow(L.creditFsr4ModelTitle, L.creditFsr4ModelDesc), infoRow(L.creditRefTitle, L.creditRefDesc), infoRow(L.creditOpTitle, L.creditOpDesc(state.optipatcher)), infoRow(L.creditCompatTitle, L.creditCompatDesc(state.compat_count, state.compat_bridges, state.compat_date, state.compat_rules)), infoRow(L.creditLicenseTitle, L.creditLicenseDesc)] })] }));
+                                        .join(" · ") })] }) }) }), SP_JSX.jsx("div", { className: "ds4-sect", children: L.creditsHeader }), SP_JSX.jsxs(DFL.PanelSection, { children: [infoRow("OptiScaler", L.creditOptiScaler(state.optiscaler)), infoRow(L.creditUbTitle, L.creditUbDesc(state.unity_bridge || "v0.5.2")), infoRow(L.creditFsr4upTitle, L.creditFsr4upDesc), infoRow(L.creditFsr4ModelTitle, L.creditFsr4ModelDesc), infoRow(L.creditRefTitle, L.creditRefDesc), infoRow(L.creditOpTitle, L.creditOpDesc(state.optipatcher)), infoRow(L.creditCompatTitle, L.creditCompatDesc(state.compat_count, state.compat_bridges, state.compat_date, state.compat_rules)), infoRow(L.creditLicenseTitle, L.creditLicenseDesc), infoRow(L.creditEditionSwitchTitle, L.creditEditionSwitchDesc)] })] }));
     }
     const settings = state.settings;
+    const experimentalOn = Boolean(settings.experimental);
     const dl = state.download;
     const installed = state.games.filter((g) => g.installed);
-    const library = state.games.filter(listed);
+    const library = state.games.filter((g) => listed(g, experimentalOn));
     const available = library.filter((g) => !g.installed);
     const running = DFL.Router.MainRunningApp;
     const current = running ? state.games.find((g) => g.appid === runningAppid) : undefined;
-    const activeCount = state.games.filter((g) => g.installed && g.verdict === "lite").length;
+    const activeCount = state.games.filter((g) => g.installed && !g.pending_uninstall && g.verdict === "lite").length;
     const compatTotal = state.compat_total ?? (state.compat_count || 0) + (state.compat_bridges || 0);
     const overlaySizeVal = ["small", "medium", "large", "max"].includes(settings.overlay_size)
         ? settings.overlay_size
@@ -1928,21 +2926,77 @@ const Content = () => {
         const moving = sharpMoving?.appid === g.appid ? sharpMoving.value : undefined;
         const value = moving ?? g.sharpness ?? null;
         const showNl = Boolean(g.fsr4_nl || g.non_linear);
+        const showUeDx11 = Boolean(g.ue_dx11 || g.ue_dx11_fix);
         const nlMode = g.fsr4_nl || "auto";
         const nlModeLabel = nlMode === "srgb" ? "sRGB" : nlMode === "pq" ? "PQ" : "Color Space";
         const nlKey = nlMode === "srgb" ? "FsrNonLinearSRGB" : nlMode === "pq" ? "FsrNonLinearPQ" : "FsrNonLinearColorSpace";
-        return (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx("div", { className: "ds4-sect", children: L.quickTuningHeader }), SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.customSharpness, checked: value !== null, description: value === null ? L.sharpnessOffDesc : L.sharpnessOnDesc, onChange: (on) => sharpen(g, on ? SHARPNESS_START : null) }) }, "sharp-toggle"), value !== null && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.SliderField, { label: L.sharpnessLevel, value: Math.round(value * 100), min: 0, max: 100, step: 5, showValue: true, valueSuffix: "%", onChange: (v) => sharpen(g, v / 100, 400) }) }, "sharp-slider")), showNl && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.nonLinearLabel(nlModeLabel), checked: !!g.non_linear, description: g.non_linear ? L.nonLinearOnDesc(nlKey) : L.nonLinearOffDesc, onChange: async (on) => take(await setNonLinear(g.appid, on), g.appid) }) }, "nl-toggle"))] })] }));
+        const locked = busy !== null || argBusy;
+        return (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx("div", { className: "ds4-sect", children: L.quickTuningHeader }), SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.customSharpness, checked: value !== null, disabled: locked, description: value === null ? L.sharpnessOffDesc : L.sharpnessOnDesc, onChange: (on) => {
+                                    if (busy !== null || argBusy)
+                                        return;
+                                    sharpen(g, on ? SHARPNESS_START : null);
+                                } }) }, "sharp-toggle"), value !== null && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.SliderField, { label: L.sharpnessLevel, value: Math.round(value * 100), min: 0, max: 100, step: 5, showValue: true, disabled: locked, valueSuffix: "%", onChange: (v) => {
+                                    if (busy !== null || argBusy)
+                                        return;
+                                    sharpen(g, v / 100, 400);
+                                } }) }, "sharp-slider")), showNl && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.nonLinearLabel(nlModeLabel), checked: !!g.non_linear, disabled: locked, description: g.non_linear ? L.nonLinearOnDesc(nlKey) : L.nonLinearOffDesc, onChange: async (on) => {
+                                    if (busy !== null || argBusy)
+                                        return;
+                                    setBusy(g.appid);
+                                    try {
+                                        take(await setNonLinear(g.appid, on), g.appid);
+                                    }
+                                    finally {
+                                        setBusy(null);
+                                    }
+                                } }) }, "nl-toggle")), showUeDx11 && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.ueDx11FixLabel, checked: !!g.ue_dx11_fix, disabled: locked, description: g.ue_dx11_fix ? L.ueDx11FixOnDesc : L.ueDx11FixOffDesc, onChange: async (on) => {
+                                    if (busy !== null || argBusy)
+                                        return;
+                                    setBusy(g.appid);
+                                    try {
+                                        const r = take(await setUeDx11Fix(g.appid, on), g.appid);
+                                        if (!r.ok)
+                                            notify(PLUGIN_DISPLAY_NAME, reason(r, L.unknownError));
+                                    }
+                                    finally {
+                                        setBusy(null);
+                                    }
+                                } }) }, "ue-dx11-toggle")), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.overlayMenuLabel, checked: g.overlay_menu ?? !g.ubisoft, disabled: locked, description: (g.overlay_menu ?? !g.ubisoft) ? L.overlayMenuOnDesc : L.overlayMenuOffDesc, onChange: async (on) => {
+                                    if (busy !== null || argBusy)
+                                        return;
+                                    setBusy(g.appid);
+                                    try {
+                                        take(await setOverlayMenu(g.appid, on), g.appid);
+                                    }
+                                    finally {
+                                        setBusy(null);
+                                    }
+                                } }) }, "overlay-menu-toggle")] })] }));
     };
     const unityBridgeRows = (g) => {
         const enabled = !!g.unity_bridge;
-        return (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx("div", { className: "ds4-sect", children: L.unitySectionHeader }), SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.unityBridgeLabel, description: L.unityBridgeDesc, checked: enabled, disabled: busy !== null, onChange: async (on) => {
+        return (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx("div", { className: "ds4-sect", children: L.unitySectionHeader }), SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.unityBridgeLabel, description: L.unityBridgeDesc, checked: enabled, disabled: busy !== null || argBusy, onChange: async (on) => {
+                                    if (busy !== null || argBusy)
+                                        return;
                                     setBusy(g.appid);
-                                    take(await setUnityBridge(g.appid, on), g.appid);
-                                    setBusy(null);
-                                } }) }, "ub-toggle"), enabled && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.unityForceTaaLabel, description: L.unityForceTaaDesc, checked: !!g.unity_force_taa, disabled: busy !== null, onChange: async (on) => {
+                                    try {
+                                        const r = take(await setUnityBridge(g.appid, on), g.appid);
+                                        if (!r.ok)
+                                            notify(PLUGIN_DISPLAY_NAME, reason(r, L.unknownError));
+                                    }
+                                    finally {
+                                        setBusy(null);
+                                    }
+                                } }) }, "ub-toggle"), enabled && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.unityForceTaaLabel, description: L.unityForceTaaDesc, checked: !!g.unity_force_taa, disabled: busy !== null || argBusy, onChange: async (on) => {
+                                    if (busy !== null || argBusy)
+                                        return;
                                     setBusy(g.appid);
-                                    take(await setUnityForceTaa(g.appid, on), g.appid);
-                                    setBusy(null);
+                                    try {
+                                        take(await setUnityForceTaa(g.appid, on), g.appid);
+                                    }
+                                    finally {
+                                        setBusy(null);
+                                    }
                                 } }) }, "ub-ftaa"))] })] }));
     };
     const gameCard = () => {
@@ -1968,7 +3022,7 @@ const Content = () => {
                 : liteMissingNative
                     ? ["warn", L.pillLiteEdition]
                     : current.installed
-                        ? (livePill(now?.status, L) ?? chipFor(current, L))
+                        ? ((!current.pending_uninstall ? livePill(now?.status, L) : null) ?? chipFor(current, L))
                         : current.hdr === "luma"
                             ? ["warn", L.pillLumaReady]
                             : isUnityCandidate
@@ -1982,7 +3036,7 @@ const Content = () => {
                     ? L.liteEditionNativeNote
                     : current.manual_optiscaler && !current.installed
                         ? L.manualOptiNote
-                        : current.installed && now?.detail
+                        : current.installed && !current.pending_uninstall && now?.detail
                             ? now.detail
                             : current.installed && current.detail
                                 ? current.detail
@@ -2010,7 +3064,14 @@ const Content = () => {
                             ? current.native_vk
                                 ? L.unsupportedNativeMeta
                                 : L.incompatibleMeta
-                            : current.upscalers.join(" · ") || L.noStandaloneDll })), !blocked && (SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: `ds4-primary${current.installed ? " quiet" : ""}`, disabled: !current.installed && !canInstall, onClick: () => toggle(current, !current.installed), children: busy === current.appid ? L.working : installBtnText })), current.manual_optiscaler && !current.installed && (SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: `ds4-primary${blocked ? "" : " next"}`, onClick: () => removeOld(current), children: busy === current.appid ? L.working : L.removeOldOptiBtn })), current.installed && now?.status === "restart" && (SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: `ds4-primary${blocked ? "" : " next"}`, onClick: () => restartNow(current), children: restarting ? L.restartingBtn : L.restartNowBtn })), failed[current.appid] && SP_JSX.jsx("div", { className: "ds4-note bad", children: failed[current.appid] }), SP_JSX.jsx("div", { className: `ds4-note${now?.status === "inactive" || (!current.installed && current.turned_off) ? " bad" : ""}`, children: noteText }), showTip && SP_JSX.jsx("div", { className: "ds4-tipbox", children: current.tip }), current.compat && SP_JSX.jsx("div", { className: `ds4-tipbox${compatIsWarn ? " bad" : ""}`, children: current.compat }), current.installed && (SP_JSX.jsxs("div", { className: "ds4-cardfoot", children: [SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "ds4-textbtn", onClick: () => {
+                            : current.upscalers.join(" · ") || L.noStandaloneDll })), !blocked && (SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: `ds4-primary${current.installed ? " quiet" : ""}`, disabled: busy !== null || argBusy || (!current.installed && !canInstall), onClick: () => toggle(current, !current.installed), children: busy === current.appid ? L.working : installBtnText })), current.manual_optiscaler && !current.installed && (SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: `ds4-primary${blocked ? "" : " next"}`, disabled: busy !== null || argBusy, onClick: () => removeOld(current), children: busy === current.appid ? L.working : L.removeOldOptiBtn })), current.installed && !current.pending_uninstall && now?.status === "restart" && (SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: `ds4-primary${blocked ? "" : " next"}`, disabled: restarting, onClick: () => restartNow(current), children: restarting ? L.restartingBtn : L.restartNowBtn })), !blocked &&
+                    !current.native_vk &&
+                    !current.pending_uninstall &&
+                    current.recommended_arg &&
+                    runningOpts?.appid === current.appid &&
+                    !hasLaunchArg(runningOpts.opts, current.recommended_arg) && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: `ds4-primary next${current.recommended_arg_required ? "" : " quiet"}`, disabled: argBusy || busy !== null, onClick: () => applyLaunchArg(current, current.recommended_arg, true), children: argBusy
+                                ? L.updatingLaunchArgBtn
+                                : L.addLaunchArgBtn(current.recommended_arg, !!current.recommended_arg_required) }), SP_JSX.jsx("div", { className: "ds4-tipbox", children: L.addLaunchArgRestartHint })] })), argNotice?.appid === current.appid && SP_JSX.jsx("div", { className: "ds4-note good", children: argNotice.text }), failed[current.appid] && SP_JSX.jsx("div", { className: "ds4-note bad", children: failed[current.appid] }), SP_JSX.jsx("div", { className: `ds4-note${now?.status === "inactive" || (!current.installed && current.turned_off) ? " bad" : ""}`, children: noteText }), showTip && SP_JSX.jsx("div", { className: "ds4-tipbox", children: current.tip }), current.compat && SP_JSX.jsx("div", { className: `ds4-tipbox${compatIsWarn ? " bad" : ""}`, children: current.compat }), current.installed && (SP_JSX.jsxs("div", { className: "ds4-cardfoot", children: [SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "ds4-textbtn", onClick: () => {
                                 setCheckId(current.appid);
                                 navigate("check");
                             }, children: L.checkSetupLink }), now?.status === "active" && SP_JSX.jsx("span", { className: "ds4-eyebrow", children: L.liveMonitorHint })] }))] }));
@@ -2041,7 +3102,7 @@ const Content = () => {
                             : extra;
             return (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { focusable: true, className: "ds4-gameoff", label: SP_JSX.jsx("span", { className: "ds4-gamerow", children: SP_JSX.jsx("span", { children: g.name }) }), description: SP_JSX.jsxs("span", { className: `ds4-gamesub${g.anticheat || g.broken || g.turned_off ? " bad" : ""}`, children: [SP_JSX.jsx("span", { className: `ds4-tag ${bTone}`, children: bLabel }), subText && SP_JSX.jsx("span", { children: subText })] }) }) }, `r${g.appid}`));
         }
-        return (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: SP_JSX.jsx("span", { className: "ds4-gamerow", children: SP_JSX.jsx("span", { children: g.name }) }), description: SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsxs("span", { className: "ds4-gamesub", children: [SP_JSX.jsx("span", { className: `ds4-state ${tone}`, children: label }), SP_JSX.jsx("span", { className: `ds4-tag ${bTone}`, children: bLabel }), extra && SP_JSX.jsx("span", { className: "ds4-extra", children: extra })] }), failure(failed[g.appid])] }), checked: true, onChange: (on) => {
+        return (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: SP_JSX.jsx("span", { className: "ds4-gamerow", children: SP_JSX.jsx("span", { children: g.name }) }), description: SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsxs("span", { className: "ds4-gamesub", children: [SP_JSX.jsx("span", { className: `ds4-state ${tone}`, children: label }), SP_JSX.jsx("span", { className: `ds4-tag ${bTone}`, children: bLabel }), extra && SP_JSX.jsx("span", { className: "ds4-extra", children: extra })] }), failure(failed[g.appid])] }), checked: true, disabled: busy !== null || argBusy, onChange: (on) => {
                     if (!on)
                         toggle(g, false);
                 } }) }, `r${g.appid}`));
@@ -2064,12 +3125,21 @@ const Content = () => {
     };
     const showUnitySection = !!current &&
         !current.native_vk &&
+        !current.pending_uninstall &&
         !current.anticheat &&
         !current.broken &&
         !!current.unity &&
-        (!current.upscalers.length || !!current.unity_bridge);
+        ((current.installed && !!current.unity_bridge) ||
+            (experimentalOn && (!current.upscalers.length || !!current.unity_bridge)));
     const tabsBar = (SP_JSX.jsx("div", { className: "ds4-tabs-wrap", children: SP_JSX.jsxs(DFL.Focusable, { "flow-children": "horizontal", className: "ds4-seg", children: [SP_JSX.jsx(DFL.DialogButton, { className: `ds4-seg-btn${tab === "overview" ? " active" : ""}`, onClick: () => setTab("overview"), children: L.tabOverview }), SP_JSX.jsxs(DFL.DialogButton, { className: `ds4-seg-btn${tab === "library" ? " active" : ""}`, onClick: () => setTab("library"), children: [SP_JSX.jsx("span", { children: L.tabLibrary }), library.length > 0 && SP_JSX.jsx("span", { className: "ds4-tab-cnt", children: library.length })] }), SP_JSX.jsx(DFL.DialogButton, { className: `ds4-seg-btn${tab === "settings" ? " active" : ""}`, onClick: () => setTab("settings"), children: L.tabSettings })] }) }));
-    return wrap(SP_JSX.jsxs(SP_JSX.Fragment, { children: [tabsBar, tab === "overview" && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsxs("div", { className: "ds4-status", children: [SP_JSX.jsx("span", { className: `ds4-dot ${state.assets_ready ? "good" : "warn"}` }), SP_JSX.jsx("span", { children: state.assets_ready ? L.ready : L.needsSetup }), activeCount > 0 && SP_JSX.jsx("span", { className: "ds4-statusn", children: L.activeCountSuffix(activeCount) }), compatTotal > 0 && SP_JSX.jsx("span", { className: "ds4-ver", children: L.compatStripCount(compatTotal) })] }), state.legacy.length > 0 && (SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { className: "ds4-card warn", children: [SP_JSX.jsx("div", { className: "ds4-cardlabel", children: L.beforeStart }), SP_JSX.jsx("div", { className: "ds4-game", children: L.cleanLegacyTitle }), SP_JSX.jsx("div", { className: "ds4-note", style: { marginBottom: 10 }, children: L.cleanLegacyDesc(state.legacy.length) }), SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "ds4-primary", onClick: cleanLegacy, children: busy === -1 ? L.cleaning : L.cleanNow })] }) }) })), !state.assets_ready && (SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { className: "ds4-card", children: [SP_JSX.jsx("div", { className: "ds4-cardlabel", children: L.firstSetup }), SP_JSX.jsx("div", { className: "ds4-game", children: dl.state === "running" ? L.downloadingTitle(MB(dl.done), MB(dl.total)) : L.downloadTitle }), SP_JSX.jsx("div", { className: "ds4-note", style: { marginBottom: 10 }, children: L.downloadDesc(MB(dl.total)) }), dl.state === "running" ? (SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "ds4-primary quiet", onClick: async () => take(await cancelDownload()), children: L.cancelDownload })) : (SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "ds4-primary", onClick: async () => take(await downloadAssets(), "download"), children: L.acceptAndDownload })), dl.state === "error" && SP_JSX.jsx("div", { className: "ds4-note bad", children: L.lastDownloadFailed(dl.error) })] }) }) })), SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: gameCard() }) }), current?.installed && !current.native_vk && quickTuningRows(current), showUnitySection && current && unityBridgeRows(current), state.assets_ready && installed.length === 0 && !running && (SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { className: "ds4-card ds4-howto", children: [SP_JSX.jsx("div", { className: "ds4-cardlabel", children: L.howToUse }), SP_JSX.jsx("div", { className: "ds4-note", children: L.step1 }), SP_JSX.jsx("div", { className: "ds4-note", children: L.step2 }), SP_JSX.jsx("div", { className: "ds4-note", children: L.step3 })] }) }) }))] })), tab === "library" && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsxs("div", { className: "ds4-status", children: [SP_JSX.jsx("span", { className: `ds4-dot ${activeCount > 0 ? "good" : ""}` }), SP_JSX.jsx("span", { children: !state.scanned || scanning
+    return wrap(SP_JSX.jsxs(SP_JSX.Fragment, { children: [tabsBar, tab === "overview" && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsxs("div", { className: "ds4-status", children: [SP_JSX.jsx("span", { className: `ds4-dot ${state.assets_ready ? "good" : "warn"}` }), SP_JSX.jsx("span", { children: state.assets_ready ? L.ready : L.needsSetup }), activeCount > 0 && SP_JSX.jsx("span", { className: "ds4-statusn", children: L.activeCountSuffix(activeCount) }), compatTotal > 0 && SP_JSX.jsx("span", { className: "ds4-ver", children: L.compatStripCount(compatTotal) })] }), state.legacy.length > 0 && (SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { className: "ds4-card warn", children: [SP_JSX.jsx("div", { className: "ds4-cardlabel", children: L.beforeStart }), SP_JSX.jsx("div", { className: "ds4-game", children: L.cleanLegacyTitle }), SP_JSX.jsx("div", { className: "ds4-note", style: { marginBottom: 10 }, children: L.cleanLegacyDesc(state.legacy.length) }), legacyNotice && (SP_JSX.jsx("div", { className: "ds4-note bad", style: { marginBottom: 10 }, children: legacyNotice })), SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "ds4-primary", disabled: busy !== null || argBusy, onClick: cleanLegacy, children: busy === -1 ? L.cleaning : L.cleanNow })] }) }) })), state.native_residual && state.native_residual.length > 0 && (SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { className: "ds4-card warn", children: [SP_JSX.jsx("div", { className: "ds4-cardlabel", children: L.beforeStart }), SP_JSX.jsx("div", { className: "ds4-game", children: L.nativeResidualTitle }), SP_JSX.jsx("div", { className: "ds4-note", style: { marginBottom: 10 }, children: L.nativeResidualDesc(state.native_residual.length, state.native_residual.map((x) => x.name).join(L.listSep)) }), SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "ds4-primary", disabled: busy !== null || argBusy, onClick: cleanNativeResidual, children: busy === -1 ? L.cleaning : L.cleanNativeResidualBtn })] }) }) })), state.pending_cleanups && state.pending_cleanups.length > 0 && (SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { className: "ds4-card warn", children: [SP_JSX.jsx("div", { className: "ds4-cardlabel", children: L.beforeStart }), SP_JSX.jsx("div", { className: "ds4-game", children: L.pendingCleanupTitle }), SP_JSX.jsx("div", { className: "ds4-note", style: { marginBottom: 10 }, children: L.pendingCleanupDesc(state.pending_cleanups.length, state.pending_cleanups.map((x) => x.name).join(L.listSep), state.pending_cleanups.some((x) => x.kind === "sync"), state.pending_cleanups.some((x) => x.kind !== "sync")) }), SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "ds4-primary", disabled: busy !== null || argBusy, onClick: cleanPendingCleanups, children: busy === -1 ? L.cleaning : L.retryPendingCleanupBtn })] }) }) })), !state.assets_ready && (SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { className: "ds4-card", children: [SP_JSX.jsx("div", { className: "ds4-cardlabel", children: L.firstSetup }), SP_JSX.jsx("div", { className: "ds4-game", children: dl.state === "running" ? L.downloadingTitle(MB(dl.done), MB(dl.total)) : L.downloadTitle }), SP_JSX.jsx("div", { className: "ds4-note", style: { marginBottom: 10 }, children: L.downloadDesc(MB(dl.total)) }), dl.state === "running" ? (SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "ds4-primary quiet", onClick: async () => take(await cancelDownload(), "download"), children: L.cancelDownload })) : (SP_JSX.jsx(DFL.DialogButton, { onGamepadFocus: keepInView, className: "ds4-primary", onClick: async () => {
+                                            const prevDl = dl;
+                                            setState({ ...state, download: { ...dl, state: "running", error: "" } });
+                                            const r = take(await downloadAssets(), "download");
+                                            if (!r.ok && !r.state) {
+                                                setState({ ...(lastState ?? state), download: prevDl });
+                                            }
+                                        }, children: L.acceptAndDownload })), failed.download && SP_JSX.jsx("div", { className: "ds4-note bad", children: failed.download }), dl.state === "error" && dl.error && dl.error !== failed.download && (SP_JSX.jsx("div", { className: "ds4-note bad", children: L.lastDownloadFailed(dl.error) }))] }) }) })), SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: gameCard() }) }), current?.installed && !current.pending_uninstall && !current.native_vk && quickTuningRows(current), showUnitySection && current && unityBridgeRows(current), state.assets_ready && installed.length === 0 && !running && (SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsxs("div", { className: "ds4-card ds4-howto", children: [SP_JSX.jsx("div", { className: "ds4-cardlabel", children: L.howToUse }), SP_JSX.jsx("div", { className: "ds4-note", children: L.step1 }), SP_JSX.jsx("div", { className: "ds4-note", children: L.step2 }), SP_JSX.jsx("div", { className: "ds4-note", children: L.step3 })] }) }) }))] })), tab === "library" && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsxs("div", { className: "ds4-status", children: [SP_JSX.jsx("span", { className: `ds4-dot ${activeCount > 0 ? "good" : ""}` }), SP_JSX.jsx("span", { children: !state.scanned || scanning
                                     ? L.scanningLibrary
                                     : library.length
                                         ? L.totalCompatibleGames(library.length)
@@ -2079,7 +3149,7 @@ const Content = () => {
                                                 setCheckId(g.appid);
                                                 navigate("check");
                                             }, label: SP_JSX.jsx("span", { className: "ds4-sublabel", children: L.checkSetupTitle }), childrenLayout: "inline", childrenContainerWidth: "min", verticalAlignment: "center", children: SP_JSX.jsx("span", { className: "ds4-chev", children: "\u203A" }) }) }, `c${g.appid}`),
-                                ]) })] })), available.length > 0 && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx("div", { className: "ds4-sect", children: L.availableSection(available.length) }), SP_JSX.jsx(DFL.PanelSection, { children: installed.length > 0 && !moreOpen ? (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { focusable: true, highlightOnFocus: true, onActivate: () => setMoreOpen(true), className: "ds4-morerow", label: L.moreGamesToggle(false, available.length), description: L.moreGamesDesc, childrenLayout: "inline", childrenContainerWidth: "min", verticalAlignment: "center", children: SP_JSX.jsx("span", { className: "ds4-chev", children: "\u203A" }) }) }, "games-more")) : (available.map((g) => gameRow(g))) })] })), state.scanned && !scanning && !library.length && (SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx("div", { className: "ds4-card dim", children: SP_JSX.jsx("div", { className: "ds4-note", style: { marginTop: 0 }, children: L.noneSetUpYet }) }) }) }))] })), tab === "settings" && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx("div", { className: "ds4-sect", children: L.settingsHeader }), SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.DropdownItem, { label: L.languageLabel, rgOptions: L.languageOptions.map(([data, label]) => ({ data, label })), selectedOption: settings.language || "auto", onChange: async (o) => take(await setSetting("language", o.data)) }) }, "set-lang"), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.sessionToastLabel, checked: settings.session_toast, onChange: async (on) => take(await setSetting("session_toast", on)) }) }, "set-toast"), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.overlayLabel, checked: settings.overlay, onChange: async (on) => take(await setSetting("overlay", on)) }) }, "set-overlay"), settings.overlay && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.DropdownItem, { label: L.overlaySizeLabel, rgOptions: L.overlaySizes.map(([data, label]) => ({ data, label })), selectedOption: overlaySizeVal, onChange: async (o) => take(await setSetting("overlay_size", o.data)) }) }, "set-size")), settings.overlay && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.DropdownItem, { label: L.overlayPosLabel, rgOptions: L.overlayCorners.map(([data, label]) => ({ data, label })), selectedOption: settings.overlay_pos, onChange: async (o) => take(await setSetting("overlay_pos", o.data)) }) }, "set-pos")), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.watermarkLabel, checked: settings.watermark, onChange: async (on) => take(await setSetting("watermark", on)) }) }, "set-watermark")] }), SP_JSX.jsx("div", { className: "ds4-sect", children: L.moreHeader }), SP_JSX.jsxs(DFL.PanelSection, { children: [linkRow(updatingComp ? L.updatingComponentsLabel : L.updateComponentsLabel, runComponentUpdate, L.updateComponentsDesc(state.optiscaler, state.optipatcher, state.unity_bridge_cached ? state.unity_bridge : undefined, compatTotal, state.compat_date), "", "more-update-comp"), compNote && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx("div", { className: `ds4-note ${compNote.ok ? "good" : "bad"}`, style: { padding: "0 14px 6px" }, children: compNote.text }) }, "comp-note")), linkRow(checkingPlugin ? L.checkingPluginUpdateLabel : L.checkPluginUpdateLabel, runCheckPluginUpdate, L.checkPluginUpdateDesc(state.variant, state.version), "", "more-check-plugin"), pluginUpdateCard(), linkRow(scanning ? L.rescanningLabel : L.rescanLabel, rescan, undefined, "", "more-rescan"), installed.length > 0 &&
+                                ]) })] })), available.length > 0 && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx("div", { className: "ds4-sect", children: L.availableSection(available.length) }), SP_JSX.jsx(DFL.PanelSection, { children: installed.length > 0 && !moreOpen ? (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.Field, { focusable: true, highlightOnFocus: true, onActivate: () => setMoreOpen(true), className: "ds4-morerow", label: L.moreGamesToggle(false, available.length), description: L.moreGamesDesc, childrenLayout: "inline", childrenContainerWidth: "min", verticalAlignment: "center", children: SP_JSX.jsx("span", { className: "ds4-chev", children: "\u203A" }) }) }, "games-more")) : (available.map((g) => gameRow(g))) })] })), state.scanned && !scanning && !library.length && (SP_JSX.jsx(DFL.PanelSection, { children: SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx("div", { className: "ds4-card dim", children: SP_JSX.jsx("div", { className: "ds4-note", style: { marginTop: 0 }, children: L.noneSetUpYet }) }) }) }))] })), tab === "settings" && (SP_JSX.jsxs(SP_JSX.Fragment, { children: [SP_JSX.jsx("div", { className: "ds4-sect", children: L.settingsHeader }), SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.DropdownItem, { label: L.languageLabel, rgOptions: L.languageOptions.map(([data, label]) => ({ data, label })), selectedOption: settings.language || "auto", onChange: async (o) => take(await setSetting("language", o.data), "settings") }) }, "set-lang"), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.sessionToastLabel, checked: settings.session_toast, onChange: async (on) => take(await setSetting("session_toast", on), "settings") }) }, "set-toast"), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.overlayLabel, checked: settings.overlay, onChange: async (on) => take(await setSetting("overlay", on), "settings") }) }, "set-overlay"), settings.overlay && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.DropdownItem, { label: L.overlaySizeLabel, rgOptions: L.overlaySizes.map(([data, label]) => ({ data, label })), selectedOption: overlaySizeVal, onChange: async (o) => take(await setSetting("overlay_size", o.data), "settings") }) }, "set-size")), settings.overlay && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.DropdownItem, { label: L.overlayPosLabel, rgOptions: L.overlayCorners.map(([data, label]) => ({ data, label })), selectedOption: settings.overlay_pos, onChange: async (o) => take(await setSetting("overlay_pos", o.data), "settings") }) }, "set-pos")), SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.watermarkLabel, checked: settings.watermark, onChange: async (on) => take(await setSetting("watermark", on), "settings") }) }, "set-watermark"), failed.settings && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx("div", { className: "ds4-note bad", style: { padding: "0 14px 6px" }, children: failed.settings }) }, "set-err"))] }), SP_JSX.jsx("div", { className: "ds4-sect", children: L.experimentalHeader }), SP_JSX.jsxs(DFL.PanelSection, { children: [SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx(DFL.ToggleField, { label: L.experimentalToggleLabel, description: L.experimentalToggleDesc, checked: experimentalOn, onChange: async (on) => take(await setSetting("experimental", on), "settings") }) }, "set-exp"), experimentalOn && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx("div", { className: "ds4-note soft", style: { padding: "0 14px 6px", marginTop: 0 }, children: L.experimentalSummaryNote }) }, "set-exp-note"))] }), SP_JSX.jsx("div", { className: "ds4-sect", children: L.moreHeader }), SP_JSX.jsxs(DFL.PanelSection, { children: [linkRow(updatingComp ? L.updatingComponentsLabel : L.updateComponentsLabel, runComponentUpdate, L.updateComponentsDesc(state.optiscaler, state.optipatcher, state.unity_bridge_cached ? state.unity_bridge : undefined, compatTotal, state.compat_date), "", "more-update-comp"), compNote && (SP_JSX.jsx(DFL.PanelSectionRow, { children: SP_JSX.jsx("div", { className: `ds4-note ${compNote.ok ? "good" : "bad"}`, style: { padding: "0 14px 6px" }, children: compNote.text }) }, "comp-note")), linkRow(checkingPlugin ? L.checkingPluginUpdateLabel : L.checkPluginUpdateLabel, runCheckPluginUpdate, L.checkPluginUpdateDesc(state.variant, state.version), "", "more-check-plugin"), pluginUpdateCard(), linkRow(scanning ? L.rescanningLabel : L.rescanLabel, rescan, undefined, "", "more-rescan"), installed.length > 0 &&
                                 linkRow(busy === -1 && bulk ? L.uninstallingAllLabel(bulk) : L.uninstallAllLabel, uninstallAll, L.uninstallAllDesc, "danger", "more-uninstall"), linkRow(L.aboutLabel, () => navigate("about"), L.aboutVersionDesc(state.version, state.variant), "", "more-about")] })] }))] }));
 };
 const DeckScaleIcon = () => (SP_JSX.jsxs("svg", { xmlns: "http://www.w3.org/2000/svg", viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: "2", strokeLinecap: "round", strokeLinejoin: "round", style: { width: "1em", height: "1em" }, children: [SP_JSX.jsx("path", { d: "M4 16V8l6-4 6 4" }), SP_JSX.jsx("path", { d: "M13 11l7-7" }), SP_JSX.jsx("path", { d: "M15 4h5v5" }), SP_JSX.jsx("path", { d: "M9 19v-7h5" }), SP_JSX.jsx("path", { d: "M14 19v-7" }), SP_JSX.jsx("path", { d: "M9 15.5h7" })] }));
@@ -2094,24 +3164,29 @@ var index = definePlugin(() => {
         watching.delete(appid);
         hinted.delete(appid);
     };
-    const check = (appid, name, n = 0) => watching.set(appid, window.setTimeout(async () => {
-        const res = await sessionCheck(appid);
-        if (!watching.has(appid) || res.done) {
-            unwatch(appid);
-            return;
-        }
-        const L = getL();
-        if (res.lite) {
-            unwatch(appid);
-            notify(L.toastActiveTitle(res.minutes || 0), res.summary || L.toastActiveFallback(name));
-            return;
-        }
-        if (res.hint && !hinted.has(appid)) {
-            hinted.add(appid);
-            notify(L.toastNotActiveTitle(name), res.hint);
-        }
-        check(appid, name, n + 1);
-    }, n < 36 ? 5000 : 30000));
+    const check = (appid, name, n = 0) => {
+        const prev = watching.get(appid);
+        if (prev !== undefined)
+            window.clearTimeout(prev);
+        watching.set(appid, window.setTimeout(async () => {
+            const res = await sessionCheck(appid);
+            if (!watching.has(appid) || res.done) {
+                unwatch(appid);
+                return;
+            }
+            const L = getL();
+            if (res.lite) {
+                unwatch(appid);
+                notify(L.toastActiveTitle(res.minutes || 0), res.summary || L.toastActiveFallback(name));
+                return;
+            }
+            if (res.hint && !hinted.has(appid)) {
+                hinted.add(appid);
+                notify(L.toastNotActiveTitle(name), res.hint);
+            }
+            check(appid, name, n + 1);
+        }, n < 36 ? 5000 : 30000));
+    };
     const games = new Map();
     const lifetime = SteamClient.GameSessions.RegisterForAppLifetimeNotifications(async (n) => {
         if (n?.bRunning) {
@@ -2131,11 +3206,15 @@ var index = definePlugin(() => {
             }
             if (!toast)
                 return;
+            unwatch(id);
             check(id, name || getL().currentGameFallback);
             return;
         }
-        const id = games.get(n.unAppID) ?? (await resolveRunning(n.unAppID)).appid ?? n.unAppID;
+        const cachedId = games.get(n.unAppID);
         games.delete(n.unAppID);
+        const id = cachedId !== undefined && cachedId !== n.unAppID
+            ? cachedId
+            : ((await resolveRunning(n.unAppID)).appid ?? cachedId ?? n.unAppID);
         unwatch(id);
         note(`game ${id} closed: reading its launch options`);
         const options = await readLaunchOptions(id).catch(() => null);
@@ -2143,16 +3222,44 @@ var index = definePlugin(() => {
         if (!res.managed)
             return;
         const L = getL();
-        if (res.turned_off && res.launch_options !== undefined) {
-            await saveLaunchOptions(id, res.launch_options);
-            notify(L.toastTurnedOffTitle, res.detail ?? L.toastTurnedOffFallback);
+        const syncSessionLaunchOpts = async () => {
+            if (res.launch_options === undefined || res.launch_options === options) {
+                return true;
+            }
+            const saved = await saveLaunchOptions(id, res.launch_options);
+            if (!saved.ok) {
+                notify(L.toastLaunchSaveFailedTitle, L.steamSaveOptsPending(saved.errorKind));
+                return false;
+            }
+            if (res.pending_confirm) {
+                const fin = await confirmLaunchOptions(id, saved.actual ?? res.launch_options);
+                if (!fin.ok) {
+                    notify(L.toastLaunchSaveFailedTitle, fin.error || L.steamSaveOptsPending("mismatch"));
+                    return false;
+                }
+            }
+            return true;
+        };
+        try {
+            if (res.turned_off) {
+                if (await syncSessionLaunchOpts()) {
+                    notify(L.toastTurnedOffTitle, res.detail ?? L.toastTurnedOffFallback);
+                }
+            }
+            else if (res.retry) {
+                if (await syncSessionLaunchOpts()) {
+                    notify(L.toastRetryTitle, res.detail ?? L.toastRetryFallback);
+                }
+            }
+            else {
+                const synced = await syncSessionLaunchOpts();
+                if (synced && res.verdict && !["lite", "unplayed"].includes(res.verdict)) {
+                    notify(L.toastSessionInactiveTitle, res.detail ?? L.toastSessionInactiveFallback);
+                }
+            }
         }
-        else if (res.retry && res.launch_options !== undefined) {
-            await saveLaunchOptions(id, res.launch_options);
-            notify(L.toastRetryTitle, res.detail ?? L.toastRetryFallback);
-        }
-        else if (res.verdict && !["lite", "unplayed"].includes(res.verdict)) {
-            notify(L.toastSessionInactiveTitle, res.detail ?? L.toastSessionInactiveFallback);
+        finally {
+            stateRefreshListeners.forEach((fn) => fn());
         }
     });
     const backendNotice = (title, body) => notify(title, body);

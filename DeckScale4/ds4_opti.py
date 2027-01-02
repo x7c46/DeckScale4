@@ -7,12 +7,16 @@ the INT8 Lite model, frame generation stays off, and OptiScaler's log tells whet
 Everything here is plain file work on the game's folder, recorded in a manifest so an uninstall puts back exactly
 what was there."""
 import collections
+import errno
 import functools
+import hashlib
 import json
 import os
 import posixpath
 import re
+import secrets
 import shutil
+import stat
 import threading
 import unicodedata
 
@@ -123,7 +127,7 @@ def non_linear_ini(mode, enabled):
 
 
 def ini_settings(watermark=False, overlay=False, overlay_size="large", overlay_pos="topleft", height=None,
-                 font_known=True, sharpness=None, non_linear=None):
+                 font_known=True, sharpness=None, non_linear=None, overlay_menu=None):
     values = list(INI_BASE) + [("FSR", "Fsr4EnableWatermark", "true" if watermark else "false")]
     values += sharpness_ini(sharpness)
     if isinstance(non_linear, (tuple, list)) and len(non_linear) == 2:
@@ -131,6 +135,7 @@ def ini_settings(watermark=False, overlay=False, overlay_size="large", overlay_p
     # OptiScaler's FPS overlay, "Simple" layout: FPS with the upscaler ("FSR3 -> FSR 4.1.2") and render -> output
     font, scale = overlay_look(overlay_size, height, font_known)
     values += [
+        ("Menu", "OverlayMenu", "auto" if overlay_menu is None else ("true" if overlay_menu else "false")),
         ("Menu", "ShowFps", "true" if overlay else "auto"),
         ("Menu", "FpsOverlayType", "1" if overlay else "auto"),
         ("Menu", "FpsOverlayShowRatio", "true" if overlay else "auto"),
@@ -170,7 +175,9 @@ ANTICHEAT_FILES = {
     "gamemon.des": "nProtect GameGuard", "x3.xem": "XIGNCODE3", "ace-base.sys": "Anti-Cheat Expert (ACE)",
     "mhyprot2.sys": "HoYoverse anti-cheat", "mhyprot3.sys": "HoYoverse anti-cheat",
     "hoyokprotect.sys": "HoYoverse anti-cheat", "pbsvc.exe": "PunkBuster", "pbcl.dll": "PunkBuster",
-    "cs2.exe": "Valve Anti-Cheat", "dota2.exe": "Valve Anti-Cheat", "cod.exe": "Ricochet anti-cheat",
+    "cs2.exe": "Valve Anti-Cheat", "dota2.exe": "Valve Anti-Cheat",
+    "tf_win64.exe": "Valve Anti-Cheat", "tf.exe": "Valve Anti-Cheat", "left4dead2.exe": "Valve Anti-Cheat",
+    "cod.exe": "Ricochet anti-cheat",
     "blackops6.exe": "Ricochet anti-cheat", "modernwarfare.exe": "Ricochet anti-cheat",
     # anti-cheat that lives outside the game folder, recognised by the game's exe (the widget's list)
     "valorant-win64-shipping.exe": "Riot Vanguard", "league of legends.exe": "Riot Vanguard",
@@ -205,6 +212,10 @@ GAME_TIPS = {
     # fault and the game closes. It happens with FSR 4 Lite, FSR 3.1 or no upscaler, with the overlay or FFX inputs
     # off and with amdxc64 not loaded; never without OptiScaler. Playing is fine.
     "crimsondesert.exe": "《红色沙漠》开启插件时修改画质会导致闪退：请先关闭 FSR 4.1 Lite 改好画质再重新开启，并在游戏内选择 AMD FSR Upscaling 4.1。",
+    # Server-side anti-cheat (softban risk online) and no native temporal upscaler in vanilla DX11 builds
+    "darksoulsremastered.exe": "《黑暗之魂：重制版》存在服务端联机反作弊，注入 DLL 联网有软封风险；搭配第三方超分 Mod 使用时请务必全程保持游戏内离线模式，并避开前置 Mod 占用的代理 DLL（如改用 winmm.dll）。",
+    "darksoulsii.exe": "《黑暗之魂 2》存在服务端联机反作弊，注入 DLL 联网有软封风险；搭配第三方超分 Mod 使用时请务必全程保持游戏内离线模式，并避开前置 Mod 占用的代理 DLL（如改用 winmm.dll）。",
+    "darksoulsiii.exe": "《黑暗之魂 3》存在服务端联机反作弊，注入 DLL 联网有软封风险；搭配第三方超分 Mod 使用时请务必全程保持游戏内离线模式，并避开前置 Mod 占用的代理 DLL（如改用 winmm.dll）。",
 }
 # Ubisoft Connect games: OptiScaler's overlay (its menu and FPS display) closes them at launch, next to Ubisoft
 # Connect's own overlay. Seen on the Steam Machine 2026-11-08 in AC Black Flag Resynced and AC Mirage: the game exits
@@ -217,6 +228,39 @@ GAME_TIPS_EN = {
     "acmirage.exe": "Assassin's Creed Mirage: select FSR or XeSS in-game.",
     "dlssiv-helper.exe": "Installed beside DLSS-IV's helper. Set upscaler to automatic, DLSS, or FSR in DLSS-IV.cfg next to GTAIV.exe.",
     "crimsondesert.exe": "Crimson Desert: changing graphics settings with OptiScaler active crashes the game; disable FSR 4.1 Lite while changing settings, then re-enable and pick AMD FSR Upscaling 4.1.",
+    "darksoulsremastered.exe": "Dark Souls: Remastered has server-side anti-cheat and DLL injection online risks a softban. Stay in offline mode when pairing with a 3rd-party upscaler mod, and use a non-conflicting proxy DLL (e.g. winmm.dll).",
+    "darksoulsii.exe": "Dark Souls II has server-side anti-cheat and DLL injection online risks a softban. Stay in offline mode when pairing with a 3rd-party upscaler mod, and use a non-conflicting proxy DLL (e.g. winmm.dll).",
+    "darksoulsiii.exe": "Dark Souls III has server-side anti-cheat and DLL injection online risks a softban. Stay in offline mode when pairing with a 3rd-party upscaler mod, and use a non-conflicting proxy DLL (e.g. winmm.dll).",
+}
+# Games known to have no native DLSS / FSR 2+ / XeSS in their vanilla build (suppresses the misleading generic
+# NO_UPSCALER_TIP "pick FSR in-game" and surfaces an accurate advisory instead).
+NO_NATIVE_UPSCALER_TIPS = {
+    "darksoulsremastered.exe": (
+        "《黑暗之魂：重制版》原版无内置 DLSS / FSR 2+ / XeSS，无法直接开启 FSR 4（建议用 SteamOS 自带 Gamescope FSR 1）。"
+        "此游戏存在服务端联机反作弊，注入 DLL 联网有软封风险；若仅在离线单机下搭配第三方超分 Mod 使用，请务必先切游戏内离线模式并避开前置 Mod 占用的代理 DLL。"
+    ),
+    "darksoulsii.exe": (
+        "《黑暗之魂 2》原版无内置 DLSS / FSR 2+ / XeSS，无法直接开启 FSR 4（建议用 SteamOS 自带 Gamescope FSR 1）。"
+        "此游戏存在服务端联机反作弊，注入 DLL 联网有软封风险；若仅在离线单机下搭配第三方超分 Mod 使用，请务必先切游戏内离线模式并避开前置 Mod 占用的代理 DLL。"
+    ),
+    "darksoulsiii.exe": (
+        "《黑暗之魂 3》原版无内置 DLSS / FSR 2+ / XeSS，无法直接开启 FSR 4（建议用 SteamOS 自带 Gamescope FSR 1）。"
+        "此游戏存在服务端联机反作弊，注入 DLL 联网有软封风险；若仅在离线单机下搭配第三方超分 Mod 使用，请务必先切游戏内离线模式并避开前置 Mod 占用的代理 DLL。"
+    ),
+}
+NO_NATIVE_UPSCALER_TIPS_EN = {
+    "darksoulsremastered.exe": (
+        "Dark Souls: Remastered has no native DLSS / FSR 2+ / XeSS, so FSR 4 cannot be enabled on the vanilla game (use SteamOS Gamescope FSR 1 instead). "
+        "Server-side anti-cheat risks a softban if DLLs are injected online; only pair with a 3rd-party upscaler mod in offline mode using a non-conflicting proxy DLL."
+    ),
+    "darksoulsii.exe": (
+        "Dark Souls II has no native DLSS / FSR 2+ / XeSS, so FSR 4 cannot be enabled on the vanilla game (use SteamOS Gamescope FSR 1 instead). "
+        "Server-side anti-cheat risks a softban if DLLs are injected online; only pair with a 3rd-party upscaler mod in offline mode using a non-conflicting proxy DLL."
+    ),
+    "darksoulsiii.exe": (
+        "Dark Souls III has no native DLSS / FSR 2+ / XeSS, so FSR 4 cannot be enabled on the vanilla game (use SteamOS Gamescope FSR 1 instead). "
+        "Server-side anti-cheat risks a softban if DLLs are injected online; only pair with a 3rd-party upscaler mod in offline mode using a non-conflicting proxy DLL."
+    ),
 }
 UBISOFT_FILES = {"upc_r2_loader64.dll", "uplay_r1_loader64.dll", "uplay_r2_loader64.dll"}
 UBISOFT_INI = [("Menu", "OverlayMenu", "false")]
@@ -532,8 +576,8 @@ def analyze(install_dir, exe_path=None):
 
 ELSEWHERE = "FSR 4.1 Lite 安装在这款游戏的另一份副本目录里（游戏可能被迁移到了其他磁盘）。请先卸载再重新安装到当前目录。"
 ELSEWHERE_EN = "FSR 4.1 Lite is installed in another copy of this game (it may have moved drives). Uninstall and reinstall into the active copy."
-LINUX_BUILD = "当前安装的是 Linux 原生版，FSR 4.1 Lite 仅支持通过 Proton 运行的 Windows 版。请在 Steam 游戏属性 → 兼容性 中强制勾选 Proton Experimental 下载 Windows 版后，再到「更多」里重新扫描游戏库。"
-LINUX_BUILD_EN = "This Steam game is installed as its native Linux build. For OptiScaler, force Proton Experimental in Steam Properties → Compatibility to download the Windows build, then Rescan library under More."
+LINUX_BUILD = "当前安装的是 Linux 原生版，FSR 4.1 Lite 仅支持通过 Proton 运行的 Windows 版。请在 Steam 游戏属性 → 兼容性 中强制勾选 Proton Experimental 下载 Windows 版后，再到「设置」里重新扫描游戏库。"
+LINUX_BUILD_EN = "This Steam game is installed as its native Linux build. For OptiScaler, force Proton Experimental in Steam Properties → Compatibility to download the Windows build, then Rescan library under Settings."
 
 
 def elsewhere_text():
@@ -576,7 +620,7 @@ def _manual_optiscaler(exe_dir):
     """OptiScaler already there from somewhere else (not our install): left alone until the player removes it
     (remove_manual). Any part of it counts (its loader DLL, its ini, its folder), except a log left on its own.
     Short-circuits on cheap filename/directory checks before reading any DLLs."""
-    if os.path.isfile(os.path.join(exe_dir, META, "manifest.json")):
+    if os.path.lexists(os.path.join(exe_dir, META)):
         return False
     try:
         by_lower = {n.lower(): n for n in os.listdir(exe_dir)}
@@ -602,14 +646,14 @@ def _scan_manual_and_hdr(exe_dir):
     """Single-pass scan for both manual_optiscaler and hdr_tool in analyze(), reading each candidate DLL at most once."""
     manifest = load_manifest(exe_dir)
     ours = ((manifest or {}).get("proxy") or "").lower()
-    has_manifest = manifest is not None
+    has_meta = os.path.lexists(os.path.join(exe_dir, META))
     try:
         by_lower = {n.lower(): n for n in os.listdir(exe_dir)}
     except OSError:
         return False, ""
 
     manual = False
-    if not has_manifest:
+    if not has_meta:
         for want in MANUAL_FILES:
             wl = want.lower()
             if wl not in _LOGS_ONLY and wl in by_lower and os.path.isfile(os.path.join(exe_dir, by_lower[wl])):
@@ -631,8 +675,8 @@ def _scan_manual_and_hdr(exe_dir):
     ))
     for wl in ordered:
         need_hdr = not hdr and wl in hdr_set and wl != ours
-        need_opti = not has_manifest and not manual and wl in opti_set
-        need_fake = not has_manifest and not manual and wl == "nvapi64.dll"
+        need_opti = not has_meta and not manual and wl in opti_set
+        need_fake = not has_meta and not manual and wl == "nvapi64.dll"
         if not (need_hdr or need_opti or need_fake):
             continue
         n = by_lower.get(wl)
@@ -655,7 +699,7 @@ def _scan_manual_and_hdr(exe_dir):
             hdr = "luma" if _has_luma_addon(by_lower) else "reshade"
         elif hit in ("opti", "fakenvapi"):
             manual = True
-        if hdr and (has_manifest or manual):
+        if hdr and (has_meta or manual):
             break
     return manual, hdr
 
@@ -697,7 +741,8 @@ def _has_mark(path, mark):
 
 def manual_files(exe_dir):
     """The files and folders of a manual OptiScaler install in exe_dir (names relative to it); [] for our own setup."""
-    if os.path.isfile(os.path.join(exe_dir, META, "manifest.json")):
+    exe_dir = os.path.normpath(exe_dir)
+    if os.path.lexists(os.path.join(exe_dir, META)):
         return []
     try:
         names = os.listdir(exe_dir)
@@ -748,27 +793,59 @@ def hdr_tool(exe_dir):
 def remove_manual(exe_dir, backup_dir):
     """A manual OptiScaler install moved out of exe_dir into backup_dir, nothing deleted (a note there says where each
     came from). Returns the moved names; raises InstallError for our own setup or when nothing is found."""
+    exe_dir = os.path.normpath(exe_dir)
     found = manual_files(exe_dir)
     if not found:
         raise InstallError(ds4_i18n.tr(
             "此游戏目录中未找到其他来源安装的 OptiScaler。",
             "No OptiScaler from another install was found in this game's folder.",
         ))
-    os.makedirs(backup_dir, exist_ok=True)
+    try:
+        os.makedirs(backup_dir, exist_ok=True)
+    except OSError as e:
+        raise InstallError(ds4_i18n.tr(
+            f"无法创建备份目录 {backup_dir}（{e.strerror or e}）。",
+            f"Couldn't create backup folder {backup_dir} ({e.strerror or e}).",
+        )) from e
+
+    def _write_moved_note(names):
+        note_path = os.path.join(backup_dir, "MOVED-FROM.txt")
+        content = (
+            "FSR 4.1 Lite moved these files out of\n" + exe_dir
+            + "\nTo put them back, move them there again.\n\n" + "\n".join(names) + "\n"
+        )
+        _write_bytes_atomic(note_path, content.encode("utf-8"))
+
     moved = []
     for name in found:
+        dst = os.path.join(backup_dir, name)
+        if os.path.lexists(dst):
+            base, ext = os.path.splitext(name)
+            n = 1
+            while os.path.lexists(dst):
+                dst = os.path.join(backup_dir, f"{base}_{n}{ext}")
+                n += 1
         try:
-            shutil.move(os.path.join(exe_dir, name), os.path.join(backup_dir, name))
+            shutil.move(os.path.join(exe_dir, name), dst)
         except OSError as e:
+            if moved:
+                try:
+                    _write_moved_note(moved)
+                except OSError:
+                    pass
             err = e.strerror or e
             raise InstallError(ds4_i18n.tr(
                 f"无法从游戏目录移出 {name}（{err}）。此前已有 {len(moved)} 个文件移至 {backup_dir}。",
                 f"Couldn't move {name} out of the game's folder ({err}). {len(moved)} other file(s) are already in {backup_dir}.",
             )) from e
-        moved.append(name)
-    with open(os.path.join(backup_dir, "MOVED-FROM.txt"), "w", encoding="utf-8") as f:
-        f.write("FSR 4.1 Lite moved these files out of\n" + exe_dir + "\nTo put them back, move them there again.\n\n"
-                + "\n".join(moved) + "\n")
+        moved.append(os.path.basename(dst))
+    try:
+        _write_moved_note(moved)
+    except OSError as e:
+        raise InstallError(ds4_i18n.tr(
+            f"已移出旧版 OptiScaler，但写入说明文件 MOVED-FROM.txt 失败（{e.strerror or e}）。",
+            f"Moved old OptiScaler files, but couldn't write MOVED-FROM.txt ({e.strerror or e}).",
+        )) from e
     return moved
 
 
@@ -1005,7 +1082,9 @@ def tips(exe_name, upscalers, game_name="", ubisoft=False, hdr="", path=None, un
         parts.append(LUMA_TIP_EN if en else LUMA_TIP)
     elif hdr == "reshade":
         parts.append(RESHADE_TIP_EN if en else RESHADE_TIP)
+    exe_low = (exe_name or "").lower()
     bridge = compat_bridge(game_name, exe_name, path) if game_name else {}
+    used_no_native_tip = False
     if not upscalers:
         if bridge:
             bt = ds4_compat.format_bridge_tip(bridge["kind"], bridge.get("info"))
@@ -1013,6 +1092,9 @@ def tips(exe_name, upscalers, game_name="", ubisoft=False, hdr="", path=None, un
                 parts.append(bt)
         elif unity:
             parts.append(UNITY_BRIDGE_TIP_EN if en else UNITY_BRIDGE_TIP)
+        elif exe_low in NO_NATIVE_UPSCALER_TIPS:
+            parts.append((NO_NATIVE_UPSCALER_TIPS_EN if en else NO_NATIVE_UPSCALER_TIPS)[exe_low])
+            used_no_native_tip = True
         else:
             parts.append(NO_UPSCALER_TIP_EN if en else NO_UPSCALER_TIP)
     elif bridge and bridge["kind"] == "unity" and unity:
@@ -1028,9 +1110,8 @@ def tips(exe_name, upscalers, game_name="", ubisoft=False, hdr="", path=None, un
             parts.append(tpl.format(pick=" or ".join(others)))
         else:
             parts.append(OPTIPATCHER_TIP_EN if en else OPTIPATCHER_TIP)
-    exe_low = (exe_name or "").lower()
     gtip = (GAME_TIPS_EN if en else GAME_TIPS).get(exe_low)
-    if gtip:
+    if gtip and not used_no_native_tip:
         parts.append(gtip)
     meta = compat_meta(game_name, exe_name, path)
     if meta:
@@ -1130,40 +1211,51 @@ def pick_proxy(exe_dir, exe_name, tried=(), remembered=None, game_name=""):
     for name in first + [n for n in order if n not in first]:
         if name in tried:
             continue
-        if not os.path.exists(os.path.join(exe_dir, name)):
+        if not os.path.lexists(os.path.join(exe_dir, name)):
             return name
     return None
 
 
 # ---- ini (OptiScaler.ini is CRLF, sections in brackets; keys we set are replaced or added in their section) ----
 
-def set_ini(path, values):
+_TMP_OPEN_FLAGS = (
+    os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    | getattr(os, "O_CLOEXEC", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+)
+
+
+def _unique_tmp_path(dst):
+    parent = os.path.dirname(dst) or "."
+    base = os.path.basename(dst)
+    return os.path.join(parent, f".{base}.{os.getpid()}.{secrets.token_hex(6)}.ds4-tmp")
+
+
+def _write_bytes_atomic(path, raw_bytes):
+    """Write raw bytes to path via an O_EXCL|O_NOFOLLOW unique temp file + fsync + os.replace; refuses symlink dst."""
+    if os.path.islink(path):
+        raise OSError(getattr(errno, "ELOOP", errno.EPERM), "symlink refused", path)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = _unique_tmp_path(path)
     try:
-        with open(path, encoding="utf-8-sig", errors="replace", newline="") as f:
-            text = f.read()
-    except FileNotFoundError:
-        text = ""
-    nl = "\r\n" if "\r\n" in text or not text else "\n"
-    lines = text.splitlines()
-    for section, key, value in values:
-        start = next((i for i, l in enumerate(lines) if l.strip().lower() == f"[{section.lower()}]"), None)
-        if start is None:
-            lines += ["", f"[{section}]", f"{key}={value}"]
-            continue
-        end = next((i for i in range(start + 1, len(lines)) if lines[i].strip().startswith("[")), len(lines))
-        for i in range(start + 1, end):
-            if re.match(rf"\s*{re.escape(key)}\s*=", lines[i], re.I):
-                lines[i] = f"{key}={value}"
-                break
-        else:
-            lines.insert(end, f"{key}={value}")
-    new = nl.join(lines) + nl
-    if new == text:
-        return  # nothing changed: no write (every game's ini is refreshed each time the plugin loads)
-    tmp = path + ".ds4-tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8", newline="") as f:
-            f.write(new)
+        fd = os.open(tmp, _TMP_OPEN_FLAGS, 0o644)
+        try:
+            f = os.fdopen(fd, "wb")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with f:
+            f.write(raw_bytes)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
         os.replace(tmp, path)
     finally:
         if os.path.lexists(tmp):
@@ -1173,6 +1265,490 @@ def set_ini(path, values):
                 pass
 
 
+def _read_ini_text(path):
+    """Read an INI file preserving UTF-16LE/BE (with or without BOM) or UTF-8 BOM metadata.
+    Returns (text, encoding, bom_bytes)."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    if raw.startswith(b"\xff\xfe"):
+        return raw[2:].decode("utf-16-le", errors="replace"), "utf-16-le", b"\xff\xfe"
+    if raw.startswith(b"\xfe\xff"):
+        return raw[2:].decode("utf-16-be", errors="replace"), "utf-16-be", b"\xfe\xff"
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw[3:].decode("utf-8", errors="replace"), "utf-8", b"\xef\xbb\xbf"
+    if len(raw) >= 4 and len(raw) % 2 == 0 and b"\x00" in raw:
+        sample = raw if len(raw) <= 1_048_576 else raw[:65536]
+        if len(sample) % 2:
+            sample = sample[:-1]
+        even_nul = sample[0::2].count(0)
+        odd_nul = sample[1::2].count(0)
+        pairs = len(sample) // 2
+        if odd_nul >= 2 and odd_nul > even_nul * 3:
+            try:
+                decoded = raw.decode("utf-16-le")
+                if "\x00" not in decoded and (odd_nul >= pairs // 4 or any(c in decoded for c in "[]=\r\n")):
+                    return decoded, "utf-16-le", b""
+            except UnicodeDecodeError:
+                pass
+        elif even_nul >= 2 and even_nul > odd_nul * 3:
+            try:
+                decoded = raw.decode("utf-16-be")
+                if "\x00" not in decoded and (even_nul >= pairs // 4 or any(c in decoded for c in "[]=\r\n")):
+                    return decoded, "utf-16-be", b""
+            except UnicodeDecodeError:
+                pass
+    return raw.decode("utf-8", errors="replace"), "utf-8", b""
+
+
+def _section_spans(lines, section):
+    """Return list of (start_idx, end_idx) for EVERY [section] block (case-insensitive) in lines."""
+    want = f"[{section.lower()}]"
+    spans = []
+    i, n = 0, len(lines)
+    while i < n:
+        if lines[i].strip().lower() == want:
+            end = next((j for j in range(i + 1, n) if lines[j].strip().startswith("[")), n)
+            spans.append((i, end))
+            i = end
+        else:
+            i += 1
+    return spans
+
+
+def set_ini(path, values):
+    try:
+        text, enc, bom = _read_ini_text(path)
+        existed = True
+    except FileNotFoundError:
+        text, enc, bom, existed = "", "utf-8", b"", False
+    nl = "\r\n" if "\r\n" in text or not text else "\n"
+    trailing_nl = text.endswith(("\n", "\r")) if existed and text else True
+    lines = text.splitlines()
+    for section, key, value in values:
+        spans = _section_spans(lines, section)
+        if not spans:
+            lines += ["", f"[{section}]", f"{key}={value}"]
+            continue
+        key_re = re.compile(rf"\s*{re.escape(key)}\s*=", re.I)
+        matched = False
+        for start, end in spans:
+            for i in range(start + 1, end):
+                if key_re.match(lines[i]):
+                    lines[i] = f"{key}={value}"
+                    matched = True
+        if not matched:
+            lines.insert(spans[-1][1], f"{key}={value}")
+    new = (nl.join(lines) + (nl if (lines and trailing_nl) else ""))
+    if existed and new == text:
+        return  # nothing changed: no write (every game's ini is refreshed each time the plugin loads)
+    _write_bytes_atomic(path, bom + new.encode(enc))
+
+
+# ---- UE4/UE5 DX11 Engine.ini shimmer fix (backed up before edit, restored losslessly) ----
+
+UE_ENGINE_SECTION = "/Script/Engine.RendererSettings"
+UE_DILATE_KEY = "r.NGX.DLSS.DilateMotionVectors"
+
+
+def find_ue_engine_inis(compat_pfx):
+    """Locate UE4/UE5 Engine.ini inside a Proton prefix via strictly bounded paths (no deep walks or symlinks)."""
+    if not compat_pfx or not os.path.isdir(compat_pfx):
+        return []
+    user_dir = os.path.join(compat_pfx, "drive_c", "users", "steamuser")
+    roots = (
+        os.path.join(user_dir, "AppData", "Local"),
+        os.path.join(user_dir, "Documents", "My Games"),
+    )
+    found = []
+    seen = set()
+    for base in roots:
+        if not os.path.isdir(base) or os.path.islink(base):
+            continue
+        try:
+            entries = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for proj in entries:
+            proj_dir = os.path.join(base, proj)
+            if not os.path.isdir(proj_dir) or os.path.islink(proj_dir):
+                continue
+            for plat in ("WindowsNoEditor", "Windows"):
+                cand = os.path.join(proj_dir, "Saved", "Config", plat, "Engine.ini")
+                if os.path.isfile(cand) and not os.path.islink(cand):
+                    rp = os.path.realpath(cand)
+                    if rp not in seen:
+                        seen.add(rp)
+                        found.append(cand)
+    return found
+
+
+def _ue_ini_id(ini_path):
+    """Stable deterministic identifier for a UE Engine.ini derived from its canonical path (never list index)."""
+    norm = os.path.realpath(ini_path)
+    return hashlib.sha256(norm.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _inspect_ini_key_all(text, section, key):
+    """Inspect ALL [section] blocks & key=... occurrences.
+    Returns (had_section, had_key, last_original_line, occurrences_list)."""
+    lines = text.splitlines()
+    spans = _section_spans(lines, section)
+    if not spans:
+        return False, False, None, []
+    key_re = re.compile(rf"\s*{re.escape(key)}\s*=", re.I)
+    occs = []
+    for sec_idx, (start, end) in enumerate(spans):
+        key_idx = 0
+        for i in range(start + 1, end):
+            if key_re.match(lines[i]):
+                occs.append({"section_idx": sec_idx, "key_idx": key_idx, "line": lines[i]})
+                key_idx += 1
+    if occs:
+        return True, True, occs[-1]["line"], occs
+    return True, False, None, []
+
+
+def _inspect_ini_key(text, section, key):
+    """Inspect whether [section] and key=... already exist in an INI file; return (had_section, had_key, original_line)."""
+    had_section, had_key, last_line, _occs = _inspect_ini_key_all(text, section, key)
+    return had_section, had_key, last_line
+
+
+def _copy_atomic(src, dst):
+    """Atomically copy a regular file to dst via unique O_EXCL|O_NOFOLLOW temp file + fsync + os.replace."""
+    if os.path.islink(dst):
+        raise OSError(getattr(errno, "ELOOP", errno.EPERM), "symlink refused", dst)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = _unique_tmp_path(dst)
+    try:
+        fd = os.open(tmp, _TMP_OPEN_FLAGS, 0o644)
+        try:
+            wf = os.fdopen(fd, "wb")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with wf, open(src, "rb") as rf:
+            shutil.copyfileobj(rf, wf, 1024 * 1024)
+            wf.flush()
+            try:
+                os.fsync(wf.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, dst)
+    finally:
+        if os.path.lexists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def write_ue_journal(backup_dir, records):
+    """Persist an atomic local journal alongside UE Engine.ini backups as a crash-recovery safety net."""
+    if not backup_dir:
+        return
+    jpath = os.path.join(backup_dir, "records.json")
+    if not records:
+        if os.path.lexists(jpath):
+            try:
+                os.remove(jpath)
+            except OSError:
+                pass
+        return
+    os.makedirs(backup_dir, exist_ok=True)
+    payload = json.dumps(records, ensure_ascii=False, indent=2).encode("utf-8")
+    _write_bytes_atomic(jpath, payload)
+
+
+def _revert_ini_key(path, section, key, had_section, had_key, original_line, original_occurrences=None):
+    """Surgically revert ONLY one key across all matching [section] blocks, preserving encoding/BOM and later user edits."""
+    text, enc, bom = _read_ini_text(path)
+    nl = "\r\n" if "\r\n" in text else "\n"
+    trailing_nl = text.endswith(("\n", "\r"))
+    lines = text.splitlines()
+    spans = _section_spans(lines, section)
+    key_re = re.compile(rf"\s*{re.escape(key)}\s*=", re.I)
+    changed = False
+    if spans:
+        if had_key and (original_occurrences or original_line is not None):
+            by_sec = {}
+            for occ in (original_occurrences or ()):
+                if isinstance(occ, dict) and isinstance(occ.get("line"), str):
+                    by_sec.setdefault(int(occ.get("section_idx", 0)), []).append(occ["line"])
+            if by_sec:
+                for sec_idx in range(len(spans) - 1, -1, -1):
+                    start, end = spans[sec_idx]
+                    want_lines = by_sec.get(sec_idx, [])
+                    match_idxs = [i for i in range(start + 1, end) if key_re.match(lines[i])]
+                    for k_i, want_l in enumerate(want_lines):
+                        if k_i < len(match_idxs):
+                            if lines[match_idxs[k_i]] != want_l:
+                                lines[match_idxs[k_i]] = want_l
+                                changed = True
+                        else:
+                            lines.insert(end, want_l)
+                            end += 1
+                            changed = True
+                    for extra_i in reversed(match_idxs[len(want_lines):]):
+                        del lines[extra_i]
+                        changed = True
+            else:
+                found_any = False
+                for start, end in spans:
+                    for i in range(start + 1, end):
+                        if key_re.match(lines[i]):
+                            found_any = True
+                            if lines[i] != original_line:
+                                lines[i] = original_line
+                                changed = True
+                if not found_any and original_line is not None:
+                    lines.insert(spans[-1][1], original_line)
+                    changed = True
+        elif not had_key:
+            for start, end in reversed(spans):
+                match_idxs = [i for i in range(start + 1, end) if key_re.match(lines[i])]
+                for i in reversed(match_idxs):
+                    del lines[i]
+                    end -= 1
+                    changed = True
+                if not had_section:
+                    body = [l for l in lines[start + 1:end] if l.strip()]
+                    if not body:
+                        del lines[start:end]
+                        if start > 0 and start == len(lines) and lines[start - 1] == "":
+                            del lines[start - 1]
+                        changed = True
+    elif had_key and original_line is not None:
+        lines += ["", f"[{section}]", original_line]
+        changed = True
+    if not changed:
+        return False
+    new = nl.join(lines) + (nl if (lines and trailing_nl) else "")
+    _write_bytes_atomic(path, bom + new.encode(enc))
+    return True
+
+
+def apply_ue_dx11_fix(ini_paths, backup_dir, existing_records=None, persist_cb=None):
+    """Transactionally apply r.NGX.DLSS.DilateMotionVectors=0 to each UE Engine.ini:
+    1) Pre-flight captures baselines (encoding-safe, across duplicate sections/keys), writes deterministic path-hash
+       safety backups atomically, and persists the complete recovery record list BEFORE modifying ANY Engine.ini.
+    2) Preserves all pre-existing un-restored records (including legacy numeric-index backups) without overwriting originals.
+    3) Cleans newly created backups & journal on Phase 1 failure, and rolls back newly patched files on Phase 2 failure."""
+    os.makedirs(backup_dir, exist_ok=True)
+    merged = collections.OrderedDict()
+    preexisting_records = []
+    preexisting_ids = set()
+    for rec in existing_records or ():
+        if isinstance(rec, dict) and rec.get("path"):
+            rid = rec.get("id") or _ue_ini_id(rec["path"])
+            copy_rec = dict(rec)
+            merged[rid] = copy_rec
+            preexisting_records.append(copy_rec)
+            preexisting_ids.add(rid)
+
+    def _persist(recs):
+        write_ue_journal(backup_dir, recs)
+        if persist_cb is not None:
+            persist_cb(list(recs))
+
+    # Phase 1: pre-flight inspect & back up every target BEFORE modifying a single Engine.ini
+    targets = []
+    seen_ids = set()
+    created_bks = []
+    try:
+        for ini_path in ini_paths:
+            if not os.path.isfile(ini_path) or os.path.islink(ini_path):
+                continue
+            fid = _ue_ini_id(ini_path)
+            if fid in seen_ids:
+                continue
+            seen_ids.add(fid)
+            prev = merged.get(fid)
+            if prev is not None:
+                bk = prev.get("backup") or os.path.join(backup_dir, f"{fid}_Engine.ini")
+                if "had_key" in prev:
+                    had_section = bool(prev["had_section"])
+                    had_key = bool(prev["had_key"])
+                    original_line = prev.get("original_line")
+                    original_occs = prev.get("original_occurrences")
+                else:
+                    if not bk or not os.path.isfile(bk) or os.path.islink(bk):
+                        raise InstallError(ds4_i18n.tr(
+                            f"旧版 {os.path.basename(ini_path)} 备份缺失，无法安全覆盖原始记录，请先处理旧备份。",
+                            f"Legacy backup for {os.path.basename(ini_path)} is missing; refusing to overwrite baseline.",
+                        ))
+                    bk_text, _enc, _bom = _read_ini_text(bk)
+                    had_section, had_key, original_line, original_occs = _inspect_ini_key_all(
+                        bk_text, UE_ENGINE_SECTION, UE_DILATE_KEY
+                    )
+                rec = {
+                    "id": fid,
+                    "path": ini_path,
+                    "realpath": os.path.realpath(ini_path),
+                    "backup": bk,
+                    "section": prev.get("section") or UE_ENGINE_SECTION,
+                    "key": prev.get("key") or UE_DILATE_KEY,
+                    "had_section": had_section,
+                    "had_key": had_key,
+                    "original_line": original_line,
+                    "applied_value": "0",
+                }
+                if original_occs:
+                    rec["original_occurrences"] = original_occs
+                merged[fid] = rec
+                targets.append((fid, rec))
+                continue
+
+            orig_text, _enc, _bom = _read_ini_text(ini_path)
+            had_section, had_key, original_line, original_occs = _inspect_ini_key_all(
+                orig_text, UE_ENGINE_SECTION, UE_DILATE_KEY
+            )
+            bk = os.path.join(backup_dir, f"{fid}_Engine.ini")
+            if not os.path.lexists(bk):
+                _copy_atomic(ini_path, bk)
+                created_bks.append(bk)
+            rec = {
+                "id": fid,
+                "path": ini_path,
+                "realpath": os.path.realpath(ini_path),
+                "backup": bk,
+                "section": UE_ENGINE_SECTION,
+                "key": UE_DILATE_KEY,
+                "had_section": had_section,
+                "had_key": had_key,
+                "original_line": original_line,
+                "applied_value": "0",
+            }
+            if original_occs:
+                rec["original_occurrences"] = original_occs
+            merged[fid] = rec
+            targets.append((fid, rec))
+
+        if not targets:
+            return list(merged.values())
+
+        # Persist ALL planned recovery records BEFORE touching any Engine.ini on disk (crash-safe!)
+        all_records = list(merged.values())
+        _persist(all_records)
+    except (OSError, InstallError):
+        for bk in created_bks:
+            if os.path.lexists(bk):
+                try:
+                    os.remove(bk)
+                except OSError:
+                    pass
+        try:
+            write_ue_journal(backup_dir, preexisting_records)
+        except OSError:
+            pass
+        raise
+
+    # Phase 2: apply patches; on any mid-way OSError, roll back newly modified files & persist exact remaining state
+    newly_patched = []
+    try:
+        for fid, rec in targets:
+            set_ini(rec["path"], [(rec["section"], rec["key"], rec["applied_value"])])
+            if fid not in preexisting_ids:
+                newly_patched.append((fid, rec))
+    except OSError as e:
+        rb = restore_ue_dx11_fix([r for _fid, r in newly_patched]) if newly_patched else {
+            "restored": [], "remaining": [], "errors": []
+        }
+        # Clean up unused safety backups created for files that were never modified in Phase 2
+        keep_ids = set(preexisting_ids) | {r.get("id") or _ue_ini_id(r["path"]) for r in rb["remaining"]}
+        for fid, rec in targets:
+            if fid not in keep_ids:
+                bk = rec.get("backup", "")
+                if bk and os.path.lexists(bk):
+                    try:
+                        os.remove(bk)
+                    except OSError:
+                        pass
+        final_records = [r for fid, r in merged.items() if fid in keep_ids]
+        try:
+            _persist(final_records)
+        except OSError:
+            pass
+        err_msg = e.strerror or str(e)
+        if rb["remaining"]:
+            rb_errs = "; ".join(rb["errors"]) or err_msg
+            raise InstallError(ds4_i18n.tr(
+                f"写入 Engine.ini 中途失败（{err_msg}），且部分文件回滚失败（{rb_errs}）；已保留未还原文件的恢复记录与备份，请检查权限后重试关闭或修复。",
+                f"Failed mid-way while updating Engine.ini ({err_msg}) and rollback was incomplete ({rb_errs}); kept recovery records and backups so you can retry safely.",
+            )) from e
+        raise InstallError(ds4_i18n.tr(
+            f"写入 Engine.ini 失败（{err_msg}），已自动回滚本次修改。",
+            f"Failed to update Engine.ini ({err_msg}); automatically rolled back this change.",
+        )) from e
+
+    return all_records
+
+
+def restore_ue_dx11_fix(records):
+    """Surgically restore ONLY the plugin-edited UE Engine.ini key (preserving later user edits).
+    Never skips missing backups or I/O failures silently; returns {'restored': [...], 'remaining': [...], 'errors': [...]}."""
+    restored = []
+    remaining = []
+    errors = []
+    for rec in records or ():
+        if not isinstance(rec, dict) or not rec.get("path"):
+            continue
+        path = rec.get("path", "")
+        bk = rec.get("backup", "")
+        section = rec.get("section") or UE_ENGINE_SECTION
+        key = rec.get("key") or UE_DILATE_KEY
+        if os.path.islink(path):
+            remaining.append(rec)
+            errors.append(f"{os.path.basename(path)}: symlink refused")
+            continue
+        if not os.path.lexists(path):
+            # Game or Proton prefix removed; nothing left modified on disk
+            if bk and os.path.lexists(bk):
+                try:
+                    os.remove(bk)
+                except OSError:
+                    pass
+            restored.append(rec)
+            continue
+        if "had_key" in rec:
+            had_section = bool(rec.get("had_section"))
+            had_key = bool(rec.get("had_key"))
+            original_line = rec.get("original_line")
+            original_occs = rec.get("original_occurrences")
+        else:
+            # Legacy record without key-level baseline: require non-symlink regular backup snapshot
+            if not bk or not os.path.isfile(bk) or os.path.islink(bk):
+                remaining.append(rec)
+                errors.append(ds4_i18n.tr(
+                    f"缺少 {os.path.basename(path)} 的原始备份，无法确认修改前配置",
+                    f"missing backup for {os.path.basename(path)}",
+                ))
+                continue
+            try:
+                bk_text, _enc, _bom = _read_ini_text(bk)
+                had_section, had_key, original_line, original_occs = _inspect_ini_key_all(bk_text, section, key)
+            except OSError as e:
+                remaining.append(rec)
+                errors.append(f"{os.path.basename(path)}: {e.strerror or e}")
+                continue
+        try:
+            _revert_ini_key(path, section, key, had_section, had_key, original_line, original_occs)
+        except OSError as e:
+            remaining.append(rec)
+            errors.append(f"{os.path.basename(path)}: {e.strerror or e}")
+            continue
+        if bk and os.path.lexists(bk):
+            try:
+                os.remove(bk)
+            except OSError:
+                pass
+        restored.append(rec)
+    return {"restored": restored, "remaining": remaining, "errors": errors}
+
+
 # ---- install / uninstall ----
 
 class InstallError(Exception):
@@ -1180,7 +1756,7 @@ class InstallError(Exception):
 
 
 def install(exe_dir, exe_name, package_dir, fsr4_files, settings, proxy=None, upscalers=None, remembered=None,
-            reframework=None, build="", ref_build="", game_name=""):
+            reframework=None, build="", ref_build="", game_name="", avoid_proxies=None):
     """Copies OptiScaler (OptiScaler.dll under the proxy name), the FSR 4 files into its subfolder and the settings,
     plus the game's input settings when its upscalers are given (game_inputs), and REFramework's dinput8.dll when its
     path is given (the widget's AddREFramework; a dinput8.dll the game already has is left alone).
@@ -1189,25 +1765,57 @@ def install(exe_dir, exe_name, package_dir, fsr4_files, settings, proxy=None, up
     ReShade already in the game (hdr_tool) is shared: renamed ReShade64.dll, OptiScaler takes its loader name and loads
     it ("reshade_from" in the manifest, put back at uninstall). Special K keeps its name and OptiScaler takes the next
     free one (pick_proxy skips names that are taken). Rolls back on failure."""
+    exe_dir = os.path.normpath(exe_dir)
+    if not exe_dir or not os.path.isdir(exe_dir) or os.path.islink(exe_dir):
+        raise InstallError(ds4_i18n.tr(
+            "游戏目录无效或为符号链接，已中止操作。",
+            "Game folder is invalid or a symlink; aborted.",
+        ))
+    meta = os.path.join(exe_dir, META)
+    # Pre-flight FIRST: recover any valid incomplete prior install/rollback BEFORE inspecting hdr_tool() or picking a
+    # proxy so ReShade renaming and proxy selection always see the clean pre-install disk state!
+    if os.path.lexists(meta):
+        prev_manifest, prev_issue = _inspect_manifest_state(exe_dir)
+        if prev_issue:
+            raise InstallError(prev_issue)
+        if prev_manifest is not None:
+            uninstall(exe_dir, prev_manifest)
     tool = hdr_tool(exe_dir)
     luma = bool(tool and tool[0] == "luma")
     reshade = bool(tool and tool[0] in ("reshade", "luma"))
     reshade_from = tool[1] if reshade and tool[1].lower() != RESHADE_DLL.lower() else None
-    if reshade_from and os.path.lexists(os.path.join(exe_dir, RESHADE_DLL)):
-        raise InstallError(ds4_i18n.tr(
-            f"此游戏目录存在两份 ReShade（{reshade_from} 与 {RESHADE_DLL}），请保留其中一份后重试。",
-            f"ReShade is in this game twice ({reshade_from} and {RESHADE_DLL}). Keep one and try again.",
-        ))
+    if reshade_from:
+        if os.path.islink(os.path.join(exe_dir, reshade_from)):
+            raise InstallError(ds4_i18n.tr(
+                f"{reshade_from} 为符号链接，无法安全重命名为 {RESHADE_DLL}，已中止安装。",
+                f"{reshade_from} is a symlink and cannot be safely renamed to {RESHADE_DLL}; aborted install.",
+            ))
+        if os.path.lexists(os.path.join(exe_dir, RESHADE_DLL)):
+            raise InstallError(ds4_i18n.tr(
+                f"此游戏目录存在两份 ReShade（{reshade_from} 与 {RESHADE_DLL}），请保留其中一份后重试。",
+                f"ReShade is in this game twice ({reshade_from} and {RESHADE_DLL}). Keep one and try again.",
+            ))
+    specialk_name = tool[1].lower() if tool and tool[0] == "specialk" else None
+    avoid_set = {p.lower() for p in (avoid_proxies or ()) if p}
+    if specialk_name:
+        avoid_set.add(specialk_name)
+    if specialk_name and proxy and proxy.lower() == specialk_name:
+        proxy = None  # Never overwrite Special K even when an explicit proxy was requested
     if not proxy and reshade_from and reshade_from.lower() in PROXY_NAMES \
+            and reshade_from.lower() not in avoid_set \
             and not LOADER_RULES.get((exe_name or "").lower()):
         proxy = reshade_from.lower()  # the name the launch options already load
-    proxy = proxy or pick_proxy(exe_dir, exe_name, remembered=remembered, game_name=game_name)
+    if remembered and remembered.lower() in avoid_set:
+        remembered = None
+    proxy = proxy or pick_proxy(
+        exe_dir, exe_name, tried=avoid_set,
+        remembered=remembered, game_name=game_name,
+    )
     if not proxy:
         raise InstallError(ds4_i18n.tr(
             "此游戏目录中所有可用的代理 DLL 文件名均已被占用。",
             "Every name OptiScaler can load under is already taken in this game's folder.",
         ))
-    meta = os.path.join(exe_dir, META)
     manifest = {"proxy": proxy, "created": [], "backups": [], "exe_name": exe_name, "opti_build": build,
                 "reshade": reshade, "luma": luma}
     if game_name:
@@ -1218,7 +1826,13 @@ def install(exe_dir, exe_name, package_dir, fsr4_files, settings, proxy=None, up
             rel = os.path.relpath(os.path.join(dirpath, f), package_dir)
             if f.lower() in SKIP_PACKAGE_FILES or f.startswith("!!"):
                 continue
-            plan.append((os.path.join(dirpath, f), proxy if rel.lower() == "optiscaler.dll" else rel))
+            if rel.lower() == "optiscaler.dll":
+                target_rel = proxy
+            elif rel.lower() == "optiscaler.ini":
+                target_rel = "OptiScaler.ini"
+            else:
+                target_rel = rel
+            plan.append((os.path.join(dirpath, f), target_rel))
     for src in fsr4_files:
         plan.append((src, os.path.join(SUBFOLDER, os.path.basename(src))))
     if reframework and not os.path.lexists(os.path.join(exe_dir, "dinput8.dll")):
@@ -1235,64 +1849,186 @@ def install(exe_dir, exe_name, package_dir, fsr4_files, settings, proxy=None, up
             os.replace(os.path.join(exe_dir, reshade_from), os.path.join(exe_dir, RESHADE_DLL))
         for src, rel in plan:
             dst = os.path.join(exe_dir, rel)
-            if os.path.lexists(dst):
-                backup = os.path.join(meta, "backup", rel)
-                os.makedirs(os.path.dirname(backup), exist_ok=True)
-                shutil.move(dst, backup)
-                manifest["backups"].append(rel)
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copyfile(src, dst)
-            manifest["created"].append(rel)
+            _backup_for_tracking(exe_dir, meta, manifest, rel)
+            rel_key = _norm_rel(rel).lower()
+            if not any(_norm_rel(r).lower() == rel_key for r in manifest["created"]):
+                manifest["created"].append(rel)
+            if os.path.basename(rel).lower() in (DX12_FSR4, VK_FSR4):
+                manifest.setdefault("fsr4_hashes", {})[rel_key] = _sha256_regular_file(src).lower()
+            # Persist manifest BEFORE modifying dst so any mid-copy failure or crash knows to restore backup
             _save(meta, manifest)
+            _copy_atomic(src, dst)
         ini = os.path.join(exe_dir, "OptiScaler.ini")
-        if "OptiScaler.ini" not in manifest["created"]:
+        if not any(_norm_rel(r).lower() == "optiscaler.ini" for r in manifest["created"]):
+            _backup_for_tracking(exe_dir, meta, manifest, "OptiScaler.ini")
             manifest["created"].append("OptiScaler.ini")
+            _save(meta, manifest)
         set_ini(ini, ini_settings(**settings, font_known=overlay_font_known(exe_dir)) + game_values(exe_dir, exe_name, game_name) + (
             game_inputs(exe_dir, exe_name, upscalers) if upscalers is not None else []) + (
             LUMA_INI if manifest.get("luma") else RESHADE_INI if manifest["reshade"] else []))
-        if manifest.get("reframework") and REFRAMEWORK_CONFIG not in manifest["reframework_preexisting"]:
+        pre_ref_low = {n.lower() for n in manifest.get("reframework_preexisting", [])}
+        if manifest.get("reframework") and REFRAMEWORK_CONFIG.lower() not in pre_ref_low:
             # REFramework opens its menu on every launch; with RememberMenuState it starts closed (Insert opens it)
             _set_lines(os.path.join(exe_dir, REFRAMEWORK_CONFIG), {"REFrameworkConfig_RememberMenuState": "true",
                                                                     "REFrameworkConfig_MenuOpen": "false"})
         _save(meta, manifest)
-    except OSError as e:
+    except (OSError, InstallError) as e:
+        rb_err = None
         try:
             uninstall(exe_dir, manifest)
-        except OSError:
-            pass
+        except (OSError, InstallError) as re_err:
+            rb_err = re_err
+        detail = str(e) if isinstance(e, InstallError) else (e.strerror or str(e))
+        if rb_err is not None:
+            raise InstallError(ds4_i18n.tr(
+                f"无法将 OptiScaler 复制到游戏目录（{detail}），且自动回滚未完全成功，已保留备份以便重试卸载。",
+                f"Couldn't copy OptiScaler into the game folder ({detail}), and rollback was incomplete; backups were preserved.",
+            )) from e
+        if isinstance(e, InstallError):
+            raise
         raise InstallError(ds4_i18n.tr(
-            f"无法将 OptiScaler 复制到游戏目录（{e.strerror or e}）。",
-            f"Couldn't copy OptiScaler into the game folder ({e.strerror or e}).",
+            f"无法将 OptiScaler 复制到游戏目录（{detail}）。",
+            f"Couldn't copy OptiScaler into the game folder ({detail}).",
         )) from e
     return manifest
 
 
-def _place(exe_dir, meta, manifest, src, rel):
-    """src copied to rel in the game folder, tracked like install's files: a file that isn't ours yet is backed up
-    first, so uninstall puts it back."""
+def _mark_backup_restored(manifest, rel, bk_sha=""):
+    """Record that rel's original backup was durably restored (with its SHA-256) so any leftover copy
+    from a failed post-commit os.remove() is distinguished from an unconsumed original backup."""
+    key = _norm_rel(rel).lower()
+    restored = list(manifest.get("restored_backups", []))
+    if not any(_norm_rel(r).lower() == key for r in restored):
+        restored.append(rel)
+    manifest["restored_backups"] = restored
+    if bk_sha:
+        hashes = dict(manifest.get("restored_backup_hashes", {}))
+        hashes[key] = bk_sha.lower()
+        manifest["restored_backup_hashes"] = hashes
+
+
+def _clear_backup_restored(manifest, rel):
+    """Remove rel from restored_backups / restored_backup_hashes once its backup copy is gone or refreshed."""
+    key = _norm_rel(rel).lower()
+    if "restored_backups" in manifest:
+        rem = [r for r in manifest["restored_backups"] if _norm_rel(r).lower() != key]
+        if rem:
+            manifest["restored_backups"] = rem
+        else:
+            manifest.pop("restored_backups", None)
+    if "restored_backup_hashes" in manifest:
+        hashes = {k: v for k, v in manifest["restored_backup_hashes"].items() if _norm_rel(k).lower() != key}
+        if hashes:
+            manifest["restored_backup_hashes"] = hashes
+        else:
+            manifest.pop("restored_backup_hashes", None)
+
+
+def _is_verified_restored_leftover(exe_dir, bk_root, disk_rel, manifest):
+    """True ONLY when disk_rel in .deckscale4/backup/ is proven to be a redundant copy from an already-completed
+    restore (either byte-identical to live target OR matching the exact SHA-256 recorded in restored_backup_hashes
+    when restoration committed)."""
+    key = _norm_rel(disk_rel).lower()
+    restored_keys = {_norm_rel(r).lower() for r in manifest.get("restored_backups", [])}
+    if key not in restored_keys:
+        return False
+    bk_p = os.path.join(bk_root, disk_rel)
+    live_p = os.path.join(exe_dir, disk_rel)
+    if not _inside_dir(bk_root, bk_p) or os.path.islink(bk_p) or not os.path.isfile(bk_p):
+        return False
+    if _inside_dir(exe_dir, live_p) and _same_regular_file(bk_p, live_p):
+        return True
+    expected_sha = (manifest.get("restored_backup_hashes") or {}).get(key, "").lower()
+    if expected_sha:
+        try:
+            return _sha256_regular_file(bk_p).lower() == expected_sha
+        except OSError:
+            return False
+    return False
+
+
+def _backup_for_tracking(exe_dir, meta, manifest, rel):
+    """Safely back up a pre-existing user file at rel before the plugin creates/modifies it.
+    - Fresh path: copies dst atomically to .deckscale4/backup/<rel>.
+    - Stale redundant backup from an earlier completed restore (verified via restored_backups + content/hash):
+      overwrites the stale backup with the user's CURRENT dst so later edits are never lost on next disable!
+    - Unrecorded backup on disk (neither active in backups nor verified restored leftover):
+      aborts with InstallError to avoid silently reusing or overwriting an unknown original backup."""
     dst = os.path.join(exe_dir, rel)
+    bk_root = os.path.join(meta, "backup")
+    backup = os.path.join(bk_root, rel)
+    if not _is_safe_rel(rel) or not _inside_dir(exe_dir, dst) or not _inside_dir(bk_root, backup):
+        raise InstallError(ds4_i18n.tr(
+            f"备份目标路径无效或越界：{rel}，已中止操作。",
+            f"Backup path is invalid or escapes game folder: {rel}; aborted.",
+        ))
+    key = _norm_rel(rel).lower()
+    in_backups = any(_norm_rel(r).lower() == key for r in manifest.get("backups", []))
+    if not os.path.lexists(dst) or in_backups:
+        return
+    if not os.path.lexists(backup):
+        _copy_atomic(dst, backup)
+    elif _is_verified_restored_leftover(exe_dir, bk_root, rel, manifest):
+        # Stale backup leftover from a previous completed disable whose os.remove() failed: refresh with current user file!
+        _copy_atomic(dst, backup)
+    else:
+        raise InstallError(ds4_i18n.tr(
+            f"检测到未登记的残留备份文件（{rel}），为防止覆盖或误用旧备份已中止操作。",
+            f"Found unrecorded leftover backup for {rel}; aborted to avoid overwriting or reusing a stale backup.",
+        ))
+    manifest["backups"].append(rel)
+    _clear_backup_restored(manifest, rel)
+
+
+def _place(exe_dir, meta, manifest, src, rel):
+    """src copied to rel in the game folder, tracked like install's files: a file that isn't ours yet is atomically
+    backed up first (refreshing any stale restored backup, never overwriting an unconsumed original backup) so
+    uninstall puts it back losslessly."""
+    dst = os.path.join(exe_dir, rel)
+    if not _is_safe_rel(rel) or not _inside_dir(exe_dir, dst):
+        raise InstallError(ds4_i18n.tr(
+            f"目标路径无效或含符号链接：{rel}，已中止操作。",
+            f"Target path is invalid or a symlink: {rel}; aborted.",
+        ))
     changed_meta = False
-    if rel not in manifest["created"]:
-        if os.path.lexists(dst):
-            backup = os.path.join(meta, "backup", rel)
-            os.makedirs(os.path.dirname(backup), exist_ok=True)
-            shutil.move(dst, backup)
-            manifest["backups"].append(rel)
+    rel_key = _norm_rel(rel).lower()
+    fresh_backup_path = None
+    snap_manifest = {
+        "created": list(manifest.get("created", [])),
+        "backups": list(manifest.get("backups", [])),
+        "restored_backups": list(manifest["restored_backups"]) if "restored_backups" in manifest else None,
+        "restored_backup_hashes": dict(manifest["restored_backup_hashes"]) if "restored_backup_hashes" in manifest else None,
+        "fsr4_hashes": dict(manifest["fsr4_hashes"]) if "fsr4_hashes" in manifest else None,
+    }
+    if not any(_norm_rel(r).lower() == rel_key for r in manifest["created"]):
+        bk_path = os.path.join(meta, "backup", rel)
+        had_bk_file = os.path.lexists(bk_path)
+        _backup_for_tracking(exe_dir, meta, manifest, rel)
+        if not had_bk_file and os.path.lexists(bk_path):
+            fresh_backup_path = bk_path
         manifest["created"].append(rel)
         changed_meta = True
+    if os.path.basename(rel).lower() in (DX12_FSR4, VK_FSR4) and os.path.isfile(src):
+        manifest.setdefault("fsr4_hashes", {})[rel_key] = _sha256_regular_file(src).lower()
+        changed_meta = True
     if changed_meta:
-        _save(meta, manifest)  # persisted before writing so a mid-update failure never orphans a backup
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    tmp = dst + ".ds4-new"
-    try:
-        shutil.copyfile(src, tmp)
-        os.replace(tmp, dst)
-    finally:
-        if os.path.lexists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+        try:
+            _save(meta, manifest)  # persisted before writing so a mid-update failure never orphans a backup
+        except OSError:
+            manifest["created"] = snap_manifest["created"]
+            manifest["backups"] = snap_manifest["backups"]
+            for k in ("restored_backups", "restored_backup_hashes", "fsr4_hashes"):
+                if snap_manifest[k] is None:
+                    manifest.pop(k, None)
+                else:
+                    manifest[k] = snap_manifest[k]
+            if fresh_backup_path and os.path.lexists(fresh_backup_path):
+                try:
+                    os.remove(fresh_backup_path)
+                except OSError:
+                    pass
+            raise
+    _copy_atomic(src, dst)
 
 
 def repair(exe_dir, package_dir, fsr4_files, settings, reframework=None, optipatcher=None, upscalers=None,
@@ -1300,8 +2036,13 @@ def repair(exe_dir, package_dir, fsr4_files, settings, reframework=None, optipat
     """What a game update or Steam's file check undid, put back: each file the setup made that's gone, and the loader
     DLL when Steam put the game's own file of that name back over it (a different size than OptiScaler's). Leaves a
     game whose folder is gone (uninstalled) alone. Returns the files put back."""
-    manifest = load_manifest(exe_dir)
-    if not manifest or not manifest.get("proxy") or not os.path.isdir(exe_dir):
+    exe_dir = os.path.normpath(exe_dir)
+    if not os.path.isdir(exe_dir) or os.path.islink(exe_dir):
+        return []
+    manifest, issue = _inspect_manifest_state(exe_dir)
+    if issue:
+        raise InstallError(issue)
+    if not manifest or not manifest.get("proxy"):
         return []
     _move_old_optipatcher(exe_dir, manifest)
     # Fast path: stat only created files + proxy size before walking package_dir (saves disk I/O when healthy).
@@ -1315,6 +2056,11 @@ def repair(exe_dir, package_dir, fsr4_files, settings, reframework=None, optipat
         if not os.path.lexists(dst):
             needs_work = True
             break
+        if os.path.islink(dst):
+            raise InstallError(ds4_i18n.tr(
+                f"修复目标为符号链接：{rel}，已中止修复。",
+                f"Repair target is a symlink: {rel}; aborted.",
+            ))
         if rel == proxy_rel and opti_size is not None and os.path.isfile(dst) and os.path.getsize(dst) != opti_size:
             needs_work = True
             break
@@ -1340,70 +2086,114 @@ def repair(exe_dir, package_dir, fsr4_files, settings, reframework=None, optipat
     put_back = []
     for rel in manifest.get("created", []):
         dst = os.path.join(exe_dir, rel)
+        if not _inside_dir(exe_dir, dst) or os.path.islink(dst):
+            raise InstallError(ds4_i18n.tr(
+                f"修复目标路径无效或为符号链接：{rel}，已中止修复。",
+                f"Repair target path is invalid or a symlink: {rel}; aborted.",
+            ))
         src = sources.get(rel)
-        if rel == "OptiScaler.ini":
-            if not os.path.isfile(dst):
+        if rel.lower() == "optiscaler.ini":
+            if not os.path.lexists(dst):
                 template = os.path.join(package_dir, "OptiScaler.ini")
-                if os.path.isfile(template):
-                    shutil.copyfile(template, dst)
-                exe_name = manifest.get("exe_name", "")
-                gname = game_name or manifest.get("game_name", "")
-                set_ini(dst, ini_settings(**settings, font_known=overlay_font_known(exe_dir)) +
-                        game_values(exe_dir, exe_name, gname) +
-                        (game_inputs(exe_dir, exe_name, upscalers) if upscalers is not None else []) +
-                        (OPTIPATCHER_INI if (manifest.get("optipatcher") or manifest.get("unity_bridge")) else []) +
-                        (LUMA_INI if manifest.get("luma") else RESHADE_INI if manifest.get("reshade") else []))
+                staged = _unique_tmp_path(dst)
+                try:
+                    if os.path.isfile(template):
+                        _copy_atomic(template, staged)
+                    exe_name = manifest.get("exe_name", "")
+                    gname = game_name or manifest.get("game_name", "")
+                    set_ini(staged, ini_settings(**settings, font_known=overlay_font_known(exe_dir)) +
+                            game_values(exe_dir, exe_name, gname) +
+                            (game_inputs(exe_dir, exe_name, upscalers) if upscalers is not None else []) +
+                            (OPTIPATCHER_INI if (manifest.get("optipatcher") or manifest.get("unity_bridge")) else []) +
+                            (LUMA_INI if manifest.get("luma") else RESHADE_INI if manifest.get("reshade") else []))
+                    os.replace(staged, dst)
+                finally:
+                    if os.path.lexists(staged):
+                        try:
+                            os.remove(staged)
+                        except OSError:
+                            pass
                 put_back.append(rel)
             continue
-        if rel == UNITY_BRIDGE_INI_REL and not os.path.isfile(dst) and manifest.get("unity_bridge"):
+        if _norm_rel(rel).lower() == _norm_rel(UNITY_BRIDGE_INI_REL).lower() and not os.path.lexists(dst) and manifest.get("unity_bridge"):
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            if src and os.path.isfile(src):
-                shutil.copyfile(src, dst)
-            set_ini(dst, [(UNITY_BRIDGE_SECTION, "ForceTaa", "true" if manifest.get("unity_force_taa") else "false")])
+            staged = _unique_tmp_path(dst)
+            try:
+                if src and os.path.isfile(src):
+                    _copy_atomic(src, staged)
+                set_ini(staged, [(UNITY_BRIDGE_SECTION, "ForceTaa", "true" if manifest.get("unity_force_taa") else "false")])
+                os.replace(staged, dst)
+            finally:
+                if os.path.lexists(staged):
+                    try:
+                        os.remove(staged)
+                    except OSError:
+                        pass
             put_back.append(rel)
             continue
         if not src or not os.path.isfile(src):
             continue
-        replaced = rel == manifest["proxy"] and os.path.isfile(dst) and os.path.getsize(dst) != os.path.getsize(src)
+        replaced = rel == manifest["proxy"] and os.path.isfile(dst) and not os.path.islink(dst) and os.path.getsize(dst) != os.path.getsize(src)
         if not os.path.lexists(dst) or replaced:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            tmp = dst + ".ds4-new"
-            shutil.copyfile(src, tmp)
-            os.replace(tmp, dst)
+            _copy_atomic(src, dst)
             put_back.append(rel)
     return put_back
 
 
 def _move_old_optipatcher(exe_dir, manifest):
-    """A 2.2.25 setup's plugins/OptiPatcher.asi (next to the exe, where OptiScaler never looks) moved into
-    OptiScaler/plugins, the manifest updated, a file of the player's that was backed up there put back, and the old
-    plugins folder removed when it's left empty. The player's other files there stay. True when something moved."""
+    """A 2.2.25 setup's plugins/OptiPatcher.asi (next to the exe, where OptiScaler never looks) moved safely into
+    OptiScaler/plugins via _place() (so any pre-existing user OptiScaler/plugins/OptiPatcher.asi is backed up first
+    instead of overwritten!), any original file backed up at the old location is atomically restored, and the old
+    plugins folder is removed only when empty. The player's other files stay untouched. True when something moved."""
     if OLD_OPTIPATCHER_REL not in manifest.get("created", []):
         return False
     old, new = os.path.join(exe_dir, OLD_OPTIPATCHER_REL), os.path.join(exe_dir, OPTIPATCHER_REL)
-    if os.path.isfile(old):
-        os.makedirs(os.path.dirname(new), exist_ok=True)
-        os.replace(old, new)
-    manifest["created"] = [r for r in manifest["created"] if r != OLD_OPTIPATCHER_REL]
-    if os.path.isfile(new) and OPTIPATCHER_REL not in manifest["created"]:
-        manifest["created"].append(OPTIPATCHER_REL)
+    if not _inside_dir(exe_dir, old) or not _inside_dir(exe_dir, new):
+        raise InstallError(ds4_i18n.tr(
+            "旧版 OptiPatcher 迁移路径无效或含符号链接，已中止迁移。",
+            "Legacy OptiPatcher migration path is invalid or a symlink; aborted migration.",
+        ))
     meta = os.path.join(exe_dir, META)
+    bk_root = os.path.join(meta, "backup")
+    if os.path.isfile(old):
+        # Reuse _place() so an existing user OptiScaler/plugins/OptiPatcher.asi is backed up before replacement!
+        _place(exe_dir, meta, manifest, old, OPTIPATCHER_REL)
     if OLD_OPTIPATCHER_REL in manifest.get("backups", []):
-        backup = os.path.join(meta, "backup", OLD_OPTIPATCHER_REL)
-        if os.path.lexists(backup) and not os.path.lexists(old):
-            shutil.move(backup, old)
-        manifest["backups"] = [r for r in manifest["backups"] if r != OLD_OPTIPATCHER_REL]
+        bk_old = os.path.join(bk_root, OLD_OPTIPATCHER_REL)
+        if not _inside_dir(bk_root, bk_old) or not os.path.isfile(bk_old) or os.path.islink(bk_old):
+            raise InstallError(ds4_i18n.tr(
+                f"旧版 OptiPatcher 迁移缺少 {OLD_OPTIPATCHER_REL} 的原始备份，已中止并保留现有文件。",
+                f"Missing original backup for {OLD_OPTIPATCHER_REL} during migration; aborted with files kept.",
+            ))
+        bk_sha = _sha256_regular_file(bk_old)
+        _copy_atomic(bk_old, old)
+        manifest["backups"] = [r for r in manifest.get("backups", []) if r != OLD_OPTIPATCHER_REL]
+        manifest["created"] = [r for r in manifest.get("created", []) if r != OLD_OPTIPATCHER_REL]
+        _mark_backup_restored(manifest, OLD_OPTIPATCHER_REL, bk_sha)
+        _save(meta, manifest)
+        try:
+            os.remove(bk_old)
+            _clear_backup_restored(manifest, OLD_OPTIPATCHER_REL)
+            _save(meta, manifest)
+        except OSError:
+            pass
+    else:
+        if os.path.isfile(old):
+            os.remove(old)
+        manifest["created"] = [r for r in manifest.get("created", []) if r != OLD_OPTIPATCHER_REL]
+        _save(meta, manifest)
     try:
         os.rmdir(os.path.dirname(old))  # only when empty: the player's own plugins stay
     except OSError:
         pass
-    _save(meta, manifest)
     return True
 
 
 def move_old_optipatcher(exe_dir):
     """_move_old_optipatcher for a set-up game folder. True when something moved."""
-    manifest = load_manifest(exe_dir)
+    manifest, issue = _inspect_manifest_state(exe_dir)
+    if issue:
+        raise InstallError(issue)
     return bool(manifest and _move_old_optipatcher(exe_dir, manifest))
 
 
@@ -1411,7 +2201,12 @@ def add_optipatcher(exe_dir, asi, tag):
     """OptiPatcher put next to a set-up game's OptiScaler (plugins/OptiPatcher.asi, LoadAsiPlugins=true), or brought to
     another release. Tracked in the manifest, so uninstall and repair handle it. False when the game isn't set up here
     or already has that release."""
-    manifest = load_manifest(exe_dir)
+    exe_dir = os.path.normpath(exe_dir)
+    if not exe_dir or not os.path.lexists(exe_dir):
+        return False
+    manifest, issue = _inspect_manifest_state(exe_dir)
+    if issue:
+        raise InstallError(issue)
     if not manifest or not manifest.get("proxy") or not tag or not os.path.isfile(asi):
         return False
     _move_old_optipatcher(exe_dir, manifest)
@@ -1427,58 +2222,108 @@ def add_optipatcher(exe_dir, asi, tag):
 
 def _track_existing_for_edit(exe_dir, meta, manifest, rel):
     """Ensure rel is tracked in manifest['created'] before modifying it in place.
-    If rel already exists on disk and wasn't created by this plugin yet, copy the untouched original to
-    .deckscale4/backup/<rel> first so remove_unity_bridge() / uninstall() can restore it losslessly."""
-    if rel in manifest["created"]:
+    If rel already exists on disk and wasn't created by this plugin yet, copy the untouched current user file to
+    .deckscale4/backup/<rel> first (refreshing any stale restored backup) so disable/uninstall restores it losslessly."""
+    rel_key = _norm_rel(rel).lower()
+    if any(_norm_rel(r).lower() == rel_key for r in manifest["created"]):
         return
-    dst = os.path.join(exe_dir, rel)
-    if os.path.lexists(dst):
-        backup = os.path.join(meta, "backup", rel)
-        os.makedirs(os.path.dirname(backup), exist_ok=True)
-        shutil.copy2(dst, backup, follow_symlinks=False)
-        if rel not in manifest["backups"]:
-            manifest["backups"].append(rel)
+    bk_path = os.path.join(meta, "backup", rel)
+    had_bk_file = os.path.lexists(bk_path)
+    snap_manifest = {
+        "created": list(manifest.get("created", [])),
+        "backups": list(manifest.get("backups", [])),
+        "restored_backups": list(manifest["restored_backups"]) if "restored_backups" in manifest else None,
+        "restored_backup_hashes": dict(manifest["restored_backup_hashes"]) if "restored_backup_hashes" in manifest else None,
+    }
+    _backup_for_tracking(exe_dir, meta, manifest, rel)
+    fresh_backup_path = bk_path if (not had_bk_file and os.path.lexists(bk_path)) else None
     manifest["created"].append(rel)
-    _save(meta, manifest)
+    try:
+        _save(meta, manifest)
+    except OSError:
+        manifest["created"] = snap_manifest["created"]
+        manifest["backups"] = snap_manifest["backups"]
+        for k in ("restored_backups", "restored_backup_hashes"):
+            if snap_manifest[k] is None:
+                manifest.pop(k, None)
+            else:
+                manifest[k] = snap_manifest[k]
+        if fresh_backup_path and os.path.lexists(fresh_backup_path):
+            try:
+                os.remove(fresh_backup_path)
+            except OSError:
+                pass
+        raise
 
 
 def add_unity_bridge(exe_dir, asi, ini_src, tag, force_taa=False):
     """Place UnityUpscalerBridge.asi (+ UnityUpscalerBridge.ini) into OptiScaler/plugins/ and enable LoadAsiPlugins.
     Tracked in manifest.json (backing up any pre-existing user .asi/.ini before touching them) so remove_unity_bridge()
-    and uninstall() restore originals cleanly. Returns True when changed."""
-    manifest = load_manifest(exe_dir)
+    and uninstall() restore originals cleanly; rolls back newly deployed files on mid-way failure. Returns True when changed."""
+    exe_dir = os.path.normpath(exe_dir)
+    if not exe_dir or not os.path.lexists(exe_dir):
+        return False
+    manifest, issue = _inspect_manifest_state(exe_dir)
+    if issue:
+        raise InstallError(issue)
     if not manifest or not manifest.get("proxy") or not tag or not os.path.isfile(asi):
         return False
     meta = os.path.join(exe_dir, META)
     asi_dst = os.path.join(exe_dir, UNITY_BRIDGE_REL)
     ini_dst = os.path.join(exe_dir, UNITY_BRIDGE_INI_REL)
+    was_enabled = bool(manifest.get("unity_bridge"))
     changed = False
-    if manifest.get("unity_bridge") != tag or not os.path.isfile(asi_dst):
-        _place(exe_dir, meta, manifest, asi, UNITY_BRIDGE_REL)
-        manifest["unity_bridge"] = tag
-        changed = True
-    if not os.path.isfile(ini_dst):
-        if ini_src and os.path.isfile(ini_src):
-            _place(exe_dir, meta, manifest, ini_src, UNITY_BRIDGE_INI_REL)
+    did_place = False
+    ini_updated = False
+    try:
+        if manifest.get("unity_bridge") != tag or not os.path.isfile(asi_dst):
+            manifest["unity_bridge"] = tag
+            _place(exe_dir, meta, manifest, asi, UNITY_BRIDGE_REL)
+            did_place = True
+            _save(meta, manifest)
+            changed = True
+        if not os.path.isfile(ini_dst):
+            if ini_src and os.path.isfile(ini_src):
+                _place(exe_dir, meta, manifest, ini_src, UNITY_BRIDGE_INI_REL)
+            else:
+                os.makedirs(os.path.dirname(ini_dst), exist_ok=True)
+                _track_existing_for_edit(exe_dir, meta, manifest, UNITY_BRIDGE_INI_REL)
+            did_place = True
+            changed = True
         else:
-            os.makedirs(os.path.dirname(ini_dst), exist_ok=True)
+            # User already has UnityUpscalerBridge.ini (not created by us): back up untouched original BEFORE editing.
             _track_existing_for_edit(exe_dir, meta, manifest, UNITY_BRIDGE_INI_REL)
-        changed = True
-    else:
-        # User already has UnityUpscalerBridge.ini (not created by us): back up untouched original BEFORE editing.
-        _track_existing_for_edit(exe_dir, meta, manifest, UNITY_BRIDGE_INI_REL)
-    set_ini(ini_dst, [(UNITY_BRIDGE_SECTION, "ForceTaa", "true" if force_taa else "false")])
-    set_ini(os.path.join(exe_dir, "OptiScaler.ini"), OPTIPATCHER_INI)
-    if manifest.get("unity_force_taa") != bool(force_taa):
-        manifest["unity_force_taa"] = bool(force_taa)
-        changed = True
-    _save(meta, manifest)
+            did_place = True
+        set_ini(ini_dst, [(UNITY_BRIDGE_SECTION, "ForceTaa", "true" if force_taa else "false")])
+        set_ini(os.path.join(exe_dir, "OptiScaler.ini"), OPTIPATCHER_INI)
+        ini_updated = True
+        if manifest.get("unity_force_taa") != bool(force_taa):
+            manifest["unity_force_taa"] = bool(force_taa)
+            changed = True
+        _save(meta, manifest)
+    except (OSError, InstallError) as e:
+        if not was_enabled and (did_place or manifest.get("unity_bridge")):
+            try:
+                remove_unity_bridge(exe_dir, touch_ini=ini_updated, allow_unmarked=True)
+            except (OSError, InstallError) as rb_err:
+                detail = str(e) if isinstance(e, InstallError) else (e.strerror or str(e))
+                rb_detail = str(rb_err) if isinstance(rb_err, InstallError) else (rb_err.strerror or str(rb_err))
+                raise InstallError(ds4_i18n.tr(
+                    f"启用 Unity 桥接失败（{detail}），且自动回滚未完全成功（{rb_detail}），已保留备份以便重试。",
+                    f"Failed to enable Unity Bridge ({detail}), and rollback was incomplete ({rb_detail}); backups were preserved for retry.",
+                )) from e
+        raise
     return changed
 
 
 def set_unity_bridge_ini(exe_dir, force_taa):
     """Update ForceTaa in OptiScaler/plugins/UnityUpscalerBridge.ini for an installed game."""
-    manifest = load_manifest(exe_dir)
+    exe_dir = os.path.normpath(exe_dir)
+    if not exe_dir or not os.path.lexists(exe_dir):
+        return False
+    manifest, issue = _inspect_manifest_state(exe_dir)
+    if issue:
+        raise InstallError(issue)
     if not manifest or not manifest.get("unity_bridge"):
         return False
     meta = os.path.join(exe_dir, META)
@@ -1491,43 +2336,539 @@ def set_unity_bridge_ini(exe_dir, force_taa):
     return True
 
 
-def remove_unity_bridge(exe_dir):
-    """Remove only plugin-tracked UnityUpscalerBridge.asi/.ini and restore any backed-up user originals."""
-    manifest = load_manifest(exe_dir)
-    if not manifest or not manifest.get("unity_bridge"):
+def _sha256_regular_file(path):
+    """Compute SHA-256 hex digest of a regular non-symlink file."""
+    if os.path.islink(path) or not os.path.isfile(path):
+        raise OSError(f"not a regular file: {path}")
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _norm_rel(rel):
+    """Canonical forward-slash relative path key for cross-platform matching."""
+    return rel.replace("\\", "/").strip("/")
+
+
+def _is_safe_rel(rel):
+    """True only for a non-empty relative path with no traversal, drive letter, leading slash, or NUL."""
+    if not isinstance(rel, str) or not rel or "\x00" in rel:
         return False
+    if rel.startswith(("/", "\\")) or ":" in rel:
+        return False
+    parts = rel.replace("\\", "/").split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return False
+    return True
+
+
+def _inside_dir(root_dir, target_path):
+    """Verify target_path resolves strictly inside root_dir without path traversal or following symlinks."""
+    if not root_dir or not target_path or "\x00" in str(target_path):
+        return False
+    root_abs = os.path.abspath(root_dir)
+    root_real = os.path.realpath(root_abs)
+    target_norm = os.path.normpath(os.path.abspath(target_path))
+    parent_real = os.path.realpath(os.path.dirname(target_norm))
+    if parent_real != root_real and not parent_real.startswith(root_real + os.sep):
+        return False
+    if os.path.islink(target_norm):
+        return False
+    try:
+        rel = os.path.relpath(target_norm, root_abs)
+    except ValueError:
+        return False
+    if rel == ".." or rel.startswith(".." + os.sep):
+        return False
+    cur = root_abs
+    for part in rel.split(os.sep):
+        if not part or part == ".":
+            continue
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return False
+    return True
+
+
+def _scan_dir_tree(root_dir, label_zh="备份目录", label_en="backup folder"):
+    """Recursively enumerate regular files under root_dir without following symlinks.
+    Returns (files_by_key, errors) where files_by_key maps normalized lowercase rel -> relative path.
+    Any unreadable directory, invalid root, symlink, or special file is reported in errors."""
+    found = {}
+    errors = []
+    if not os.path.lexists(root_dir):
+        return found, errors
+    if os.path.islink(root_dir) or not os.path.isdir(root_dir):
+        errors.append(ds4_i18n.tr(f"{label_zh}无效或为符号链接", f"{label_en} is invalid or a symlink"))
+        return found, errors
+    stack = [root_dir]
+    while stack:
+        cur = stack.pop()
+        try:
+            names = os.listdir(cur)
+        except OSError as e:
+            rel_d = os.path.relpath(cur, root_dir).replace("\\", "/")
+            errors.append(f"{rel_d} ({e.strerror or e})")
+            continue
+        for name in sorted(names):
+            full = os.path.join(cur, name)
+            rel_p = os.path.relpath(full, root_dir).replace("\\", "/")
+            try:
+                st = os.lstat(full)
+            except OSError as e:
+                errors.append(f"{rel_p} ({e.strerror or e})")
+                continue
+            mode = st.st_mode
+            if stat.S_ISLNK(mode):
+                errors.append(ds4_i18n.tr(f"{label_zh}含未验证符号链接：{rel_p}", f"unverified symlink in {label_en}: {rel_p}"))
+                continue
+            if stat.S_ISDIR(mode):
+                stack.append(full)
+            elif stat.S_ISREG(mode):
+                found[_norm_rel(rel_p).lower()] = rel_p
+            else:
+                errors.append(ds4_i18n.tr(f"{label_zh}含特殊文件：{rel_p}", f"unsupported file in {label_en}: {rel_p}"))
+    return found, errors
+
+
+def _validate_manifest_structure(m):
+    """Validate manifest.json field types & path safety. Returns error string or '' when valid."""
+    if not isinstance(m, dict):
+        return ds4_i18n.tr("记录根节点不是对象", "manifest root is not an object")
+    created = m.get("created")
+    if not isinstance(created, list) or not all(_is_safe_rel(r) for r in created):
+        return ds4_i18n.tr("created 字段缺失、类型错误或含非法路径", "created field is missing, invalid, or unsafe")
+    if "backups" in m:
+        bks = m.get("backups")
+        if not isinstance(bks, list) or not all(_is_safe_rel(r) for r in bks):
+            return ds4_i18n.tr("backups 字段类型错误或含非法路径", "backups field has invalid type or unsafe path")
+    if "extra" in m:
+        ex = m.get("extra")
+        if not isinstance(ex, list):
+            return ds4_i18n.tr("extra 字段类型错误", "extra field is not a list")
+        for item in ex:
+            if isinstance(item, str):
+                if not item or "\x00" in item:
+                    return ds4_i18n.tr("extra 包含非法路径", "extra contains an unsafe path")
+            elif isinstance(item, dict):
+                p = item.get("path")
+                sha = item.get("sha256")
+                idir = item.get("install_dir")
+                if not isinstance(p, str) or not p or "\x00" in p:
+                    return ds4_i18n.tr("extra 记录缺少有效 path", "extra entry has invalid path")
+                if sha is not None and not isinstance(sha, str):
+                    return ds4_i18n.tr("extra 记录 sha256 类型错误", "extra entry has invalid sha256")
+                if idir is not None and (not isinstance(idir, str) or "\x00" in idir):
+                    return ds4_i18n.tr("extra 记录 install_dir 类型错误", "extra entry has invalid install_dir")
+            else:
+                return ds4_i18n.tr("extra 条目类型错误", "extra entry has invalid type")
+    for list_key in ("prune_dirs", "restored_backups"):
+        if list_key in m:
+            vals = m.get(list_key)
+            if not isinstance(vals, list) or not all(_is_safe_rel(r) for r in vals):
+                return ds4_i18n.tr(f"{list_key} 字段类型错误或含非法路径", f"{list_key} field is invalid or unsafe")
+    for dict_key in ("restored_backup_hashes", "fsr4_hashes"):
+        if dict_key in m:
+            dv = m.get(dict_key)
+            if not isinstance(dv, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in dv.items()):
+                return ds4_i18n.tr(f"{dict_key} 字段类型错误", f"{dict_key} field is invalid")
+    if "proxy" in m and (not isinstance(m.get("proxy"), str) or not m.get("proxy")):
+        return ds4_i18n.tr("proxy 字段类型错误", "proxy field is invalid")
+    if "reframework_preexisting" in m:
+        pre = m.get("reframework_preexisting")
+        if not isinstance(pre, list) or not all(isinstance(x, str) for x in pre):
+            return ds4_i18n.tr("reframework_preexisting 字段类型错误", "reframework_preexisting field is invalid")
+    if m.get("reshade_from") and not _is_safe_rel(m.get("reshade_from")):
+        return ds4_i18n.tr("reshade_from 含非法路径", "reshade_from contains an unsafe path")
+    return ""
+
+
+def _inspect_manifest_state(exe_dir, provided_manifest=None):
+    """Strictly verify manifest.json structure and bidirectional consistency with .deckscale4/backup/ on disk.
+    Returns (manifest_or_None, error_message_or_empty):
+    - (None, '') means clean folder with no metadata/backups.
+    - (manifest, '') means valid, disk-consistent manifest safe for install recovery, uninstall, or bridge ops.
+    - (None, err) means unsafe/damaged/inconsistent state: caller MUST abort before modifying any file!"""
+    if not exe_dir or not os.path.isdir(exe_dir) or os.path.islink(exe_dir):
+        return None, ds4_i18n.tr("游戏目录无效或为符号链接，已中止操作。", "Game folder is invalid or a symlink; aborted.")
     meta = os.path.join(exe_dir, META)
-    created = set(manifest.get("created", []))
-    backups = set(manifest.get("backups", []))
+    if not os.path.lexists(meta):
+        if provided_manifest is None:
+            return None, ""
+        struct_err = _validate_manifest_structure(provided_manifest)
+        if struct_err:
+            return None, ds4_i18n.tr(
+                f"安装记录结构损坏（{struct_err}），已保留现有文件。",
+                f"Setup manifest is damaged ({struct_err}); kept existing files.",
+            )
+        m = dict(provided_manifest)
+        if "backups" not in m:
+            m["backups"] = []
+        if m["backups"]:
+            rel = m["backups"][0]
+            return None, ds4_i18n.tr(
+                f"缺少 {rel} 的原始备份文件，已保留当前文件与安装记录。请先恢复备份后再试。",
+                f"A backup of {rel} is missing. Installed files and the setup record were left in place. Restore the backup before trying again.",
+            )
+        return m, ""
+
+    if os.path.islink(meta) or not os.path.isdir(meta):
+        return None, ds4_i18n.tr(
+            "元数据目录 .deckscale4 无效或为符号链接，已中止操作并保留现有文件。",
+            "Metadata directory .deckscale4 is invalid or a symlink; aborted with existing files preserved.",
+        )
+
+    bk_root = os.path.join(meta, "backup")
+    disk_backups, scan_errors = _scan_dir_tree(bk_root, "备份目录", "backup folder")
+    if scan_errors:
+        detail = "; ".join(scan_errors)
+        return None, ds4_i18n.tr(
+            f"无法完整读取或校验备份目录（{detail}），已中止操作并保留全部游戏文件与原始备份。",
+            f"Could not read or verify backup folder ({detail}); aborted with all game files and original backups preserved.",
+        )
+
+    rb_root = os.path.join(meta, "ub-rollback")
+    rb_files, rb_errors = _scan_dir_tree(rb_root, "回滚目录", "rollback folder")
+    if rb_errors:
+        detail = "; ".join(rb_errors)
+        return None, ds4_i18n.tr(
+            f"无法完整读取或校验回滚目录（{detail}），已中止操作并保留全部游戏文件与原始备份。",
+            f"Could not read or verify rollback folder ({detail}); aborted with all game files and original backups preserved.",
+        )
+
+    if provided_manifest is not None:
+        m = provided_manifest
+    else:
+        mpath = os.path.join(meta, "manifest.json")
+        if not os.path.lexists(mpath):
+            if disk_backups or rb_files:
+                return None, ds4_i18n.tr(
+                    "检测到上次安装遗留的未消费备份或回滚文件且 manifest.json 缺失，为防止原始配置丢失已中止操作。请先检查 .deckscale4/backup/ 并还原原文件。",
+                    "Found unconsumed backup or rollback files while manifest.json is missing; aborted to protect original user files. Inspect .deckscale4/backup/ first.",
+                )
+            return None, ""
+        if os.path.islink(mpath) or not os.path.isfile(mpath):
+            return None, ds4_i18n.tr(
+                "安装记录 manifest.json 无效或为符号链接，已保留游戏文件与原始备份。",
+                "Setup record manifest.json is invalid or a symlink; kept game files and original backups.",
+            )
+        try:
+            with open(mpath, encoding="utf-8") as f:
+                m = json.load(f)
+        except (OSError, ValueError):
+            return None, ds4_i18n.tr(
+                "安装记录 manifest.json 损坏或无法解析，已中止操作并保留全部游戏文件与原始备份。",
+                "Setup record manifest.json is corrupt or unreadable; aborted with all game files and original backups preserved.",
+            )
+
+    struct_err = _validate_manifest_structure(m)
+    if struct_err:
+        return None, ds4_i18n.tr(
+            f"安装记录结构损坏（{struct_err}），已中止操作并保留全部游戏文件与原始备份。",
+            f"Setup record structure is invalid ({struct_err}); aborted with all game files and original backups preserved.",
+        )
+
+    if "backups" not in m:
+        if disk_backups:
+            return None, ds4_i18n.tr(
+                "安装记录缺少 backups 字段但磁盘存在未记录的原始备份，为防止原始配置丢失已中止操作并保留全部备份。",
+                "Setup record is missing the backups field while original backups exist on disk; aborted with all backups preserved.",
+            )
+        m = dict(m)
+        m["backups"] = []
+
+    recorded_keys = {}
+    for rel in m["backups"]:
+        if not _inside_dir(exe_dir, os.path.join(exe_dir, rel)) or not _inside_dir(bk_root, os.path.join(bk_root, rel)):
+            return None, ds4_i18n.tr(
+                f"备份记录路径越界或含符号链接：{rel}，已中止操作。",
+                f"Backup record path escapes game folder or traverses a symlink: {rel}; aborted.",
+            )
+        recorded_keys[_norm_rel(rel).lower()] = rel
+
+    for rel in m["created"]:
+        if not _inside_dir(exe_dir, os.path.join(exe_dir, rel)):
+            return None, ds4_i18n.tr(
+                f"安装记录路径越界或含符号链接：{rel}，已中止操作。",
+                f"Manifest created path escapes game folder or traverses a symlink: {rel}; aborted.",
+            )
+
+    for rel in m.get("prune_dirs", []):
+        if not _inside_dir(exe_dir, os.path.join(exe_dir, rel)):
+            return None, ds4_i18n.tr(
+                f"目录记录路径越界或含符号链接：{rel}，已中止操作。",
+                f"Manifest prune_dirs path escapes game folder or traverses a symlink: {rel}; aborted.",
+            )
+
+    # Every recorded backup must exist on disk
+    for key, rel in recorded_keys.items():
+        if key not in disk_backups:
+            return None, ds4_i18n.tr(
+                f"缺少 {rel} 的原始备份文件，已保留当前文件与安装记录。请先恢复备份后再试。",
+                f"A backup of {rel} is missing. Installed files and the setup record were left in place. Restore the backup before trying again.",
+            )
+
+    # Every backup file on disk must be recorded in manifest['backups'] OR proven already-restored via restored_backups
+    unrecorded = []
+    for key, disk_rel in sorted(disk_backups.items()):
+        if key in recorded_keys:
+            continue
+        if _is_verified_restored_leftover(exe_dir, bk_root, disk_rel, m):
+            continue
+        unrecorded.append(disk_rel)
+    if unrecorded:
+        names = ", ".join(unrecorded[:5])
+        return None, ds4_i18n.tr(
+            f"检测到未被安装记录登记的原始备份文件（{names}），为防止误删用户原始配置已中止操作并保留全部备份。",
+            f"Found unrecorded original backup file(s) on disk ({names}); aborted to protect user files and kept all backups.",
+        )
+
+    return m, ""
+
+
+def remove_unity_bridge(exe_dir, *, touch_ini=True, allow_unmarked=False):
+    """Transactionally remove plugin-tracked UnityUpscalerBridge.asi/.ini and restore any backed-up user originals.
+    1) Unified pre-flight check validates manifest/backup tree, target paths, backups, file types & permissions BEFORE touching disk.
+    2) Stages rollback copies and applies atomic temp-file replacements; if any operation fails mid-way, rolls back
+       completed steps (or persists exact incomplete state for safe idempotent retry if rollback also fails).
+    3) Clears unity_bridge / unity_force_taa (and LoadAsiPlugins only when touch_ini=True and OptiPatcher is absent)
+       strictly after all file restorations succeed."""
+    exe_dir = os.path.normpath(exe_dir)
+    manifest, issue = _inspect_manifest_state(exe_dir)
+    if issue:
+        raise InstallError(issue)
+    if not manifest:
+        return False
+    created_keys = {_norm_rel(r).lower() for r in manifest.get("created", [])}
+    backups_keys = {_norm_rel(r).lower() for r in manifest.get("backups", [])}
+    ub_keys = {_norm_rel(UNITY_BRIDGE_REL).lower(), _norm_rel(UNITY_BRIDGE_INI_REL).lower()}
+    if not manifest.get("unity_bridge"):
+        if not allow_unmarked or not (ub_keys & (created_keys | backups_keys)):
+            return False
+    meta = os.path.join(exe_dir, META)
+    if not os.path.isdir(exe_dir) or os.path.islink(exe_dir) or not os.path.isdir(meta) or os.path.islink(meta):
+        raise InstallError(ds4_i18n.tr(
+            "游戏目录或安装元数据目录无效，已保留现有文件与 Unity 桥接状态。",
+            "Game folder or metadata directory is invalid; kept existing files and Unity Bridge state.",
+        ))
+
+    # Phase 1: unified pre-flight validation of ALL targets before modifying a single file on disk
+    plan = []
+    preflight_errors = []
     for rel in (UNITY_BRIDGE_REL, UNITY_BRIDGE_INI_REL):
+        rel_key = _norm_rel(rel).lower()
         path = os.path.join(exe_dir, rel)
         bk = os.path.join(meta, "backup", rel)
-        if rel in backups:
-            if not os.path.lexists(bk):
-                # Never delete the live file if its original backup is unexpectedly missing
+        parent = os.path.dirname(path)
+        label = os.path.basename(rel)
+        if rel_key in backups_keys:
+            if not _inside_dir(exe_dir, path):
+                preflight_errors.append(f"{label} ({ds4_i18n.tr('路径无效', 'invalid path')})")
                 continue
-            os.makedirs(os.path.dirname(path), exist_ok=True)
+            if not os.path.lexists(bk) or not os.path.isfile(bk) or os.path.islink(bk) or not os.access(bk, os.R_OK):
+                preflight_errors.append(f"{label} ({ds4_i18n.tr('原始备份缺失或不可读', 'backup missing or unreadable')})")
+                continue
+            if os.path.isdir(path) and not os.path.islink(path):
+                preflight_errors.append(f"{label} ({ds4_i18n.tr('目标为目录', 'target is a directory')})")
+                continue
+            if os.path.isdir(parent) and not os.access(parent, os.W_OK):
+                preflight_errors.append(f"{label} ({ds4_i18n.tr('目标目录不可写', 'target folder not writable')})")
+                continue
+            plan.append(("restore", rel, path, bk))
+        elif rel_key in created_keys:
+            if os.path.lexists(path):
+                if not _inside_dir(exe_dir, path):
+                    preflight_errors.append(f"{label} ({ds4_i18n.tr('路径无效', 'invalid path')})")
+                    continue
+                if os.path.isdir(path) and not os.path.islink(path):
+                    preflight_errors.append(f"{label} ({ds4_i18n.tr('目标为目录', 'target is a directory')})")
+                    continue
+                if os.path.isdir(parent) and not os.access(parent, os.W_OK):
+                    preflight_errors.append(f"{label} ({ds4_i18n.tr('目标目录不可写', 'target folder not writable')})")
+                    continue
+                plan.append(("remove", rel, path, None))
+            else:
+                plan.append(("drop_meta", rel, path, None))
+        # Else: untracked user file -> strictly untouched
+
+    if preflight_errors:
+        detail = "; ".join(preflight_errors)
+        raise InstallError(ds4_i18n.tr(
+            f"关闭 Unity 桥接前校验未通过（{detail}），已中止操作并保留全部现有文件与开启状态。",
+            f"Unity Bridge pre-flight check failed ({detail}); aborted with all existing files and enabled state preserved.",
+        ))
+
+    # Phase 2: atomic staged execution with full rollback capability (backups remain untouched until commit!)
+    rb_root = os.path.join(meta, "ub-rollback")
+    applied = []  # list of (op, rel, path, rb_copy_or_None, existed_before)
+    consumed_backups = []
+    try:
+        for op, rel, path, bk in plan:
+            if op == "restore":
+                existed = os.path.isfile(path) and not os.path.islink(path)
+                rb_copy = None
+                if existed:
+                    rb_copy = os.path.join(rb_root, rel)
+                    _copy_atomic(path, rb_copy)
+                _copy_atomic(bk, path)
+                applied.append((op, rel, path, rb_copy, existed))
+                consumed_backups.append(bk)
+            elif op == "remove":
+                rb_copy = os.path.join(rb_root, rel)
+                _copy_atomic(path, rb_copy)
+                os.remove(path)
+                applied.append((op, rel, path, rb_copy, True))
+            elif op == "drop_meta":
+                applied.append((op, rel, path, None, False))
+    except OSError as e:
+        rb_failed = []
+        rolled_back_rels = set()
+        for op, rel, path, rb_copy, existed in reversed(applied):
+            if op == "drop_meta":
+                rolled_back_rels.add(rel)
+                continue
             try:
-                os.replace(bk, path)
-            except OSError:
-                if os.path.isfile(path) or os.path.islink(path):
+                if existed and rb_copy and os.path.isfile(rb_copy):
+                    _copy_atomic(rb_copy, path)
+                elif not existed and os.path.lexists(path):
                     os.remove(path)
-                shutil.move(bk, path)
-            manifest["backups"] = [r for r in manifest["backups"] if r != rel]
-            manifest["created"] = [r for r in manifest.get("created", []) if r != rel]
-        elif rel in created:
+                rolled_back_rels.add(rel)
+            except OSError as re_err:
+                rb_failed.append(f"{os.path.basename(rel)} ({re_err.strerror or re_err})")
+        err_str = e.strerror or str(e)
+        if not rb_failed:
+            shutil.rmtree(rb_root, ignore_errors=True)
+            raise InstallError(ds4_i18n.tr(
+                f"恢复 Unity 桥接文件失败（{err_str}），已自动回滚已完成的操作并维持 Unity 桥接开启状态。",
+                f"Failed to restore Unity Bridge files ({err_str}); automatically rolled back completed steps and kept Unity Bridge enabled.",
+            )) from e
+        # Partial rollback failure: write-ahead commit updated manifest FIRST; delete consumed backups ONLY after
+        # _save() succeeds so a consecutive save failure never leaves manifest pointing at deleted backups!
+        unrolled_done = {rel for op, rel, _p, _r, _ex in applied if op != "drop_meta" and rel not in rolled_back_rels}
+        unrolled_keys = {_norm_rel(r).lower() for r in unrolled_done}
+        new_manifest = dict(manifest)
+        new_manifest["backups"] = [r for r in manifest.get("backups", []) if _norm_rel(r).lower() not in unrolled_keys]
+        new_manifest["created"] = [r for r in manifest.get("created", []) if _norm_rel(r).lower() not in unrolled_keys]
+        for r in unrolled_done:
+            if _norm_rel(r).lower() in backups_keys:
+                bk_p = os.path.join(meta, "backup", r)
+                try:
+                    bk_sha = _sha256_regular_file(bk_p) if os.path.isfile(bk_p) else ""
+                except OSError:
+                    bk_sha = ""
+                _mark_backup_restored(new_manifest, r, bk_sha)
+        new_manifest["unity_bridge_incomplete"] = True
+        try:
+            _save(meta, new_manifest)
+        except OSError as save_err:
+            raise InstallError(ds4_i18n.tr(
+                f"恢复 Unity 桥接文件失败（{err_str}），回滚未完全成功（{'; '.join(rb_failed)}），且保存进度失败（{save_err.strerror or save_err}）；所有原始备份均已保留，释放空间或修复权限后可重试。",
+                f"Failed to restore Unity Bridge files ({err_str}), rollback was incomplete ({'; '.join(rb_failed)}), and saving progress failed ({save_err.strerror or save_err}); all original backups were preserved for retry.",
+            )) from e
+        cleared_any = False
+        for rel in unrolled_done:
+            if _norm_rel(rel).lower() in backups_keys:
+                bk_done = os.path.join(meta, "backup", rel)
+                if os.path.lexists(bk_done):
+                    try:
+                        os.remove(bk_done)
+                        _clear_backup_restored(new_manifest, rel)
+                        cleared_any = True
+                    except OSError:
+                        pass
+        if cleared_any:
             try:
-                if os.path.isfile(path) or os.path.islink(path):
-                    os.remove(path)
+                _save(meta, new_manifest)
             except OSError:
                 pass
-            manifest["created"] = [r for r in manifest.get("created", []) if r != rel]
-        # Else: untracked user file not created or backed up by this plugin -> leave strictly untouched.
-    manifest.pop("unity_bridge", None)
-    manifest.pop("unity_force_taa", None)
-    if not manifest.get("optipatcher"):
-        set_ini(os.path.join(exe_dir, "OptiScaler.ini"), [("Plugins", "LoadAsiPlugins", "auto")])
-    _save(meta, manifest)
+        raise InstallError(ds4_i18n.tr(
+            f"恢复 Unity 桥接文件失败（{err_str}），且回滚未完全成功（{'; '.join(rb_failed)}）；已持久化当前未完成状态，修复后可安全重试。",
+            f"Failed to restore Unity Bridge files ({err_str}) and rollback was incomplete ({'; '.join(rb_failed)}); persisted incomplete state for safe retry.",
+        )) from e
+
+    # Phase 3: write-ahead commit (OptiScaler.ini + manifest.json) BEFORE deleting any backups or rollback copies!
+    handled_keys = {_norm_rel(rel).lower() for _op, rel, _p, _bk in plan}
+    new_manifest = dict(manifest)
+    new_manifest["backups"] = [r for r in manifest.get("backups", []) if _norm_rel(r).lower() not in handled_keys]
+    new_manifest["created"] = [r for r in manifest.get("created", []) if _norm_rel(r).lower() not in handled_keys]
+    restored_rel_map = {}
+    for op, rel, _p, bk in plan:
+        if op == "restore":
+            try:
+                bk_sha = _sha256_regular_file(bk) if bk and os.path.isfile(bk) else ""
+            except OSError:
+                bk_sha = ""
+            _mark_backup_restored(new_manifest, rel, bk_sha)
+            if bk:
+                restored_rel_map[bk] = rel
+    new_manifest.pop("unity_bridge", None)
+    new_manifest.pop("unity_force_taa", None)
+    new_manifest.pop("unity_bridge_incomplete", None)
+    changed_ini = False
+    ini_path = os.path.join(exe_dir, "OptiScaler.ini")
+    try:
+        if touch_ini and not new_manifest.get("optipatcher"):
+            set_ini(ini_path, [("Plugins", "LoadAsiPlugins", "auto")])
+            changed_ini = True
+        _save(meta, new_manifest)
+    except OSError as e:
+        # Commit failed BEFORE deleting backups: restore OptiScaler.ini & roll back applied file changes from rb_root!
+        if changed_ini:
+            try:
+                set_ini(ini_path, OPTIPATCHER_INI)
+            except OSError:
+                pass
+        rb_failed = []
+        rolled_back_rels = set()
+        for op, rel, path, rb_copy, existed in reversed(applied):
+            if op == "drop_meta":
+                rolled_back_rels.add(rel)
+                continue
+            try:
+                if existed and rb_copy and os.path.isfile(rb_copy):
+                    _copy_atomic(rb_copy, path)
+                elif not existed and os.path.lexists(path):
+                    os.remove(path)
+                rolled_back_rels.add(rel)
+            except OSError as re_err:
+                rb_failed.append(f"{os.path.basename(rel)} ({re_err.strerror or re_err})")
+        err_str = e.strerror or str(e)
+        if not rb_failed:
+            shutil.rmtree(rb_root, ignore_errors=True)
+            raise InstallError(ds4_i18n.tr(
+                f"提交 Unity 桥接关闭记录失败（{err_str}），已保留原始备份并自动回滚文件修改，请释放空间或检查权限后重试。",
+                f"Failed to commit Unity Bridge removal ({err_str}); kept original backups and rolled back file changes so you can retry.",
+            )) from e
+        raise InstallError(ds4_i18n.tr(
+            f"提交 Unity 桥接关闭记录失败（{err_str}），且部分文件回滚失败（{'; '.join(rb_failed)}）；原始备份均已保留，修复后可重试。",
+            f"Failed to commit Unity Bridge removal ({err_str}) and rollback was incomplete ({'; '.join(rb_failed)}); original backups were preserved for retry.",
+        )) from e
+
+    # Cleanup consumed backups & rollback staging ONLY AFTER manifest.json has been durably committed.
+    # For backups that delete cleanly, drop them from restored_backups; if os.remove fails, keep their recorded
+    # SHA-256 in restored_backup_hashes so re-enabling refreshes the backup with user's latest config instead of reusing it!
+    cleared_any = False
+    for bk in consumed_backups:
+        try:
+            if os.path.lexists(bk):
+                os.remove(bk)
+            rel_done = restored_rel_map.get(bk)
+            if rel_done:
+                _clear_backup_restored(new_manifest, rel_done)
+                cleared_any = True
+        except OSError:
+            pass
+    if cleared_any:
+        try:
+            _save(meta, new_manifest)
+        except OSError:
+            pass
+    shutil.rmtree(rb_root, ignore_errors=True)
     return True
 
 
@@ -1539,8 +2880,13 @@ def sync_game_components(exe_dir, package_dir, fsr4_files, settings, optipatcher
     When ensure_optipatcher=True (e.g. compat.json newly marks the game), provisions OptiPatcher.asi as well.
     When refresh_ini=True (e.g. compat.json rules updated), re-applies game_values to OptiScaler.ini.
     Returns (changed: bool, freed_bytes: int)."""
-    manifest = load_manifest(exe_dir)
-    if not manifest or not manifest.get("proxy") or not os.path.isdir(exe_dir):
+    exe_dir = os.path.normpath(exe_dir)
+    if not os.path.isdir(exe_dir) or os.path.islink(exe_dir):
+        return False, 0
+    manifest, issue = _inspect_manifest_state(exe_dir)
+    if issue:
+        raise InstallError(issue)
+    if not manifest or not manifest.get("proxy"):
         return False, 0
     _move_old_optipatcher(exe_dir, manifest)
     meta = os.path.join(exe_dir, META)
@@ -1561,30 +2907,118 @@ def sync_game_components(exe_dir, package_dir, fsr4_files, settings, optipatcher
                 rel = os.path.relpath(os.path.join(dirpath, f), package_dir)
                 if f.lower() in SKIP_PACKAGE_FILES or f.startswith("!!"):
                     continue
-                target_rel = proxy if rel.lower() == "optiscaler.dll" else rel
-                new_rels.add(target_rel.lower())
-                if rel.lower() == "optiscaler.ini" and os.path.isfile(os.path.join(exe_dir, "OptiScaler.ini")):
+                if rel.lower() == "optiscaler.dll":
+                    target_rel = proxy
+                elif rel.lower() == "optiscaler.ini":
+                    target_rel = "OptiScaler.ini"
+                else:
+                    target_rel = rel
+                new_rels.add(_norm_rel(target_rel).lower())
+                if target_rel == "OptiScaler.ini" and os.path.isfile(os.path.join(exe_dir, "OptiScaler.ini")):
                     continue  # Preserve existing OptiScaler.ini (re-applied below)
                 new_plan.append((os.path.join(dirpath, f), target_rel))
 
         # Keep FSR 4 files, REFramework, OptiPatcher, UnityUpscalerBridge, OptiScaler.ini, and backed-up originals
-        fsr4_rels = {os.path.join(SUBFOLDER, os.path.basename(s)).lower() for s in (fsr4_files or [])}
+        fsr4_rels = {_norm_rel(os.path.join(SUBFOLDER, os.path.basename(s))).lower() for s in (fsr4_files or [])}
         keep_rels = new_rels | fsr4_rels | {
-            "optiscaler.ini", "dinput8.dll", OPTIPATCHER_REL.lower(),
-            UNITY_BRIDGE_REL.lower(), UNITY_BRIDGE_INI_REL.lower(),
+            "optiscaler.ini", "dinput8.dll", _norm_rel(OPTIPATCHER_REL).lower(),
+            _norm_rel(UNITY_BRIDGE_REL).lower(), _norm_rel(UNITY_BRIDGE_INI_REL).lower(),
         }
-        backups_low = {r.lower() for r in manifest.get("backups", [])}
+        backups_low = {_norm_rel(r).lower() for r in manifest.get("backups", [])}
 
-        for src, rel in new_plan:
-            _place(exe_dir, meta, manifest, src, rel)
+        rb_root = os.path.join(meta, "sync-rollback")
+        attempted_rb = []  # (rel, dst, rb_copy_or_None, was_new_created, had_backup_before, existed_before)
+        try:
+            for src, rel in new_plan:
+                dst = os.path.join(exe_dir, rel)
+                if not _is_safe_rel(rel) or not _inside_dir(exe_dir, dst):
+                    raise InstallError(ds4_i18n.tr(
+                        f"更新目标路径无效或含符号链接：{rel}，已中止更新。",
+                        f"Update target path is invalid or a symlink: {rel}; aborted.",
+                    ))
+                rel_key = _norm_rel(rel).lower()
+                was_created = any(_norm_rel(r).lower() == rel_key for r in manifest.get("created", []))
+                had_bk_before = any(_norm_rel(r).lower() == rel_key for r in manifest.get("backups", []))
+                existed_before = os.path.lexists(dst)
+                rb_copy = None
+                if was_created and os.path.isfile(dst) and not os.path.islink(dst):
+                    rb_copy = os.path.join(rb_root, rel)
+                    _copy_atomic(dst, rb_copy)
+                # Append BEFORE _place() so even a mid-_place() failure after backup/save is rolled back or kept tracked
+                attempted_rb.append((rel, dst, rb_copy, not was_created, had_bk_before, existed_before))
+                _place(exe_dir, meta, manifest, src, rel)
+        except (OSError, InstallError):
+            for rel, dst, rb_copy, was_new, had_bk_before, existed_before in reversed(attempted_rb):
+                rel_key = _norm_rel(rel).lower()
+                if rb_copy and os.path.isfile(rb_copy):
+                    try:
+                        _copy_atomic(rb_copy, dst)
+                    except OSError:
+                        pass
+                elif was_new:
+                    in_bks = any(_norm_rel(r).lower() == rel_key for r in manifest.get("backups", []))
+                    in_created = any(_norm_rel(r).lower() == rel_key for r in manifest.get("created", []))
+                    bk_p = os.path.join(meta, "backup", rel)
+                    if in_bks and not had_bk_before:
+                        # Write-ahead rollback: restore dst, persist updated manifest with restored_backup marker,
+                        # and ONLY remove bk_p after _save() succeeds. On double-fault ENOSPC, keep rel in
+                        # manifest['backups'] & manifest['created'] so disk and manifest stay 100% consistent!
+                        if os.path.isfile(bk_p) and not os.path.islink(bk_p):
+                            try:
+                                bk_sha = _sha256_regular_file(bk_p)
+                                if not _same_regular_file(bk_p, dst):
+                                    _copy_atomic(bk_p, dst)
+                                next_manifest = dict(manifest)
+                                next_manifest["backups"] = [r for r in manifest.get("backups", []) if _norm_rel(r).lower() != rel_key]
+                                next_manifest["created"] = [r for r in manifest.get("created", []) if _norm_rel(r).lower() != rel_key]
+                                _mark_backup_restored(next_manifest, rel, bk_sha)
+                                _save(meta, next_manifest)
+                                manifest.clear()
+                                manifest.update(next_manifest)
+                                try:
+                                    os.remove(bk_p)
+                                    _clear_backup_restored(manifest, rel)
+                                    _save(meta, manifest)
+                                except OSError:
+                                    pass
+                            except OSError:
+                                # Rollback or save failed: keep backup + manifest['backups']/['created'] intact!
+                                pass
+                    elif not in_bks and in_created and not existed_before:
+                        # ONLY remove dst if it did NOT pre-exist before _place() and was actually registered!
+                        removed_ok = False
+                        if os.path.lexists(dst):
+                            try:
+                                os.remove(dst)
+                                removed_ok = True
+                            except OSError:
+                                removed_ok = False
+                        else:
+                            removed_ok = True
+                        if removed_ok:
+                            next_created = [r for r in manifest.get("created", []) if _norm_rel(r).lower() != rel_key]
+                            if len(next_created) != len(manifest.get("created", [])):
+                                next_manifest = dict(manifest)
+                                next_manifest["created"] = next_created
+                                try:
+                                    _save(meta, next_manifest)
+                                    manifest.clear()
+                                    manifest.update(next_manifest)
+                                except OSError:
+                                    pass
+            shutil.rmtree(rb_root, ignore_errors=True)
+            raise
+        shutil.rmtree(rb_root, ignore_errors=True)
 
         # Clean up orphaned files from older OptiScaler versions that no longer exist in the new build
         removed_rels = []
         for rel in list(manifest.get("created", [])):
-            rl = rel.lower()
+            rl = _norm_rel(rel).lower()
             if rl in keep_rels or rl in backups_low:
                 continue
             path = os.path.join(exe_dir, rel)
+            if not _inside_dir(exe_dir, path):
+                continue
             try:
                 if os.path.isfile(path) or os.path.islink(path):
                     freed += os.lstat(path).st_size
@@ -1658,33 +3092,234 @@ def _set_lines(path, values):
             lines.append(f"{key}={value}")
         else:
             lines[i] = f"{key}={value}"
-    tmp = path + ".ds4-tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write("\n".join(lines) + "\n")
-        os.replace(tmp, path)
-    finally:
-        if os.path.lexists(tmp):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+    _write_bytes_atomic(path, ("\n".join(lines) + "\n").encode("utf-8"))
 
 
 def _save(meta, manifest):
-    tmp = os.path.join(meta, "manifest.json.tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(manifest, f)
-    os.replace(tmp, os.path.join(meta, "manifest.json"))
+    os.makedirs(meta, exist_ok=True)
+    _write_bytes_atomic(os.path.join(meta, "manifest.json"), json.dumps(manifest).encode("utf-8"))
 
 
 def load_manifest(exe_dir):
+    """Load and structurally validate .deckscale4/manifest.json (refuses corrupt structure or missing 'backups'
+    when disk actually holds backup files or an unreadable backup directory)."""
     try:
-        with open(os.path.join(exe_dir, META, "manifest.json"), encoding="utf-8") as f:
+        meta = os.path.join(exe_dir, META)
+        mpath = os.path.join(meta, "manifest.json")
+        if os.path.islink(meta) or os.path.islink(mpath):
+            return None
+        with open(mpath, encoding="utf-8") as f:
             m = json.load(f)
-        return m if isinstance(m, dict) and isinstance(m.get("created"), list) else None
+        if _validate_manifest_structure(m):
+            return None
+        if "backups" not in m:
+            disk_bks, scan_errs = _scan_dir_tree(os.path.join(meta, "backup"))
+            if scan_errs or disk_bks:
+                return None
+            m = dict(m)
+            m["backups"] = []
+        return m
     except (OSError, ValueError):
         return None
+
+
+def _trusted_extra_hashes(exe_dir, manifest, extra_trusted=None):
+    """Build {lowercase_basename: set_of_sha256} for verifying ownership of legacy string-only extra entries.
+    ONLY trusts authoritative sources (official pinned ds4_assets.FSR4_FILES digests, install-time recorded
+    manifest['fsr4_hashes'], or explicit caller-supplied trusted_hashes)—NEVER reads live mutable files from
+    the game directory so user-upgraded DLL pairs are never misclassified as plugin-deployed files."""
+    trusted = {}
+    try:
+        import ds4_assets
+        for name, spec in ds4_assets.FSR4_FILES.items():
+            sha = (spec or {}).get("sha256", "")
+            if sha:
+                trusted.setdefault(name.lower(), set()).add(sha.lower())
+    except Exception:
+        pass
+    for rel, sha in ((manifest or {}).get("fsr4_hashes") or {}).items():
+        if isinstance(rel, str) and isinstance(sha, str) and sha:
+            base = os.path.basename(rel).lower()
+            if base in (DX12_FSR4, VK_FSR4):
+                trusted.setdefault(base, set()).add(sha.lower())
+    if extra_trusted:
+        for name, vals in extra_trusted.items():
+            s = trusted.setdefault(name.lower(), set())
+            if isinstance(vals, str):
+                s.add(vals.lower())
+            else:
+                for v in vals:
+                    if isinstance(v, str) and v:
+                        s.add(v.lower())
+    return trusted
+
+
+def _extra_path_allowed(exe_dir, path, install_dir=None):
+    """Validate that an extra AMD DLL path is a safe, non-symlink path within the game folder tree."""
+    if not isinstance(path, str) or not path or "\x00" in path:
+        return False
+    parts = path.replace("\\", "/").split("/")
+    if ".." in parts:
+        return False
+    norm_p = os.path.normpath(os.path.abspath(path))
+    if os.path.islink(norm_p):
+        return False
+    base = os.path.basename(norm_p).lower()
+    if base not in (DX12_FSR4, VK_FSR4):
+        return False
+    parent = os.path.dirname(norm_p)
+    if os.path.basename(parent).lower() != SUBFOLDER.lower():
+        return False
+    if install_dir:
+        return _inside_dir(install_dir, norm_p) or _inside_dir(os.path.realpath(install_dir), norm_p)
+    # Without explicit install_dir (historical string entry or standalone call): ensure NO symlink exists anywhere
+    # between the shared ancestor and norm_p, and require target_dir to be exe_dir, inside exe_dir, or an ancestor
+    # of exe_dir within 3 levels (never an arbitrary sibling game directory under /tmp or steamapps/common!).
+    target_dir = os.path.dirname(parent)
+    try:
+        exe_real = os.path.realpath(exe_dir)
+        target_real = os.path.realpath(target_dir)
+        parent_real = os.path.realpath(parent)
+        norm_real = os.path.realpath(norm_p)
+        common = os.path.commonpath([exe_real, parent_real])
+    except ValueError:
+        return False
+    if common in (os.sep, os.path.splitdrive(common)[0] + os.sep, os.path.realpath(os.path.expanduser("~"))):
+        return False
+    # Reject symlinks at target_dir, parent (OptiScaler), norm_p, or any component strictly below common
+    # (while still allowing legitimate SteamOS ancestor symlinks above common, e.g. ~/.steam/steam -> ~/.local/share/Steam).
+    for check_p in (target_dir, parent, norm_p):
+        if os.path.islink(check_p):
+            return False
+    cur = target_dir
+    for _ in range(32):
+        if os.path.realpath(cur) == common:
+            break
+        if os.path.islink(cur):
+            return False
+        nxt = os.path.dirname(cur)
+        if nxt == cur:
+            return False
+        cur = nxt
+    else:
+        return False
+    if not (norm_real.startswith(common + os.sep) and parent_real == os.path.dirname(norm_real)
+            and target_real == os.path.dirname(parent_real)):
+        return False
+    if target_real == exe_real or target_real.startswith(exe_real + os.sep):
+        return True
+    if exe_real.startswith(target_real + os.sep):
+        rel_up = os.path.relpath(exe_real, target_real)
+        if len(rel_up.split(os.sep)) <= 3:
+            return True
+    return False
+
+
+def _cleanup_extra_files(exe_dir, meta, manifest, install_dir=None, trusted_hashes=None):
+    """Safely clean manifest['extra'] AMD DLL copies one by one with ownership verification, path containment,
+    write-ahead progress persistence, and non-empty directory preservation. Raises InstallError on any failure
+    or user-replacement conflict without deleting remaining records."""
+    items = list(manifest.get("extra", []))
+    if not items:
+        return
+    trusted = None
+    remaining = []
+    errors = []
+    for idx, item in enumerate(items):
+        if isinstance(item, dict):
+            path = item.get("path", "")
+            expected_sha = (item.get("sha256") or "").lower()
+            bound_dir = item.get("install_dir") or install_dir
+        else:
+            path = item
+            expected_sha = ""
+            bound_dir = install_dir
+        label = os.path.basename(path) or str(path)
+
+        if not _extra_path_allowed(exe_dir, path, bound_dir):
+            remaining.append(item)
+            errors.append(ds4_i18n.tr(
+                f"{label}（路径越界或含未验证符号链接，已保留）",
+                f"{label} (path outside game folder or symlink, preserved)",
+            ))
+            continue
+
+        if not os.path.lexists(path):
+            # Already deleted by user: mark completed and persist progress
+            new_extra = remaining + items[idx + 1:]
+            manifest["extra"] = new_extra
+            try:
+                _save(meta, manifest)
+            except OSError as e:
+                raise _cleanup_error(e) from e
+            try:
+                os.rmdir(os.path.dirname(path))
+            except OSError:
+                pass
+            continue
+
+        if os.path.isdir(path) or os.path.islink(path):
+            remaining.append(item)
+            errors.append(ds4_i18n.tr(
+                f"{label}（目标不是常规文件，已保留）",
+                f"{label} (target is not a regular file, preserved)",
+            ))
+            continue
+
+        try:
+            cur_sha = _sha256_regular_file(path).lower()
+        except OSError as e:
+            remaining.append(item)
+            errors.append(f"{label} ({e.strerror or e})")
+            continue
+
+        if expected_sha:
+            owned = cur_sha == expected_sha
+        else:
+            if trusted is None:
+                trusted = _trusted_extra_hashes(exe_dir, manifest, trusted_hashes)
+            owned = cur_sha in trusted.get(os.path.basename(path).lower(), set())
+
+        if not owned:
+            remaining.append(item)
+            errors.append(ds4_i18n.tr(
+                f"{label}（文件内容已变化或无法确认归属，已保留避免误删）",
+                f"{label} (file modified or ownership unverified, preserved to avoid data loss)",
+            ))
+            continue
+
+        try:
+            os.remove(path)
+        except OSError as e:
+            remaining.append(item)
+            errors.append(f"{label} ({e.strerror or e})")
+            continue
+
+        # Persist progress immediately after removing each file; if saving fails, old manifest still tracks it
+        # and the next retry sees not os.path.lexists(path) and finishes idempotently.
+        manifest["extra"] = remaining + items[idx + 1:]
+        try:
+            _save(meta, manifest)
+        except OSError as e:
+            raise _cleanup_error(e) from e
+
+        # Remove ONLY the empty OptiScaler subfolder; never recursively delete other user files
+        try:
+            os.rmdir(os.path.dirname(path))
+        except OSError:
+            pass
+
+    if remaining or errors:
+        manifest["extra"] = remaining
+        try:
+            _save(meta, manifest)
+        except OSError:
+            pass
+        detail = "; ".join(errors) if errors else ds4_i18n.tr("仍有未清理的额外文件", "extra files remain")
+        raise InstallError(ds4_i18n.tr(
+            f"额外部署的 AMD 文件未能全部清理（{detail}）。安装记录和元数据已保留，请处理后重试卸载。",
+            f"Could not clean all extra AMD files ({detail}). Kept setup record and metadata so you can retry uninstall.",
+        ))
 
 
 def _cleanup_error(e):
@@ -1705,29 +3340,105 @@ def _prune_empty_dirs(root):
             pass
 
 
-def uninstall(exe_dir, manifest=None):
-    """Remove installed files and restore backups. A damaged record or an I/O failure aborts cleanup with the
-    setup metadata kept for diagnosis and another attempt."""
-    if manifest is None:
-        manifest = load_manifest(exe_dir)
-        if manifest is None:
-            raise InstallError(ds4_i18n.tr(
-                "安装记录丢失或已损坏，已保留游戏文件与备份。请先打开「检查配置」确认后再试。",
-                "The setup record is missing or damaged. Installed files and backups were left in place. Use Check setup before trying again.",
-            ))
+def _same_regular_file(a, b):
+    """True when both paths are regular non-symlink files with identical contents (zero extra disk space needed)."""
+    if not (os.path.isfile(a) and not os.path.islink(a) and os.path.isfile(b) and not os.path.islink(b)):
+        return False
+    try:
+        if os.path.getsize(a) != os.path.getsize(b):
+            return False
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            while True:
+                ca = fa.read(65536)
+                cb = fb.read(65536)
+                if ca != cb:
+                    return False
+                if not ca:
+                    return True
+    except OSError:
+        return False
+
+
+def uninstall(exe_dir, manifest=None, install_dir=None, trusted_hashes=None):
+    """Remove installed files and restore backups. A damaged/inconsistent record, unrecorded backup, or I/O
+    failure aborts cleanup with the setup metadata and backups kept intact for diagnosis and retry."""
+    exe_dir = os.path.normpath(exe_dir)
+    checked, issue = _inspect_manifest_state(exe_dir, provided_manifest=manifest)
+    if issue:
+        raise InstallError(issue)
+    if checked is None:
+        raise InstallError(ds4_i18n.tr(
+            "安装记录丢失或已损坏，已保留游戏文件与备份。请先打开「检查配置」确认后再试。",
+            "The setup record is missing or damaged. Installed files and backups were left in place. Use Check setup before trying again.",
+        ))
+    manifest = checked
     meta = os.path.join(exe_dir, META)
-    for rel in manifest.get("backups", []):
-        if not os.path.lexists(os.path.join(meta, "backup", rel)):
+    bk_root = os.path.join(meta, "backup")
+    # Clean up extra AMD DLL copies (add_fsr4_copy) with ownership verification & per-file persistence FIRST
+    _cleanup_extra_files(exe_dir, meta, manifest, install_dir=install_dir, trusted_hashes=trusted_hashes)
+    # Remember directories to prune BEFORE popping restored/removed items from manifest['created']
+    prune_dirs = set(manifest.get("prune_dirs", []))
+    for r in manifest.get("created", []):
+        parent = os.path.dirname(os.path.join(exe_dir, r))
+        if parent.startswith(exe_dir + os.sep):
+            prune_dirs.add(os.path.relpath(parent, exe_dir))
+    if prune_dirs:
+        manifest["prune_dirs"] = sorted(prune_dirs)
+        try:
+            _save(meta, manifest)
+        except OSError as e:
+            raise _cleanup_error(e) from e
+
+    # Step 1: Restore every backed-up original atomically FIRST (overwriting our installed/partial file in place via
+    # temp file + os.replace; if dst already holds the exact original bytes—e.g. ENOSPC rollback—skip redundant write!)
+    # and synchronously remove it from BOTH backups AND created (case-insensitive normalized key!) before removing backup!
+    for rel in list(manifest.get("backups", [])):
+        src, dst = os.path.join(bk_root, rel), os.path.join(exe_dir, rel)
+        if not _inside_dir(exe_dir, dst) or not _inside_dir(bk_root, src):
             raise InstallError(ds4_i18n.tr(
-                f"缺少 {rel} 的原始备份文件，已保留当前文件与安装记录。请先恢复备份后再试。",
-                f"A backup of {rel} is missing. Installed files and the setup record were left in place. Restore the backup before trying again.",
+                f"备份路径无效或越界：{rel}，已中止卸载并保留全部文件。",
+                f"Backup path is invalid or escapes game folder: {rel}; aborted uninstall.",
             ))
+        try:
+            bk_sha = _sha256_regular_file(src)
+            if not _same_regular_file(src, dst):
+                _copy_atomic(src, dst)
+            if not os.path.isfile(dst):
+                raise OSError(f"restored file missing: {rel}")
+            rel_key = _norm_rel(rel).lower()
+            manifest["backups"] = [r for r in manifest.get("backups", []) if _norm_rel(r).lower() != rel_key]
+            manifest["created"] = [r for r in manifest.get("created", []) if _norm_rel(r).lower() != rel_key]
+            _mark_backup_restored(manifest, rel, bk_sha)
+            _save(meta, manifest)
+            try:
+                os.remove(src)
+            except OSError:
+                pass
+        except OSError as e:
+            raise _cleanup_error(e) from e
+
+    # Step 2: Remove remaining plugin-created files (never touching already-restored user originals) & persist progress
+    for rel in list(manifest.get("created", [])):
+        path = os.path.join(exe_dir, rel)
+        if not _inside_dir(exe_dir, path):
+            raise InstallError(ds4_i18n.tr(
+                f"安装记录路径无效或越界：{rel}，已中止卸载。",
+                f"Created file path is invalid or escapes game folder: {rel}; aborted uninstall.",
+            ))
+        try:
+            if os.path.isfile(path) or os.path.islink(path):
+                os.remove(path)
+            rel_key = _norm_rel(rel).lower()
+            manifest["created"] = [r for r in manifest.get("created", []) if _norm_rel(r).lower() != rel_key]
+            _save(meta, manifest)
+        except OSError as e:
+            raise _cleanup_error(e) from e
+
+    # Step 3: Clean up REFramework runtime config/log files ONLY AFTER extra files, backups, and dinput8.dll succeeded!
     if manifest.get("reframework"):
-        # Clean up REFramework's root config/log files when they didn't pre-exist, and only prune empty folders inside
-        # reframework/ (never shutil.rmtree) so any third-party mods the user added later are strictly preserved.
-        keep = set(manifest.get("reframework_preexisting", []))
+        keep_low = {n.lower() for n in manifest.get("reframework_preexisting", [])}
         for name in reframework_artifacts(exe_dir):
-            if name in keep:
+            if name.lower() in keep_low:
                 continue
             path = os.path.join(exe_dir, name)
             try:
@@ -1737,39 +3448,66 @@ def uninstall(exe_dir, manifest=None):
                     os.remove(path)
             except OSError as e:
                 raise _cleanup_error(e) from e
-    for path in manifest.get("extra", []):  # FSR 4 files put where OptiScaler looked for them (add_fsr4_copy)
+
+    log_path = os.path.join(exe_dir, "OptiScaler.log")
+    try:
+        if os.path.isfile(log_path) or os.path.islink(log_path):
+            os.remove(log_path)
+    except OSError as e:
+        raise _cleanup_error(e) from e
+
+    if manifest.get("reshade_from"):  # ReShade gets its loader name back, now that OptiScaler's DLL is gone
+        shared, own = os.path.join(exe_dir, RESHADE_DLL), os.path.join(exe_dir, manifest["reshade_from"])
+        if not _inside_dir(exe_dir, own):
+            raise InstallError(ds4_i18n.tr("ReShade 原路径无效，已中止。", "Invalid ReShade original path; aborted."))
+        if os.path.islink(shared):
+            raise InstallError(ds4_i18n.tr(
+                f"{RESHADE_DLL} 为符号链接，已拒绝还原并保留恢复记录。",
+                f"{RESHADE_DLL} is a symlink; refused to restore and kept recovery record.",
+            ))
+        if os.path.isfile(shared) and os.path.lexists(own):
+            raise InstallError(ds4_i18n.tr(
+                f"无法将 {RESHADE_DLL} 还原为 {manifest['reshade_from']}：目标文件已存在。请移走冲突文件后重试卸载。",
+                f"Couldn't restore {RESHADE_DLL} to {manifest['reshade_from']}: target already exists. Move the conflicting file and retry.",
+            ))
         try:
-            if os.path.isfile(path) or os.path.islink(path):
-                os.remove(path)
-            os.rmdir(os.path.dirname(path))  # the OptiScaler subfolder, when nothing else is in it
-        except OSError:
-            pass
-    for rel in manifest.get("created", []) + ["OptiScaler.log"]:
-        path = os.path.join(exe_dir, rel)
-        try:
-            if os.path.isfile(path) or os.path.islink(path):
-                os.remove(path)
-        except OSError as e:
-            raise _cleanup_error(e) from e
-    for rel in list(manifest.get("backups", [])):
-        src, dst = os.path.join(meta, "backup", rel), os.path.join(exe_dir, rel)
-        try:
-            if not os.path.lexists(dst):
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                shutil.move(src, dst)
-            manifest["backups"] = [r for r in manifest.get("backups", []) if r != rel]
+            if os.path.isfile(shared):
+                os.replace(shared, own)
+            manifest.pop("reshade_from", None)
             _save(meta, manifest)
         except OSError as e:
             raise _cleanup_error(e) from e
-    if manifest.get("reshade_from"):  # ReShade gets its loader name back, now that OptiScaler's DLL is gone
-        shared, own = os.path.join(exe_dir, RESHADE_DLL), os.path.join(exe_dir, manifest["reshade_from"])
-        try:
-            if os.path.isfile(shared) and not os.path.lexists(own):
-                os.replace(shared, own)
-        except OSError as e:
-            raise _cleanup_error(e) from e
-    # empty folders the package created (the OptiScaler subfolder tree), deepest first
-    dirs = sorted({os.path.dirname(os.path.join(exe_dir, r)) for r in manifest.get("created", [])},
+
+    # Final safety & consistency guard BEFORE removing .deckscale4/:
+    # 1) Never remove metadata if any backup, created, extra, or reshade record remains.
+    if manifest.get("backups") or manifest.get("created") or manifest.get("extra") or manifest.get("reshade_from"):
+        raise InstallError(ds4_i18n.tr(
+            "仍有未完成还原的文件记录，已保留元数据与备份目录，请重试卸载。",
+            "Some file restorations remain incomplete; kept metadata and backups so you can retry uninstall.",
+        ))
+
+    # 2) Re-scan .deckscale4/backup/ on disk: allow cleanup ONLY of verified already-restored redundant copies!
+    rem_bks, scan_errs = _scan_dir_tree(bk_root, "备份目录", "backup folder")
+    if scan_errs:
+        raise InstallError(ds4_i18n.tr(
+            f"最终校验备份目录失败（{'; '.join(scan_errs)}），已保留元数据与备份目录。",
+            f"Final backup directory verification failed ({'; '.join(scan_errs)}); preserved metadata and backups.",
+        ))
+    for key, disk_rel in sorted(rem_bks.items()):
+        bk_p = os.path.join(bk_root, disk_rel)
+        if _is_verified_restored_leftover(exe_dir, bk_root, disk_rel, manifest):
+            try:
+                os.remove(bk_p)
+            except OSError as e:
+                raise _cleanup_error(e) from e
+        else:
+            raise InstallError(ds4_i18n.tr(
+                f"清理元数据前发现未确认归属的备份文件（{disk_rel}），已中止并保留备份目录。",
+                f"Unverified backup file ({disk_rel}) found before metadata removal; aborted and kept backup folder.",
+            ))
+
+    # Empty folders the package created (the OptiScaler subfolder tree), deepest first
+    dirs = sorted({os.path.join(exe_dir, rel_d) for rel_d in manifest.get("prune_dirs", [])},
                   key=lambda d: -d.count(os.sep))
     for d in dirs:
         while d.startswith(exe_dir + os.sep):
@@ -1778,10 +3516,11 @@ def uninstall(exe_dir, manifest=None):
             except OSError:
                 break
             d = os.path.dirname(d)
-    try:
-        shutil.rmtree(meta)
-    except OSError as e:
-        raise _cleanup_error(e) from e
+    if os.path.lexists(meta):
+        try:
+            shutil.rmtree(meta)
+        except OSError as e:
+            raise _cleanup_error(e) from e
 
 
 def apply_settings(exe_dir, settings, game_name=None):
@@ -1801,28 +3540,249 @@ def apply_settings(exe_dir, settings, game_name=None):
 
 # ---- launch options ----
 
-_QUOTED = r"""(?:"[^"]*"|'[^']*')"""
-_OVERRIDES_RE = re.compile(rf"""(?<!\S)WINEDLLOVERRIDES=((?:{_QUOTED}|[^\s"'])*)""")
+_QUOTED = r"""(?:"(?:\\.|[^"\\])*"|'[^']*')"""
+_CMD_SCAN_RE = re.compile(rf"""{_QUOTED}|(?<!\S)(%command%)(?!\S)""")
+_OVERRIDES_SCAN_RE = re.compile(rf"""{_QUOTED}|(?:^|(?<=[\s;&|]))WINEDLLOVERRIDES=((?:{_QUOTED}|[^\s"'])*)""")
+_UNQUOTED_SAFE_OVR = re.compile(r"^[A-Za-z0-9_.,=+-]+$")
+_UNQUOTED_OVR_ENTRY_RE = re.compile(r"^[A-Za-z0-9_.,+-]+=[A-Za-z,]+$")
+_NATIVE_MODE_RE = re.compile(r"^(?:n|native)(?:$|[\s,])", re.I)
+LAUNCH_ARG_CHOICES = ("-dx12", "-force-d3d12", "-dx11")
+_MUTEX_ARG_GROUP = frozenset(LAUNCH_ARG_CHOICES)
+
+
+def _dll_stem(token):
+    s = (token or "").strip().lower()
+    return s[:-4] if s.endswith(".dll") else s
+
+
+def _unquote_sh_value(raw):
+    """POSIX /bin/sh unquoting for a single assignment RHS (double-quoted, single-quoted, or unquoted)."""
+    out = []
+    i, n = 0, len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == '"':
+            i += 1
+            while i < n and raw[i] != '"':
+                if raw[i] == "\\" and i + 1 < n and raw[i + 1] in ("\\", '"', "$", "`", "\n"):
+                    out.append(raw[i + 1])
+                    i += 2
+                else:
+                    out.append(raw[i])
+                    i += 1
+            if i < n:
+                i += 1
+        elif ch == "'":
+            i += 1
+            end_q = raw.find("'", i)
+            if end_q < 0:
+                out.append(raw[i:])
+                break
+            out.append(raw[i:end_q])
+            i = end_q + 1
+        elif ch == "\\" and i + 1 < n:
+            out.append(raw[i + 1])
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 
 def _override_entries(value):
-    return [e.strip() for e in re.sub("[\"']", "", value).split(";") if e.strip()]
+    return [e.strip() for e in _unquote_sh_value(value).split(";") if e.strip()]
 
 
 def _format_overrides(entries):
     value = ";".join(entries)
-    return f'WINEDLLOVERRIDES="{value}"' if ";" in value else f"WINEDLLOVERRIDES={value}"
+    if not value or not _UNQUOTED_SAFE_OVR.match(value):
+        escaped = value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+        return f'WINEDLLOVERRIDES="{escaped}"'
+    return f"WINEDLLOVERRIDES={value}"
 
 
 def override_word(proxy):
     return f"WINEDLLOVERRIDES={os.path.splitext(proxy)[0]}=n,b"
 
 
+def _trim_override_raw(raw):
+    """Trim any unquoted shell statement separator ';' (and trailing ';cmd' not shaped like a DLL=mode entry)
+    from a matched WINEDLLOVERRIDES= raw value, while preserving ';' inside single/double quotes and repairing
+    legacy unquoted multi-DLL overrides like WINEDLLOVERRIDES=dxgi=n,b;dinput8=n,b."""
+    pos, n = 0, len(raw)
+    while pos < n:
+        ch = raw[pos]
+        if ch == '"':
+            pos += 1
+            while pos < n:
+                if raw[pos] == "\\" and pos + 1 < n:
+                    pos += 2
+                elif raw[pos] == '"':
+                    pos += 1
+                    break
+                else:
+                    pos += 1
+        elif ch == "'":
+            end_q = raw.find("'", pos + 1)
+            pos = n if end_q < 0 else end_q + 1
+        elif ch == "\\" and pos + 1 < n:
+            pos += 2
+        elif ch in ("&", "|"):
+            return raw[:pos]
+        elif ch == ";":
+            rest = raw[pos + 1:]
+            if not rest:
+                return raw[:pos]
+            next_seg = rest.split(";", 1)[0]
+            if _UNQUOTED_OVR_ENTRY_RE.match(next_seg):
+                pos += 1
+            else:
+                return raw[:pos]
+        else:
+            pos += 1
+    return raw
+
+
+def _last_stmt_sep_end(text):
+    """Index right after the last top-level unquoted shell statement separator (;, &&, ||) in text, or 0."""
+    i, n = 0, len(text)
+    last_end = 0
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                elif text[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+        elif ch == "'":
+            end_q = text.find("'", i + 1)
+            i = n if end_q < 0 else end_q + 1
+        elif ch == "\\" and i + 1 < n:
+            i += 2
+        elif ch == ";":
+            i += 1
+            last_end = i
+        elif ch in ("&", "|") and i + 1 < n and text[i + 1] == ch:
+            i += 2
+            last_end = i
+        else:
+            i += 1
+    return last_end
+
+
+def _iter_override_spans(text):
+    """Yield (start, end, raw_value) for top-level unquoted WINEDLLOVERRIDES=... tokens in text.
+    Never matches inside single/double-quoted values, and never swallows a trailing shell ';' or ';cmd'."""
+    out = []
+    s = text or ""
+    pos, n = 0, len(s)
+    while pos < n:
+        m = _OVERRIDES_SCAN_RE.search(s, pos)
+        if not m:
+            break
+        raw = m.group(1)
+        if raw is None:
+            pos = m.end()
+            continue
+        start, end = m.start(), m.end()
+        trimmed = _trim_override_raw(raw)
+        if len(trimmed) != len(raw):
+            end -= len(raw) - len(trimmed)
+            raw = trimmed
+        out.append((start, end, raw))
+        pos = max(end, pos + 1)
+    return out
+
+
+def _override_scope(options):
+    """Return (scope_text, prefix, has_cmd, suffix): WINEDLLOVERRIDES only applies before unquoted %command%."""
+    prefix, has_cmd, suffix = _split_command(options)
+    return (prefix if has_cmd else (options or "").strip()), prefix, has_cmd, suffix
+
+
+def _effective_override_span(scope, has_cmd=True):
+    """Return the effective (start, end, raw) WINEDLLOVERRIDES span in scope that actually reaches %command%
+    (POSIX last-wins; ignores non-exported assignments scoped only to an earlier command before `;`/`&&`/`||`)."""
+    spans = _iter_override_spans(scope)
+    if not spans:
+        return None
+    if not has_cmd:
+        return spans[-1]
+    sep_end = _last_stmt_sep_end(scope)
+    if sep_end == 0:
+        return spans[-1]
+    for start, end, raw in reversed(spans):
+        if end >= sep_end:
+            return (start, end, raw)
+        # Span is inside an earlier statement: it reaches %command% ONLY if that statement uses `export`.
+        stmt_start = _last_stmt_sep_end(scope[:start])
+        stmt_head = scope[stmt_start:start]
+        if re.match(r"^\s*export(?:\s|$)", stmt_head):
+            return (start, end, raw)
+    return None
+
+
+def _effective_override_entries(options):
+    """Entries of the effective (last) top-level WINEDLLOVERRIDES assignment before %command% (POSIX last-wins)."""
+    scope, _p, has_cmd, _s = _override_scope(options)
+    span = _effective_override_span(scope, has_cmd=has_cmd)
+    if not span:
+        return []
+    return _override_entries(span[2])
+
+
+def has_any_override(options, proxy):
+    """True when proxy's DLL stem appears in the effective WINEDLLOVERRIDES entry (any load mode, case-insensitive,
+    with or without .dll suffix, single or comma-shared, single/double quoted or unquoted)."""
+    target = _dll_stem(proxy)
+    if not target:
+        return False
+    for e in _effective_override_entries(options):
+        dlls, sep, _mode = e.partition("=")
+        if sep and any(_dll_stem(d) == target for d in dlls.split(",") if d.strip()):
+            return True
+    return False
+
+
+def has_non_native_override(options, proxy):
+    """True when proxy's DLL stem appears in the effective WINEDLLOVERRIDES entry ONLY with a non-native-first mode
+    (e.g. dxgi=b,n or dxgi=b), independent of whether %command% is present yet."""
+    target = _dll_stem(proxy)
+    if not target:
+        return False
+    saw_any = False
+    for e in _effective_override_entries(options):
+        dlls, sep, mode = e.partition("=")
+        if sep and any(_dll_stem(d) == target for d in dlls.split(",") if d.strip()):
+            saw_any = True
+            if _NATIVE_MODE_RE.match(mode.strip()):
+                return False
+    return saw_any
+
+
 def has_override(options, proxy):
-    """Whether launch options load this file name from the game's folder (WINEDLLOVERRIDES with <name>=n,b or n),
-    alone or next to other overrides, quoted or not."""
-    name = re.escape(os.path.splitext(proxy)[0])
-    return bool(re.search(rf"""WINEDLLOVERRIDES=["']?([^\s"']*[;,])?{name}(,[^;="']*)*=n\b""", options or "", re.I))
+    """Whether launch options load this file name natively from the game's folder (effective WINEDLLOVERRIDES before
+    %command% with <name>=n,b / n / native,builtin / native), alone or next to other overrides, quoted or not."""
+    target = _dll_stem(proxy)
+    if not target:
+        return False
+    scope, _p, has_cmd, _s = _override_scope(options)
+    if not has_cmd:
+        return False
+    span = _effective_override_span(scope, has_cmd=True)
+    if not span:
+        return False
+    for e in _override_entries(span[2]):
+        dlls, sep, mode = e.partition("=")
+        if sep and _NATIVE_MODE_RE.match(mode.strip()):
+            if any(_dll_stem(d) == target for d in dlls.split(",") if d.strip()):
+                return True
+    return False
 
 
 # Why a session without OptiScaler left the setup as it was (issue 6: a player whose script swaps launch options and
@@ -1842,57 +3802,198 @@ def skipped_proven_text():
 
 
 def with_override(options, proxy):
-    """Steam launch options with OptiScaler's override added (merged in place into an existing WINEDLLOVERRIDES,
-    preserving spaces/quotes in other arguments, repairing previously unquoted multi-DLL overrides, and quoting
-    whenever semicolons are present so /bin/sh never splits on ';')."""
+    """Steam launch options with OptiScaler's override added (merged in place into the effective top-level
+    WINEDLLOVERRIDES before %command%, preserving spaces/quotes/shell separators and any pre-existing custom load mode
+    for proxy, repairing unquoted multi-DLL overrides, inserting %command% when missing, and quoting safely)."""
     options = (options or "").strip()
     name = os.path.splitext(proxy)[0]
-    found = _OVERRIDES_RE.search(options)
-    if found:
-        entries = _override_entries(found[1])
-        already = any(name.lower() in (d.lower() for d in e.partition("=")[0].split(",")) for e in entries)
+    target = _dll_stem(proxy)
+    scope, prefix, has_cmd, suffix = _override_scope(options)
+    span = _effective_override_span(scope, has_cmd=has_cmd)
+    if span:
+        start, end, raw = span
+        entries = _override_entries(raw)
+        already = any(
+            sep and any(_dll_stem(d) == target for d in dlls.split(",") if d.strip())
+            for e in entries
+            for dlls, sep, _mode in (e.partition("="),)
+        )
         if already:
-            if ";" not in re.sub(_QUOTED, "", found[1]):
+            if has_cmd and ";" not in re.sub(_QUOTED, "", raw):
                 return options
         else:
             entries.append(f"{name}=n,b")
-        return options[:found.start()] + _format_overrides(entries) + options[found.end():]
-    if "%command%" in options.split():
+        formatted = _format_overrides(entries)
+        if has_cmd:
+            new_scope = scope[:start] + formatted + scope[end:]
+            return _rejoin_command(new_scope, True, suffix)
+        # Missing %command% with pre-existing WINEDLLOVERRIDES=: insert %command% right after the assignment
+        # so Steam actually exports WINEDLLOVERRIDES instead of passing it as a literal game CLI argument!
+        pre_part = (scope[:start] + formatted).rstrip()
+        post_part = scope[end:].lstrip()
+        return f"{pre_part} %command% {post_part}".strip()
+    if has_cmd:
+        sep_end = _last_stmt_sep_end(prefix)
+        if sep_end > 0:
+            head = prefix[:sep_end].rstrip()
+            tail = prefix[sep_end:].lstrip()
+            new_prefix = " ".join(p for p in (head, override_word(proxy), tail) if p)
+            return _rejoin_command(new_prefix, True, suffix)
         return f"{override_word(proxy)} {options}"
     return f"{override_word(proxy)} %command% {options}".strip()
 
 
 def without_override(options, proxy, original=None):
-    """Takes our override back out in place (preserving spaces/quotes in other launch arguments); returns the user's
-    own options (the original when nothing else changed). An override the player's own options already had before the
-    install stays (ReShade for HDR loads as dxgi.dll too)."""
-    name = os.path.splitext(proxy)[0]
-    if original and re.search(rf"""WINEDLLOVERRIDES=["']?([^\s"']*[;,])?{re.escape(name)}(,[^;="']*)*=""", original, re.I):
+    """Takes our override back out in place from the effective top-level WINEDLLOVERRIDES before %command%
+    (preserving spaces, quotes, earlier independent WINEDLLOVERRIDES spans, unrelated empty WINEDLLOVERRIDES='',
+    shell separators, and other launch arguments); any override the player's own options already had before install
+    (in any mode or letter case, e.g. dinput8=n,b or dinput8=b,n or ReShade dxgi) stays untouched."""
+    target = _dll_stem(proxy)
+    if original and has_any_override(original, proxy):
         return options
-    result = (options or "").strip()
-    for found in reversed(list(_OVERRIDES_RE.finditer(result))):
-        kept = []
-        for e in _override_entries(found[1]):
-            dlls, sep, mode = e.partition("=")
-            rest = [d for d in dlls.split(",") if d and not (d.lower() == name.lower() and mode.lower() == "n,b")]
-            if rest:
-                kept.append(",".join(rest) + sep + mode)
-        before, after = result[:found.start()], result[found.end():]
-        result = before + _format_overrides(kept) + after if kept else before + after.lstrip()
+    text = (options or "").strip()
+    scope, prefix, has_cmd, suffix = _override_scope(text)
+    span = _effective_override_span(scope, has_cmd=has_cmd)
+    new_scope = scope
+    if span:
+        start, end, raw = span
+        entries = _override_entries(raw)
+        if entries:
+            kept = []
+            changed = False
+            for e in entries:
+                dlls, sep, mode = e.partition("=")
+                if sep and mode.strip().lower() == "n,b":
+                    dll_list = [d.strip() for d in dlls.split(",") if d.strip()]
+                    rest = [d for d in dll_list if _dll_stem(d) != target]
+                    if len(rest) != len(dll_list):
+                        changed = True
+                        if rest:
+                            kept.append(",".join(rest) + sep + mode)
+                    else:
+                        kept.append(e)
+                else:
+                    kept.append(e)
+            if changed:
+                before, after = new_scope[:start], new_scope[end:]
+                if kept:
+                    new_scope = before + _format_overrides(kept) + after
+                else:
+                    # If removing the entire assignment leaves a dangling `export` statement (e.g.
+                    # `export WINEDLLOVERRIDES="dxgi=n,b"; %command%`), remove `export` and its `;` ONLY when
+                    # no other exported variables follow in the same statement!
+                    m_exp = re.search(r"(?:^|(?<=[\s;&|]))export\s+$", before)
+                    after_s = after.lstrip()
+                    if m_exp and (not after_s or after_s.startswith((";", "&&", "||"))):
+                        before_clean = before[:m_exp.start()]
+                        if after_s.startswith(";"):
+                            after_s = after_s[1:].lstrip()
+                        elif after_s.startswith(("&&", "||")):
+                            after_s = after_s[2:].lstrip()
+                        new_scope = before_clean + after_s
+                    else:
+                        new_scope = before + after.lstrip()
+    new_scope = new_scope.strip()
+    result = _rejoin_command(new_scope, has_cmd, suffix) if has_cmd else new_scope
     result = result.strip()
-    if original is not None and result in ("%command%", "") and (original or "").strip() in ("", "%command%"):
-        return original
+    if original is not None:
+        orig_s = (original or "").strip()
+        if result in ("%command%", "") and orig_s in ("", "%command%"):
+            return orig_s
+        if orig_s and not _split_command(orig_s)[1]:
+            pref, hc, suff = _split_command(result)
+            if hc and not pref and suff:
+                return suff
     return result
+
+
+def _split_command(options):
+    """Split Steam launch options at the first UNQUOTED %command% token, preserving everything before %command%
+    (Mako, CheatDeck, LSFG, Gamescope, MangoHud, quoted paths & env vars) byte-for-byte."""
+    text = (options or "").strip()
+    for m in _CMD_SCAN_RE.finditer(text):
+        if m.group(1) is not None:
+            return text[:m.start()].rstrip(), True, text[m.end():].lstrip()
+    return "", False, text
+
+
+def _arg_re(argument):
+    """Match an unquoted standalone game argument token while skipping quoted strings."""
+    return re.compile(rf"""{_QUOTED}|(?<!\S)({re.escape(argument)})(?!\S)""", re.I)
+
+
+def has_argument(options, argument):
+    """Whether argument appears as a standalone unquoted game argument (strictly after %command% when present)."""
+    if not argument:
+        return False
+    _, _, suffix = _split_command(options)
+    return any(m.group(1) is not None for m in _arg_re(argument).finditer(suffix))
+
+
+def _remove_arg_in_suffix(suffix, argument):
+    """Remove standalone unquoted occurrences of argument from the game-args suffix, keeping quoted spaces intact."""
+    result = suffix
+    for m in reversed(list(_arg_re(argument).finditer(result))):
+        if m.group(1) is None:
+            continue
+        before = result[:m.start()].rstrip()
+        after = result[m.end():].lstrip()
+        result = f"{before} {after}".strip() if before and after else (before or after)
+    return result.strip()
+
+
+def _rejoin_command(prefix, has_cmd, suffix, original=None):
+    if has_cmd:
+        if not prefix and not suffix:
+            if original is not None and (original or "").strip() in ("", "%command%"):
+                return original
+            return ""
+        return " ".join(part for part in (prefix, "%command%", suffix) if part)
+    return suffix
+
+
+def with_argument_diff(options, argument, replace_conflicts=True):
+    """Safely append a game argument after %command% (or to raw args when %command% is absent) without ever touching
+    or re-tokenizing the prefix before %command% (preserving Mako, CheatDeck, LSFG & quoted paths byte-for-byte).
+    Returns (new_options, removed_tokens) where removed_tokens lists exact original mutex args stripped."""
+    argument = (argument or "").strip()
+    if not argument:
+        return (options or "").strip(), []
+    prefix, has_cmd, suffix = _split_command(options)
+    removed = []
+    if replace_conflicts and argument.lower() in _MUTEX_ARG_GROUP:
+        # Collect exact original tokens in appearance order before stripping them
+        found = []
+        for other in _MUTEX_ARG_GROUP:
+            if other != argument.lower():
+                for m in _arg_re(other).finditer(suffix):
+                    if m.group(1) is not None:
+                        found.append((m.start(), m.group(1)))
+        for _pos, tok in sorted(found, key=lambda x: x[0]):
+            if tok.lower() not in [r.lower() for r in removed]:
+                removed.append(tok)
+        for other in _MUTEX_ARG_GROUP:
+            if other != argument.lower():
+                suffix = _remove_arg_in_suffix(suffix, other)
+    if not any(m.group(1) is not None for m in _arg_re(argument).finditer(suffix)):
+        suffix = f"{suffix} {argument}".strip() if suffix else argument
+    return _rejoin_command(prefix, has_cmd, suffix), removed
+
+
+def with_argument(options, argument, replace_conflicts=True):
+    """Safely append a game argument after %command% (or to raw args when %command% is absent) without ever touching
+    or re-tokenizing the prefix before %command% (preserving Mako, CheatDeck, LSFG & quoted paths byte-for-byte)."""
+    return with_argument_diff(options, argument, replace_conflicts=replace_conflicts)[0]
 
 
 def without_argument(options, argument, original=None):
-    """Take out an argument added by the plugin, while preserving one the player already had."""
-    if argument in (original or "").split():
+    """Take out an argument added by the plugin strictly from after %command%, preserving one the player already had
+    and leaving everything before %command% (Mako, CheatDeck, LSFG, quoted paths) byte-for-byte untouched."""
+    if not argument or (original and has_argument(original, argument)):
         return options
-    result = " ".join(w for w in (options or "").split() if w != argument)
-    if original is not None and result.strip() in ("%command%", "") and (original or "").strip() in ("", "%command%"):
-        return original
-    return result
+    prefix, has_cmd, suffix = _split_command(options)
+    suffix = _remove_arg_in_suffix(suffix, argument)
+    return _rejoin_command(prefix, has_cmd, suffix, original=original)
 
 
 # ---- the session: OptiScaler.log (the widget's LoadedModules.Check, from the file alone) ----
@@ -2038,6 +4139,10 @@ class _LiveTracker:
                 self.pending_handle = None
             elif self.last_active_handle is not None:
                 self.active_handles.pop(self.last_active_handle, None)
+            if not self.active_handles:
+                self.untracked_active = False
+                if self.ever_started:
+                    self.paused = True
 
     def source(self):
         if self.saw_fsr2:
@@ -2464,24 +4569,47 @@ def local_dir(install_dir, win_path):
     return _resolve(install_dir, text[at + len(marker):], want_dir=True)
 
 
-def add_fsr4_copy(exe_dir, target_dir, fsr4_files):
-    """AMD's FSR 4 files in target_dir's OptiScaler subfolder too, for a game where OptiScaler looks there. Recorded
-    in the manifest ("extra") so uninstall removes them; a file already there that isn't ours is left alone. True when
-    anything was added."""
-    manifest = load_manifest(exe_dir)
-    if not manifest:
+def add_fsr4_copy(exe_dir, target_dir, fsr4_files, install_dir=None):
+    """AMD's FSR 4 files in target_dir's OptiScaler subfolder too, for a game where OptiScaler looks there.
+    Records path + installed SHA-256 (+ optional install_dir boundary) in manifest['extra'] per file via write-ahead
+    commit so uninstall verifies ownership and never silently loses cleanup records. A file already there that isn't
+    ours is left alone. True when anything was added."""
+    manifest, issue = _inspect_manifest_state(exe_dir)
+    if issue or not manifest:
         return False
-    extra, added = manifest.setdefault("extra", []), False
+    if not target_dir or os.path.islink(target_dir):
+        return False
+    if install_dir and not _inside_dir(install_dir, os.path.join(target_dir, SUBFOLDER)):
+        return False
+    meta = os.path.join(exe_dir, META)
+    extra = list(manifest.get("extra", []))
+    added = False
     for src in fsr4_files:
-        dst = os.path.join(target_dir, SUBFOLDER, os.path.basename(src))
+        base = os.path.basename(src)
+        dst = os.path.abspath(os.path.join(target_dir, SUBFOLDER, base))
         if os.path.lexists(dst):
             continue
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
-        shutil.copyfile(src, dst)
-        extra.append(dst)
+        if not _extra_path_allowed(exe_dir, dst, install_dir):
+            continue
+        sha = _sha256_regular_file(src)
+        rec = {"path": dst, "sha256": sha, "name": base}
+        if install_dir:
+            rec["install_dir"] = os.path.abspath(install_dir)
+        # Write-ahead record so a mid-copy crash never orphans a deployed DLL
+        extra.append(rec)
+        manifest["extra"] = extra
+        _save(meta, manifest)
+        try:
+            _copy_atomic(src, dst)
+        except OSError:
+            extra.pop()
+            manifest["extra"] = extra
+            try:
+                _save(meta, manifest)
+            except OSError:
+                pass
+            raise
         added = True
-    if added:
-        _save(os.path.join(exe_dir, META), manifest)
     return added
 
 
@@ -2745,8 +4873,11 @@ def lite_ran(log):
         if VK_FSR4 in low:
             last_dll[VK_FSR4] = low
     loaded = any(not re.search(r"fail|can't|cannot|not found|missing", low) for low in last_dll.values())
-    started = ("Created driver upscaler context" in log
-               or re.search(r"Render Resolution:\s*\d+x\d+,\s*Display Resolution", log) is not None)
+    started = (
+        any("Created driver upscaler context" in line and not _RE_DRIVER_ERR.search(line)
+            for line in log.splitlines())
+        or re.search(r"Render Resolution:\s*\d+x\d+,\s*Display Resolution", log) is not None
+    )
     return loaded and started
 
 

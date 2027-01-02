@@ -24,9 +24,9 @@ Third-party components and notices:
 - compat.json: snapshot of game compatibility, working upscaler inputs, bridge tables, and OptiPatcher support from
   OptiScaler's community Compatibility List (https://github.com/optiscaler/OptiScaler/wiki/Compatibility-List).
 - REFramework (MIT, praydog): assets/REFramework.zip (bundled in release ZIPs; fetched by build script at package time)
-  is the unmodified nightly-01481 archive from
-  https://github.com/praydog/REFramework-nightly/releases/tag/nightly-01481-186a3435b7ce4ff4ac270aa9f9605436c7836786
-  (SHA-256 1749cc2d172c4a8eb596b15c9f8d45f591eb6a1ae0c4c5feb4a521b2a40aa312). Only dinput8.dll is extracted on demand.
+  is the unmodified nightly-01482 archive from
+  https://github.com/praydog/REFramework-nightly/releases/tag/nightly-01482-f9bd6498fe44658329ed1486b26f7941a872520a
+  (13,190,968 bytes, SHA-256 bfdfc92e675bad0f8abae0e3d5491e86b08aa0a05368a95353d852c67b8fb757). Only dinput8.dll is extracted on demand.
   License: assets/REFramework-LICENSE.txt. Source: https://github.com/praydog/REFramework.
 - OptiPatcher (MIT, the OptiScaler team) is not included. Downloaded unmodified on demand (or explicit manual update)
   from https://github.com/optiscaler/OptiPatcher and strictly verified by size and SHA-256.

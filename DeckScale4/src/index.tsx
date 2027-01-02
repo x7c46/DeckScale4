@@ -10,6 +10,9 @@ import {
   cancelDownload,
   checkPluginUpdate,
   cleanupLegacy,
+  confirmCleanupLegacy,
+  confirmDisableGame,
+  confirmLaunchOptions,
   disableGame,
   downloadAssets,
   downloadPluginUpdate,
@@ -23,19 +26,23 @@ import {
   readLaunchOptions,
   removeManual,
   resolveRunning,
+  retryLaunchSync,
   saveLaunchOptions,
   scanGames,
   sessionCheck,
   sessionEnded,
   sessionStarted,
+  setLaunchArg,
   setNonLinear,
+  setOverlayMenu,
   setSetting,
   setSharpness,
+  setUeDx11Fix,
   setUnityBridge,
   setUnityForceTaa,
   updateComponents,
 } from "./api";
-import { CheckPage } from "./CheckPage";
+import { CheckPage, hasLaunchArg } from "./CheckPage";
 import { ReleaseNotesBox } from "./ReleaseNotes";
 import {
   detectClientLocale,
@@ -242,8 +249,12 @@ function pickText(upscalers: string[], L: Strings): string {
   return names.includes("FSR") ? list : L.notBuiltInFsr(list);
 }
 
-const listed = (g: GameView) =>
-  g.upscalers.length > 0 || g.installed || Boolean(g.bridge_kind) || g.hdr === "luma";
+const listed = (g: GameView, experimental: boolean) => {
+  if (g.installed) return true;
+  if (g.native_experimental && !experimental) return false;
+  if (g.upscalers.length > 0 || g.hdr === "luma") return true;
+  return experimental && Boolean(g.bridge_kind);
+};
 
 function channelBadge(g: GameView, L: Strings): [string, string] {
   if (g.native_vk) return ["good", L.badgeNative];
@@ -255,6 +266,7 @@ function channelBadge(g: GameView, L: Strings): [string, string] {
 
 function chipFor(g: GameView, L: Strings): [string, string] {
   if (!g.installed) return ["", ""];
+  if (g.pending_uninstall) return ["warn", L.chipPendingUninstall];
   switch (g.verdict) {
     case "lite":
       return ["good", L.pillActive];
@@ -314,7 +326,7 @@ const StatusPill: React.FC<{ tone: string; label: string; isRestart: boolean }> 
 );
 
 const rowChip = (g: GameView, live: LiveStatus | null, L: Strings): [string, string] =>
-  (g.installed && live?.appid === g.appid ? livePill(live.status, L) : null) ?? chipFor(g, L);
+  (g.installed && !g.pending_uninstall && live?.appid === g.appid ? livePill(live.status, L) : null) ?? chipFor(g, L);
 
 function buildTelemetry(g: GameView, now: LiveStatus | null, L: Strings): {
   chTop: string;
@@ -337,7 +349,7 @@ function buildTelemetry(g: GameView, now: LiveStatus | null, L: Strings): {
   }
 
   const tel = now?.telemetry;
-  if (g.installed && now?.status === "active" && tel?.render && tel?.display) {
+  if (g.installed && !g.pending_uninstall && now?.status === "active" && tel?.render && tel?.display) {
     return {
       chTop,
       chBottom,
@@ -347,7 +359,7 @@ function buildTelemetry(g: GameView, now: LiveStatus | null, L: Strings): {
     };
   }
   if (g.installed) {
-    const [, statusLbl] = livePill(now?.status, L) ?? chipFor(g, L);
+    const [, statusLbl] = (!g.pending_uninstall ? livePill(now?.status, L) : null) ?? chipFor(g, L);
     const proxyTop = g.native_vk
       ? g.native_deploy === "env"
         ? L.nativeEnvLabel
@@ -382,6 +394,8 @@ function buildTelemetry(g: GameView, now: LiveStatus | null, L: Strings): {
   };
 }
 
+const stateRefreshListeners = new Set<() => void>();
+
 const Content: React.FC = () => {
   const visible = useQuickAccessVisible();
   const [state, setStateRaw] = React.useState<AppState | null>(lastState);
@@ -401,6 +415,9 @@ const Content: React.FC = () => {
   const [pluginUpdate, setPluginUpdate] = React.useState<PluginUpdateView | null>(null);
   const [downloadingPlugin, setDownloadingPlugin] = React.useState(false);
   const [pluginSaved, setPluginSaved] = React.useState<PluginDownloadResult | null>(null);
+  const [runningOpts, setRunningOpts] = React.useState<{ appid: number; opts: string } | null>(null);
+  const [argBusy, setArgBusy] = React.useState(false);
+  const [argNotice, setArgNotice] = React.useState<{ appid: number; text: string } | null>(null);
 
   const clientLocale = React.useMemo(() => detectClientLocale(), []);
   const lang = resolveLang(state?.settings?.language ?? "auto", clientLocale);
@@ -485,13 +502,58 @@ const Content: React.FC = () => {
   }, [visible, refresh]);
 
   React.useEffect(() => {
+    const onExternalRefresh = () => {
+      if (visible) refresh();
+    };
+    stateRefreshListeners.add(onExternalRefresh);
+    return () => {
+      stateRefreshListeners.delete(onExternalRefresh);
+    };
+  }, [visible, refresh]);
+
+  const prevPage = React.useRef<SubPage>(null);
+  React.useEffect(() => {
+    if (prevPage.current === "check" && page === null) {
+      refresh();
+    }
+    prevPage.current = page;
+  }, [page, refresh]);
+
+  // Read current Steam launch options for the active Proton game when a recommended launch flag exists
+  const runningRecArg = React.useMemo(() => {
+    if (!Number.isFinite(runningAppid) || !state) return "";
+    const g = state.games.find((x) => x.appid === runningAppid);
+    return g && !g.native_vk ? g.recommended_arg || "" : "";
+  }, [runningAppid, state]);
+
+  React.useEffect(() => {
+    if (!visible || page !== null || !Number.isFinite(runningAppid) || !runningRecArg) return;
+    let stop = false;
+    readLaunchOptions(runningAppid)
+      .then((opts) => {
+        if (!stop) setRunningOpts({ appid: runningAppid, opts });
+      })
+      .catch(() => {});
+    return () => {
+      stop = true;
+    };
+  }, [visible, page, runningAppid, runningRecArg, state?.games.find((g) => g.appid === runningAppid)?.installed]);
+
+  React.useEffect(() => {
     if (state?.download.state !== "running") return;
     let stop = false;
+    let inFlight = false;
     const t = window.setInterval(async () => {
-      const r = await downloadProgress();
-      if (stop || !r.ok || !r.download) return;
-      if (lastState) setState({ ...lastState, download: r.download, assets_ready: !!r.assets_ready });
-      if (r.download.state !== "running") refresh();
+      if (stop || inFlight) return;
+      inFlight = true;
+      try {
+        const r = await downloadProgress();
+        if (stop || !r.ok || !r.download) return;
+        if (lastState) setState({ ...lastState, download: r.download, assets_ready: !!r.assets_ready });
+        if (r.download.state !== "running") refresh();
+      } finally {
+        inFlight = false;
+      }
     }, 400);
     return () => {
       stop = true;
@@ -499,69 +561,299 @@ const Content: React.FC = () => {
     };
   }, [state?.download.state, refresh, setState]);
 
-  const apply = async (game: GameView, on: boolean): Promise<boolean> => {
+  const finishStagedDisable = async (appid: number): Promise<string> => {
+    if (sharpTimer.current) {
+      clearTimeout(sharpTimer.current);
+      sharpTimer.current = null;
+    }
+    setSharpMoving((m) => (m?.appid === appid ? null : m));
+    setArgNotice((n) => (n?.appid === appid ? null : n));
+    let currentOpts: string;
+    try {
+      currentOpts = await readLaunchOptions(appid);
+    } catch {
+      setFailed((f) => ({ ...f, [appid]: L.steamLaunchOptsFail }));
+      notify(PLUGIN_DISPLAY_NAME, L.steamLaunchOptsFail);
+      return L.steamLaunchOptsFail;
+    }
+    const r = take(await disableGame(appid, currentOpts), appid);
+    if (!r.ok) {
+      const msg = reason(r, L.unknownError);
+      notify(PLUGIN_DISPLAY_NAME, msg);
+      return msg;
+    }
+    let verifiedOpts = currentOpts;
+    if (r.launch_options !== undefined && r.launch_options !== currentOpts) {
+      const saved = await saveLaunchOptions(appid, r.launch_options);
+      if (!saved.ok) {
+        const msg = L.steamSaveOptsPending(saved.errorKind);
+        setFailed((f) => ({ ...f, [appid]: msg }));
+        notify(PLUGIN_DISPLAY_NAME, msg);
+        return msg;
+      }
+      verifiedOpts = saved.actual ?? r.launch_options;
+    }
+    if (r.pending_confirm) {
+      const fin = take(await confirmDisableGame(appid, verifiedOpts), appid);
+      if (!fin.ok) {
+        const msg = reason(fin, L.unknownError);
+        notify(PLUGIN_DISPLAY_NAME, msg);
+        return msg;
+      }
+    }
+    return "";
+  };
+
+  const apply = async (game: GameView, on: boolean): Promise<string> => {
+    if (!on) return finishStagedDisable(game.appid);
     let currentOpts: string;
     try {
       currentOpts = await readLaunchOptions(game.appid);
     } catch {
       setFailed((f) => ({ ...f, [game.appid]: L.steamLaunchOptsFail }));
-      return false;
+      return L.steamLaunchOptsFail;
     }
-    const r = take(await (on ? enableGame(game.appid, currentOpts) : disableGame(game.appid, currentOpts)), game.appid);
-    if (r.ok && r.launch_options !== undefined && r.launch_options !== currentOpts) {
-      if (!(await saveLaunchOptions(game.appid, r.launch_options))) {
-        setFailed((f) => ({ ...f, [game.appid]: L.steamSaveOptsFail }));
-        return false;
+    const r = take(await enableGame(game.appid, currentOpts), game.appid);
+    if (!r.ok) return reason(r, L.unknownError);
+    let verifiedOpts = currentOpts;
+    if (r.launch_options !== undefined && r.launch_options !== currentOpts) {
+      const saved = await saveLaunchOptions(game.appid, r.launch_options);
+      if (!saved.ok) {
+        const msg = r.pending_confirm ? L.steamSaveOptsPending(saved.errorKind) : L.steamSaveOptsFail;
+        setFailed((f) => ({ ...f, [game.appid]: msg }));
+        notify(L.toastLaunchSaveFailedTitle, msg);
+        return msg;
+      }
+      verifiedOpts = saved.actual ?? r.launch_options;
+    }
+    if (r.pending_confirm) {
+      const fin = take(await confirmLaunchOptions(game.appid, verifiedOpts), game.appid);
+      if (!fin.ok) {
+        const msg = reason(fin, L.steamSaveOptsPending("mismatch"));
+        notify(L.toastLaunchSaveFailedTitle, msg);
+        return msg;
       }
     }
-    return r.ok;
+    return "";
+  };
+
+  const applyLaunchArg = async (game: GameView, arg: string, enable: boolean) => {
+    if (argBusy || busy !== null) return;
+    setArgBusy(true);
+    try {
+      let currentOpts: string;
+      try {
+        currentOpts = await readLaunchOptions(game.appid);
+      } catch {
+        setFailed((f) => ({ ...f, [game.appid]: L.steamLaunchOptsFail }));
+        return;
+      }
+      const r = take(await setLaunchArg(game.appid, arg, enable, currentOpts), game.appid);
+      if (r.ok && r.launch_options !== undefined) {
+        let verifiedOpts = currentOpts;
+        if (r.launch_options !== currentOpts) {
+          const saved = await saveLaunchOptions(game.appid, r.launch_options);
+          if (!saved.ok) {
+            const msg = r.pending_confirm ? L.steamSaveOptsPending(saved.errorKind) : L.steamSaveOptsFail;
+            setFailed((f) => ({ ...f, [game.appid]: msg }));
+            return;
+          }
+          verifiedOpts = saved.actual ?? r.launch_options;
+        }
+        if (r.pending_confirm) {
+          const fin = take(await confirmLaunchOptions(game.appid, verifiedOpts), game.appid);
+          if (!fin.ok) {
+            setFailed((f) => ({ ...f, [game.appid]: reason(fin, L.steamSaveOptsPending("mismatch")) }));
+            return;
+          }
+        }
+        setRunningOpts({ appid: game.appid, opts: verifiedOpts });
+        const msg = enable ? L.launchArgAddedToast(arg) : L.launchArgRemovedToast(arg);
+        setArgNotice({ appid: game.appid, text: msg });
+        notify(PLUGIN_DISPLAY_NAME, msg);
+      }
+    } finally {
+      setArgBusy(false);
+    }
   };
 
   const toggle = async (game: GameView, on: boolean) => {
-    if (busy !== null) return;
+    if (busy !== null || argBusy) return;
     setBusy(game.appid);
-    await apply(game, on);
-    setBusy(null);
+    try {
+      await apply(game, on);
+    } finally {
+      setBusy(null);
+    }
   };
 
   const removeOld = async (game: GameView) => {
-    if (busy !== null) return;
+    if (busy !== null || argBusy) return;
     setBusy(game.appid);
-    const r = take(await removeManual(game.appid), game.appid);
-    setBusy(null);
-    if (r.ok) notify(PLUGIN_DISPLAY_NAME, L.removedOldToast(game.name));
+    try {
+      const r = take(await removeManual(game.appid), game.appid);
+      if (r.ok) notify(PLUGIN_DISPLAY_NAME, L.removedOldToast(game.name));
+    } finally {
+      setBusy(null);
+    }
   };
 
   const uninstallAll = async () => {
-    if (busy !== null || !state) return;
+    if (busy !== null || argBusy || !state) return;
     const list = state.games.filter((g) => g.installed);
     setBusy(-1);
     let n = 0;
     let incomplete = false;
-    for (const g of list) {
-      setBulk(`${++n}/${list.length}`);
-      if (!(await apply(g, false))) incomplete = true;
+    try {
+      for (const g of list) {
+        setBulk(`${++n}/${list.length}`);
+        if (await apply(g, false)) incomplete = true;
+      }
+    } finally {
+      setBulk("");
+      setBusy(null);
     }
-    setBulk("");
-    setBusy(null);
     notify(PLUGIN_DISPLAY_NAME, incomplete ? L.uninstallAllIncompleteToast : L.uninstallAllDoneToast(n));
   };
 
+  const [legacyNotice, setLegacyNotice] = React.useState("");
+
   const cleanLegacy = async () => {
-    if (busy !== null || !state) return;
+    if (busy !== null || argBusy || !state) return;
     setBusy(-1);
-    const preserved: string[] = [];
-    for (const appid of state.legacy) {
-      const currentOpts = await readLaunchOptions(appid).catch(() => null);
-      if (currentOpts === null) continue;
-      const r = take(await cleanupLegacy(appid, currentOpts));
-      if (r.ok && r.launch_options !== undefined && r.launch_options !== currentOpts) {
-        await saveLaunchOptions(appid, r.launch_options);
+    setLegacyNotice("");
+    const preserved = new Set<string>();
+    const unresolvedNotes: string[] = [];
+    let incomplete = false;
+    let launchFail = false;
+    try {
+      for (const appid of state.legacy) {
+        const currentOpts = await readLaunchOptions(appid).catch(() => null);
+        if (currentOpts === null) {
+          incomplete = true;
+          launchFail = true;
+          continue;
+        }
+        const r = take(await cleanupLegacy(appid, currentOpts), appid);
+        if (!r.ok) {
+          incomplete = true;
+          if (r.error) unresolvedNotes.push(r.error);
+          continue;
+        }
+        if (r.kept?.length) r.kept.forEach((f) => preserved.add(f));
+        if (r.unresolved) {
+          incomplete = true;
+          if (r.message) unresolvedNotes.push(r.message);
+        }
+        let verifiedOpts = currentOpts;
+        if (r.launch_options !== undefined && r.launch_options !== currentOpts) {
+          const saved = await saveLaunchOptions(appid, r.launch_options);
+          if (!saved.ok) {
+            incomplete = true;
+            launchFail = true;
+            const msg = L.steamSaveOptsPending(saved.errorKind);
+            setFailed((f) => ({ ...f, [appid]: msg }));
+            notify(L.toastLaunchSaveFailedTitle, msg);
+            continue;
+          }
+          verifiedOpts = saved.actual ?? r.launch_options;
+        }
+        if (r.pending_confirm) {
+          const fin = take(await confirmCleanupLegacy(appid, verifiedOpts), appid);
+          if (!fin.ok) {
+            incomplete = true;
+            launchFail = true;
+          }
+        }
       }
-      if (r.ok && r.kept?.length) preserved.push(...r.kept);
+    } finally {
+      setBusy(null);
     }
-    setBusy(null);
-    if (preserved.length) notify(PLUGIN_DISPLAY_NAME, L.legacyKeptToast(preserved.join(L.listSep)));
+    const keptList = Array.from(preserved);
+    const uniqueNotes = Array.from(new Set(unresolvedNotes));
+    if (uniqueNotes.length) setLegacyNotice(uniqueNotes.join(" "));
+    if (keptList.length && uniqueNotes.length) {
+      notify(PLUGIN_DISPLAY_NAME, L.legacyConflictToast(keptList.join(L.listSep)));
+    } else if (keptList.length) {
+      notify(PLUGIN_DISPLAY_NAME, L.legacyKeptToast(keptList.join(L.listSep)));
+    } else if (incomplete) {
+      notify(launchFail ? L.toastLaunchSaveFailedTitle : PLUGIN_DISPLAY_NAME, uniqueNotes[0] || L.pendingCleanupIncompleteToast);
+    }
+  };
+
+  const cleanNativeResidual = async () => {
+    if (busy !== null || argBusy || !state?.native_residual?.length) return;
+    setBusy(-1);
+    let cleaned = 0;
+    let incomplete = false;
+    try {
+      for (const item of state.native_residual) {
+        if (!(await finishStagedDisable(item.appid))) cleaned += 1;
+        else incomplete = true;
+      }
+    } finally {
+      setBusy(null);
+    }
+    notify(
+      PLUGIN_DISPLAY_NAME,
+      incomplete ? L.nativeResidualIncompleteToast : L.nativeResidualCleanedToast(cleaned),
+    );
+  };
+
+  const cleanPendingCleanups = async () => {
+    if (busy !== null || argBusy || !state?.pending_cleanups?.length) return;
+    setBusy(-1);
+    let cleaned = 0;
+    let incomplete = false;
+    try {
+      for (const item of state.pending_cleanups) {
+        if (item.kind === "sync") {
+          // Always re-read live Steam launch options and merge ONLY the plugin delta so user edits are never overwritten
+          const currentOpts = await readLaunchOptions(item.appid).catch(() => null);
+          if (currentOpts === null) {
+            incomplete = true;
+            setFailed((f) => ({ ...f, [item.appid]: L.steamLaunchOptsFail }));
+            notify(L.toastLaunchSaveFailedTitle, L.steamLaunchOptsFail);
+            continue;
+          }
+          const r = take(await retryLaunchSync(item.appid, currentOpts), item.appid);
+          if (!r.ok) {
+            incomplete = true;
+            notify(L.toastLaunchSaveFailedTitle, reason(r, L.unknownError));
+            continue;
+          }
+          const target = r.launch_options ?? currentOpts;
+          let verifiedOpts = currentOpts;
+          if (target !== currentOpts) {
+            const saved = await saveLaunchOptions(item.appid, target);
+            if (!saved.ok) {
+              incomplete = true;
+              const msg = L.steamSaveOptsPending(saved.errorKind);
+              setFailed((f) => ({ ...f, [item.appid]: msg }));
+              notify(L.toastLaunchSaveFailedTitle, msg);
+              continue;
+            }
+            verifiedOpts = saved.actual ?? target;
+          }
+          if (r.pending_confirm) {
+            const fin = take(await confirmLaunchOptions(item.appid, verifiedOpts), item.appid);
+            if (fin.ok) cleaned += 1;
+            else incomplete = true;
+          } else {
+            cleaned += 1;
+          }
+        } else {
+          if (!(await finishStagedDisable(item.appid))) cleaned += 1;
+          else incomplete = true;
+        }
+      }
+    } finally {
+      setBusy(null);
+    }
+    notify(
+      PLUGIN_DISPLAY_NAME,
+      incomplete ? L.pendingCleanupIncompleteToast : L.pendingCleanupDoneToast(cleaned),
+    );
   };
 
   const rescan = async () => {
@@ -649,20 +941,29 @@ const Content: React.FC = () => {
     setSharpMoving(value === null ? null : { appid: g.appid, value });
     sharpTimer.current = setTimeout(async () => {
       sharpTimer.current = null;
+      if (lastState && !lastState.games.some((x) => x.appid === g.appid && x.installed && !x.pending_uninstall)) {
+        setSharpMoving((m) => (m?.appid === g.appid ? null : m));
+        return;
+      }
       take(await setSharpness(g.appid, value), g.appid);
       setSharpMoving((m) => (m && m.appid === g.appid && m.value === value ? null : m));
     }, wait);
   };
 
-  const restartNow = (g: GameView) =>
+  const restartNow = (g: GameView) => {
+    if (restarting) return;
     confirmAction(L.restartConfirmTitle(g.name), L.restartConfirmDesc, L.restartConfirmOk, L.cancel, async () => {
       setRestarting(true);
-      note(`Restart now: closing ${g.appid}`);
-      const ok = await restartGame(g.appid, () => !!DFL.Router.MainRunningApp);
-      note(ok ? `Restart now: started ${g.appid} again` : `Restart now: ${g.appid} didn't close`);
-      setRestarting(false);
-      if (!ok) notify(PLUGIN_DISPLAY_NAME, L.restartFailedToast(g.name));
+      try {
+        note(`Restart now: closing ${g.appid}`);
+        const ok = await restartGame(g.appid, () => !!DFL.Router.MainRunningApp);
+        note(ok ? `Restart now: started ${g.appid} again` : `Restart now: ${g.appid} didn't close`);
+        if (!ok) notify(PLUGIN_DISPLAY_NAME, L.restartFailedToast(g.name));
+      } finally {
+        setRestarting(false);
+      }
     });
+  };
 
   const wrap = (body: React.ReactNode) => (
     <div className="ds4-root" lang={L.langAttr} ref={rootRef} onFocus={onFocusReveal}>
@@ -698,12 +999,19 @@ const Content: React.FC = () => {
         <CheckPage
           appid={checkId}
           L={L}
+          onMutated={refresh}
           onFix={async () => {
-            if (!g || busy !== null) return;
+            if (!g || busy !== null || argBusy) return "";
             setBusy(g.appid);
-            if (g.installed) await apply(g, false);
-            await apply({ ...g, installed: false }, true);
-            setBusy(null);
+            try {
+              if (g.installed) {
+                const offErr = await apply(g, false);
+                if (offErr) return offErr;
+              }
+              return await apply({ ...g, installed: false }, true);
+            } finally {
+              setBusy(null);
+            }
           }}
         />
       </DFL.Focusable>,
@@ -735,7 +1043,7 @@ const Content: React.FC = () => {
                   state.optiscaler,
                   state.native_vk_ready ? "fsr4up-vk 4.1.2" : "Proton Lite",
                   state.unity_bridge ? `Unity Bridge ${state.unity_bridge}` : "",
-                  "REFramework 01481",
+                  "REFramework 01482",
                 ]
                   .filter(Boolean)
                   .join(" · ")}
@@ -756,19 +1064,21 @@ const Content: React.FC = () => {
             L.creditCompatDesc(state.compat_count, state.compat_bridges, state.compat_date, state.compat_rules),
           )}
           {infoRow(L.creditLicenseTitle, L.creditLicenseDesc)}
+          {infoRow(L.creditEditionSwitchTitle, L.creditEditionSwitchDesc)}
         </DFL.PanelSection>
       </DFL.Focusable>,
     );
   }
 
   const settings = state.settings;
+  const experimentalOn = Boolean(settings.experimental);
   const dl = state.download;
   const installed = state.games.filter((g) => g.installed);
-  const library = state.games.filter(listed);
+  const library = state.games.filter((g) => listed(g, experimentalOn));
   const available = library.filter((g) => !g.installed);
   const running = DFL.Router.MainRunningApp;
   const current = running ? state.games.find((g) => g.appid === runningAppid) : undefined;
-  const activeCount = state.games.filter((g) => g.installed && g.verdict === "lite").length;
+  const activeCount = state.games.filter((g) => g.installed && !g.pending_uninstall && g.verdict === "lite").length;
   const compatTotal = state.compat_total ?? (state.compat_count || 0) + (state.compat_bridges || 0);
   const overlaySizeVal = ["small", "medium", "large", "max"].includes(settings.overlay_size)
     ? settings.overlay_size
@@ -780,9 +1090,11 @@ const Content: React.FC = () => {
     const moving = sharpMoving?.appid === g.appid ? sharpMoving.value : undefined;
     const value = moving ?? g.sharpness ?? null;
     const showNl = Boolean(g.fsr4_nl || g.non_linear);
+    const showUeDx11 = Boolean(g.ue_dx11 || g.ue_dx11_fix);
     const nlMode = g.fsr4_nl || "auto";
     const nlModeLabel = nlMode === "srgb" ? "sRGB" : nlMode === "pq" ? "PQ" : "Color Space";
     const nlKey = nlMode === "srgb" ? "FsrNonLinearSRGB" : nlMode === "pq" ? "FsrNonLinearPQ" : "FsrNonLinearColorSpace";
+    const locked = busy !== null || argBusy;
     return (
       <>
         <div className="ds4-sect">{L.quickTuningHeader}</div>
@@ -791,8 +1103,12 @@ const Content: React.FC = () => {
             <DFL.ToggleField
               label={L.customSharpness}
               checked={value !== null}
+              disabled={locked}
               description={value === null ? L.sharpnessOffDesc : L.sharpnessOnDesc}
-              onChange={(on) => sharpen(g, on ? SHARPNESS_START : null)}
+              onChange={(on) => {
+                if (busy !== null || argBusy) return;
+                sharpen(g, on ? SHARPNESS_START : null);
+              }}
             />
           </DFL.PanelSectionRow>
           {value !== null && (
@@ -804,8 +1120,12 @@ const Content: React.FC = () => {
                 max={100}
                 step={5}
                 showValue
+                disabled={locked}
                 valueSuffix="%"
-                onChange={(v) => sharpen(g, v / 100, 400)}
+                onChange={(v) => {
+                  if (busy !== null || argBusy) return;
+                  sharpen(g, v / 100, 400);
+                }}
               />
             </DFL.PanelSectionRow>
           )}
@@ -814,11 +1134,57 @@ const Content: React.FC = () => {
               <DFL.ToggleField
                 label={L.nonLinearLabel(nlModeLabel)}
                 checked={!!g.non_linear}
+                disabled={locked}
                 description={g.non_linear ? L.nonLinearOnDesc(nlKey) : L.nonLinearOffDesc}
-                onChange={async (on) => take(await setNonLinear(g.appid, on), g.appid)}
+                onChange={async (on) => {
+                  if (busy !== null || argBusy) return;
+                  setBusy(g.appid);
+                  try {
+                    take(await setNonLinear(g.appid, on), g.appid);
+                  } finally {
+                    setBusy(null);
+                  }
+                }}
               />
             </DFL.PanelSectionRow>
           )}
+          {showUeDx11 && (
+            <DFL.PanelSectionRow key="ue-dx11-toggle">
+              <DFL.ToggleField
+                label={L.ueDx11FixLabel}
+                checked={!!g.ue_dx11_fix}
+                disabled={locked}
+                description={g.ue_dx11_fix ? L.ueDx11FixOnDesc : L.ueDx11FixOffDesc}
+                onChange={async (on) => {
+                  if (busy !== null || argBusy) return;
+                  setBusy(g.appid);
+                  try {
+                    const r = take(await setUeDx11Fix(g.appid, on), g.appid);
+                    if (!r.ok) notify(PLUGIN_DISPLAY_NAME, reason(r, L.unknownError));
+                  } finally {
+                    setBusy(null);
+                  }
+                }}
+              />
+            </DFL.PanelSectionRow>
+          )}
+          <DFL.PanelSectionRow key="overlay-menu-toggle">
+            <DFL.ToggleField
+              label={L.overlayMenuLabel}
+              checked={g.overlay_menu ?? !g.ubisoft}
+              disabled={locked}
+              description={(g.overlay_menu ?? !g.ubisoft) ? L.overlayMenuOnDesc : L.overlayMenuOffDesc}
+              onChange={async (on) => {
+                if (busy !== null || argBusy) return;
+                setBusy(g.appid);
+                try {
+                  take(await setOverlayMenu(g.appid, on), g.appid);
+                } finally {
+                  setBusy(null);
+                }
+              }}
+            />
+          </DFL.PanelSectionRow>
         </DFL.PanelSection>
       </>
     );
@@ -835,11 +1201,16 @@ const Content: React.FC = () => {
               label={L.unityBridgeLabel}
               description={L.unityBridgeDesc}
               checked={enabled}
-              disabled={busy !== null}
+              disabled={busy !== null || argBusy}
               onChange={async (on) => {
+                if (busy !== null || argBusy) return;
                 setBusy(g.appid);
-                take(await setUnityBridge(g.appid, on), g.appid);
-                setBusy(null);
+                try {
+                  const r = take(await setUnityBridge(g.appid, on), g.appid);
+                  if (!r.ok) notify(PLUGIN_DISPLAY_NAME, reason(r, L.unknownError));
+                } finally {
+                  setBusy(null);
+                }
               }}
             />
           </DFL.PanelSectionRow>
@@ -849,11 +1220,15 @@ const Content: React.FC = () => {
                 label={L.unityForceTaaLabel}
                 description={L.unityForceTaaDesc}
                 checked={!!g.unity_force_taa}
-                disabled={busy !== null}
+                disabled={busy !== null || argBusy}
                 onChange={async (on) => {
+                  if (busy !== null || argBusy) return;
                   setBusy(g.appid);
-                  take(await setUnityForceTaa(g.appid, on), g.appid);
-                  setBusy(null);
+                  try {
+                    take(await setUnityForceTaa(g.appid, on), g.appid);
+                  } finally {
+                    setBusy(null);
+                  }
                 }}
               />
             </DFL.PanelSectionRow>
@@ -913,7 +1288,7 @@ const Content: React.FC = () => {
           : liteMissingNative
             ? ["warn", L.pillLiteEdition]
             : current.installed
-              ? (livePill(now?.status, L) ?? chipFor(current, L))
+              ? ((!current.pending_uninstall ? livePill(now?.status, L) : null) ?? chipFor(current, L))
               : current.hdr === "luma"
                 ? ["warn", L.pillLumaReady]
                 : isUnityCandidate
@@ -929,7 +1304,7 @@ const Content: React.FC = () => {
             ? L.liteEditionNativeNote
             : current.manual_optiscaler && !current.installed
               ? L.manualOptiNote
-              : current.installed && now?.detail
+              : current.installed && !current.pending_uninstall && now?.detail
                 ? now.detail
                 : current.installed && current.detail
                   ? current.detail
@@ -991,7 +1366,7 @@ const Content: React.FC = () => {
           <DFL.DialogButton
             onGamepadFocus={keepInView}
             className={`ds4-primary${current.installed ? " quiet" : ""}`}
-            disabled={!current.installed && !canInstall}
+            disabled={busy !== null || argBusy || (!current.installed && !canInstall)}
             onClick={() => toggle(current, !current.installed)}
           >
             {busy === current.appid ? L.working : installBtnText}
@@ -1001,20 +1376,43 @@ const Content: React.FC = () => {
           <DFL.DialogButton
             onGamepadFocus={keepInView}
             className={`ds4-primary${blocked ? "" : " next"}`}
+            disabled={busy !== null || argBusy}
             onClick={() => removeOld(current)}
           >
             {busy === current.appid ? L.working : L.removeOldOptiBtn}
           </DFL.DialogButton>
         )}
-        {current.installed && now?.status === "restart" && (
+        {current.installed && !current.pending_uninstall && now?.status === "restart" && (
           <DFL.DialogButton
             onGamepadFocus={keepInView}
             className={`ds4-primary${blocked ? "" : " next"}`}
+            disabled={restarting}
             onClick={() => restartNow(current)}
           >
             {restarting ? L.restartingBtn : L.restartNowBtn}
           </DFL.DialogButton>
         )}
+        {!blocked &&
+          !current.native_vk &&
+          !current.pending_uninstall &&
+          current.recommended_arg &&
+          runningOpts?.appid === current.appid &&
+          !hasLaunchArg(runningOpts.opts, current.recommended_arg) && (
+            <>
+              <DFL.DialogButton
+                onGamepadFocus={keepInView}
+                className={`ds4-primary next${current.recommended_arg_required ? "" : " quiet"}`}
+                disabled={argBusy || busy !== null}
+                onClick={() => applyLaunchArg(current, current.recommended_arg!, true)}
+              >
+                {argBusy
+                  ? L.updatingLaunchArgBtn
+                  : L.addLaunchArgBtn(current.recommended_arg, !!current.recommended_arg_required)}
+              </DFL.DialogButton>
+              <div className="ds4-tipbox">{L.addLaunchArgRestartHint}</div>
+            </>
+          )}
+        {argNotice?.appid === current.appid && <div className="ds4-note good">{argNotice.text}</div>}
         {failed[current.appid] && <div className="ds4-note bad">{failed[current.appid]}</div>}
         <div
           className={`ds4-note${now?.status === "inactive" || (!current.installed && current.turned_off) ? " bad" : ""}`}
@@ -1123,6 +1521,7 @@ const Content: React.FC = () => {
             </>
           }
           checked
+          disabled={busy !== null || argBusy}
           onChange={(on) => {
             if (!on) toggle(g, false);
           }}
@@ -1192,10 +1591,12 @@ const Content: React.FC = () => {
   const showUnitySection =
     !!current &&
     !current.native_vk &&
+    !current.pending_uninstall &&
     !current.anticheat &&
     !current.broken &&
     !!current.unity &&
-    (!current.upscalers.length || !!current.unity_bridge);
+    ((current.installed && !!current.unity_bridge) ||
+      (experimentalOn && (!current.upscalers.length || !!current.unity_bridge)));
 
   const tabsBar = (
     <div className="ds4-tabs-wrap">
@@ -1245,8 +1646,70 @@ const Content: React.FC = () => {
                   <div className="ds4-note" style={{ marginBottom: 10 }}>
                     {L.cleanLegacyDesc(state.legacy.length)}
                   </div>
-                  <DFL.DialogButton onGamepadFocus={keepInView} className="ds4-primary" onClick={cleanLegacy}>
+                  {legacyNotice && (
+                    <div className="ds4-note bad" style={{ marginBottom: 10 }}>
+                      {legacyNotice}
+                    </div>
+                  )}
+                  <DFL.DialogButton
+                    onGamepadFocus={keepInView}
+                    className="ds4-primary"
+                    disabled={busy !== null || argBusy}
+                    onClick={cleanLegacy}
+                  >
                     {busy === -1 ? L.cleaning : L.cleanNow}
+                  </DFL.DialogButton>
+                </div>
+              </DFL.PanelSectionRow>
+            </DFL.PanelSection>
+          )}
+
+          {state.native_residual && state.native_residual.length > 0 && (
+            <DFL.PanelSection>
+              <DFL.PanelSectionRow>
+                <div className="ds4-card warn">
+                  <div className="ds4-cardlabel">{L.beforeStart}</div>
+                  <div className="ds4-game">{L.nativeResidualTitle}</div>
+                  <div className="ds4-note" style={{ marginBottom: 10 }}>
+                    {L.nativeResidualDesc(
+                      state.native_residual.length,
+                      state.native_residual.map((x) => x.name).join(L.listSep),
+                    )}
+                  </div>
+                  <DFL.DialogButton
+                    onGamepadFocus={keepInView}
+                    className="ds4-primary"
+                    disabled={busy !== null || argBusy}
+                    onClick={cleanNativeResidual}
+                  >
+                    {busy === -1 ? L.cleaning : L.cleanNativeResidualBtn}
+                  </DFL.DialogButton>
+                </div>
+              </DFL.PanelSectionRow>
+            </DFL.PanelSection>
+          )}
+
+          {state.pending_cleanups && state.pending_cleanups.length > 0 && (
+            <DFL.PanelSection>
+              <DFL.PanelSectionRow>
+                <div className="ds4-card warn">
+                  <div className="ds4-cardlabel">{L.beforeStart}</div>
+                  <div className="ds4-game">{L.pendingCleanupTitle}</div>
+                  <div className="ds4-note" style={{ marginBottom: 10 }}>
+                    {L.pendingCleanupDesc(
+                      state.pending_cleanups.length,
+                      state.pending_cleanups.map((x) => x.name).join(L.listSep),
+                      state.pending_cleanups.some((x) => x.kind === "sync"),
+                      state.pending_cleanups.some((x) => x.kind !== "sync"),
+                    )}
+                  </div>
+                  <DFL.DialogButton
+                    onGamepadFocus={keepInView}
+                    className="ds4-primary"
+                    disabled={busy !== null || argBusy}
+                    onClick={cleanPendingCleanups}
+                  >
+                    {busy === -1 ? L.cleaning : L.retryPendingCleanupBtn}
                   </DFL.DialogButton>
                 </div>
               </DFL.PanelSectionRow>
@@ -1268,7 +1731,7 @@ const Content: React.FC = () => {
                     <DFL.DialogButton
                       onGamepadFocus={keepInView}
                       className="ds4-primary quiet"
-                      onClick={async () => take(await cancelDownload())}
+                      onClick={async () => take(await cancelDownload(), "download")}
                     >
                       {L.cancelDownload}
                     </DFL.DialogButton>
@@ -1276,12 +1739,22 @@ const Content: React.FC = () => {
                     <DFL.DialogButton
                       onGamepadFocus={keepInView}
                       className="ds4-primary"
-                      onClick={async () => take(await downloadAssets(), "download")}
+                      onClick={async () => {
+                        const prevDl = dl;
+                        setState({ ...state, download: { ...dl, state: "running", error: "" } });
+                        const r = take(await downloadAssets(), "download");
+                        if (!r.ok && !r.state) {
+                          setState({ ...(lastState ?? state), download: prevDl });
+                        }
+                      }}
                     >
                       {L.acceptAndDownload}
                     </DFL.DialogButton>
                   )}
-                  {dl.state === "error" && <div className="ds4-note bad">{L.lastDownloadFailed(dl.error)}</div>}
+                  {failed.download && <div className="ds4-note bad">{failed.download}</div>}
+                  {dl.state === "error" && dl.error && dl.error !== failed.download && (
+                    <div className="ds4-note bad">{L.lastDownloadFailed(dl.error)}</div>
+                  )}
                 </div>
               </DFL.PanelSectionRow>
             </DFL.PanelSection>
@@ -1291,7 +1764,7 @@ const Content: React.FC = () => {
             <DFL.PanelSectionRow>{gameCard()}</DFL.PanelSectionRow>
           </DFL.PanelSection>
 
-          {current?.installed && !current.native_vk && quickTuningRows(current)}
+          {current?.installed && !current.pending_uninstall && !current.native_vk && quickTuningRows(current)}
           {showUnitySection && current && unityBridgeRows(current)}
 
           {state.assets_ready && installed.length === 0 && !running && (
@@ -1401,21 +1874,21 @@ const Content: React.FC = () => {
                 label={L.languageLabel}
                 rgOptions={L.languageOptions.map(([data, label]) => ({ data, label }))}
                 selectedOption={settings.language || "auto"}
-                onChange={async (o) => take(await setSetting("language", o.data))}
+                onChange={async (o) => take(await setSetting("language", o.data), "settings")}
               />
             </DFL.PanelSectionRow>
             <DFL.PanelSectionRow key="set-toast">
               <DFL.ToggleField
                 label={L.sessionToastLabel}
                 checked={settings.session_toast}
-                onChange={async (on) => take(await setSetting("session_toast", on))}
+                onChange={async (on) => take(await setSetting("session_toast", on), "settings")}
               />
             </DFL.PanelSectionRow>
             <DFL.PanelSectionRow key="set-overlay">
               <DFL.ToggleField
                 label={L.overlayLabel}
                 checked={settings.overlay}
-                onChange={async (on) => take(await setSetting("overlay", on))}
+                onChange={async (on) => take(await setSetting("overlay", on), "settings")}
               />
             </DFL.PanelSectionRow>
             {settings.overlay && (
@@ -1424,7 +1897,7 @@ const Content: React.FC = () => {
                   label={L.overlaySizeLabel}
                   rgOptions={L.overlaySizes.map(([data, label]) => ({ data, label }))}
                   selectedOption={overlaySizeVal}
-                  onChange={async (o) => take(await setSetting("overlay_size", o.data))}
+                  onChange={async (o) => take(await setSetting("overlay_size", o.data), "settings")}
                 />
               </DFL.PanelSectionRow>
             )}
@@ -1434,7 +1907,7 @@ const Content: React.FC = () => {
                   label={L.overlayPosLabel}
                   rgOptions={L.overlayCorners.map(([data, label]) => ({ data, label }))}
                   selectedOption={settings.overlay_pos}
-                  onChange={async (o) => take(await setSetting("overlay_pos", o.data))}
+                  onChange={async (o) => take(await setSetting("overlay_pos", o.data), "settings")}
                 />
               </DFL.PanelSectionRow>
             )}
@@ -1442,9 +1915,35 @@ const Content: React.FC = () => {
               <DFL.ToggleField
                 label={L.watermarkLabel}
                 checked={settings.watermark}
-                onChange={async (on) => take(await setSetting("watermark", on))}
+                onChange={async (on) => take(await setSetting("watermark", on), "settings")}
               />
             </DFL.PanelSectionRow>
+            {failed.settings && (
+              <DFL.PanelSectionRow key="set-err">
+                <div className="ds4-note bad" style={{ padding: "0 14px 6px" }}>
+                  {failed.settings}
+                </div>
+              </DFL.PanelSectionRow>
+            )}
+          </DFL.PanelSection>
+
+          <div className="ds4-sect">{L.experimentalHeader}</div>
+          <DFL.PanelSection>
+            <DFL.PanelSectionRow key="set-exp">
+              <DFL.ToggleField
+                label={L.experimentalToggleLabel}
+                description={L.experimentalToggleDesc}
+                checked={experimentalOn}
+                onChange={async (on) => take(await setSetting("experimental", on), "settings")}
+              />
+            </DFL.PanelSectionRow>
+            {experimentalOn && (
+              <DFL.PanelSectionRow key="set-exp-note">
+                <div className="ds4-note soft" style={{ padding: "0 14px 6px", marginTop: 0 }}>
+                  {L.experimentalSummaryNote}
+                </div>
+              </DFL.PanelSectionRow>
+            )}
           </DFL.PanelSection>
 
           <div className="ds4-sect">{L.moreHeader}</div>
@@ -1525,7 +2024,9 @@ export default definePlugin(() => {
     hinted.delete(appid);
   };
 
-  const check = (appid: number, name: string, n = 0) =>
+  const check = (appid: number, name: string, n = 0) => {
+    const prev = watching.get(appid);
+    if (prev !== undefined) window.clearTimeout(prev);
     watching.set(
       appid,
       window.setTimeout(
@@ -1550,6 +2051,7 @@ export default definePlugin(() => {
         n < 36 ? 5000 : 30000,
       ),
     );
+  };
 
   const games = new Map<number, number>();
   const lifetime = SteamClient.GameSessions.RegisterForAppLifetimeNotifications(async (n) => {
@@ -1567,26 +2069,60 @@ export default definePlugin(() => {
         name = r.state?.games.find((g) => g.appid === id)?.name;
       }
       if (!toast) return;
+      unwatch(id);
       check(id, name || getL().currentGameFallback);
       return;
     }
 
-    const id = games.get(n.unAppID) ?? (await resolveRunning(n.unAppID)).appid ?? n.unAppID;
+    const cachedId = games.get(n.unAppID);
     games.delete(n.unAppID);
+    const id =
+      cachedId !== undefined && cachedId !== n.unAppID
+        ? cachedId
+        : ((await resolveRunning(n.unAppID)).appid ?? cachedId ?? n.unAppID);
     unwatch(id);
     note(`game ${id} closed: reading its launch options`);
     const options = await readLaunchOptions(id).catch(() => null);
     const res = await sessionEnded(n.unAppID, options);
     if (!res.managed) return;
     const L = getL();
-    if (res.turned_off && res.launch_options !== undefined) {
-      await saveLaunchOptions(id, res.launch_options);
-      notify(L.toastTurnedOffTitle, res.detail ?? L.toastTurnedOffFallback);
-    } else if (res.retry && res.launch_options !== undefined) {
-      await saveLaunchOptions(id, res.launch_options);
-      notify(L.toastRetryTitle, res.detail ?? L.toastRetryFallback);
-    } else if (res.verdict && !["lite", "unplayed"].includes(res.verdict)) {
-      notify(L.toastSessionInactiveTitle, res.detail ?? L.toastSessionInactiveFallback);
+
+    const syncSessionLaunchOpts = async (): Promise<boolean> => {
+      if (res.launch_options === undefined || res.launch_options === options) {
+        return true;
+      }
+      const saved = await saveLaunchOptions(id, res.launch_options);
+      if (!saved.ok) {
+        notify(L.toastLaunchSaveFailedTitle, L.steamSaveOptsPending(saved.errorKind));
+        return false;
+      }
+      if (res.pending_confirm) {
+        const fin = await confirmLaunchOptions(id, saved.actual ?? res.launch_options);
+        if (!fin.ok) {
+          notify(L.toastLaunchSaveFailedTitle, fin.error || L.steamSaveOptsPending("mismatch"));
+          return false;
+        }
+      }
+      return true;
+    };
+
+    try {
+      if (res.turned_off) {
+        if (await syncSessionLaunchOpts()) {
+          notify(L.toastTurnedOffTitle, res.detail ?? L.toastTurnedOffFallback);
+        }
+      } else if (res.retry) {
+        if (await syncSessionLaunchOpts()) {
+          notify(L.toastRetryTitle, res.detail ?? L.toastRetryFallback);
+        }
+      } else {
+        const synced = await syncSessionLaunchOpts();
+        if (synced && res.verdict && !["lite", "unplayed"].includes(res.verdict)) {
+          notify(L.toastSessionInactiveTitle, res.detail ?? L.toastSessionInactiveFallback);
+        }
+      }
+    } finally {
+      stateRefreshListeners.forEach((fn) => fn());
     }
   });
 

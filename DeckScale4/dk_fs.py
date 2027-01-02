@@ -222,16 +222,34 @@ def write_atomic(path, data, mode=None, *, no_links=None, strict_sync=False, fol
             existing = None
         if existing is not None and not stat.S_ISREG(existing.st_mode):
             raise UnsafePath(f"{leaf} is not a regular file")
+        names = []
+        try:
+            for name in os.listdir(folder):
+                if name.startswith(f".{leaf}.") and name.endswith(".tmp"):
+                    try:
+                        names.append((name, os.lstat(os.path.join(folder, name)).st_mtime))
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        for name in _orphans(names, leaf):
+            try:
+                os.remove(os.path.join(folder, name))
+            except OSError:
+                pass
         tmp_path = os.path.join(folder, tmp)
         try:
             with os.fdopen(os.open(tmp_path, flags, 0o600), "wb") as f:
                 _copy(data, f)
-            os.chmod(tmp_path, stat.S_IMODE(existing.st_mode) if existing and mode is None else mode or 0o644)
+            os.chmod(tmp_path, stat.S_IMODE(existing.st_mode) if existing and mode is None else (0o644 if mode is None else mode))
             with commit():
                 os.replace(tmp_path, target)
         finally:
             if os.path.lexists(tmp_path):
-                os.remove(tmp_path)
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
         return True
 
     dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | (os.O_NOFOLLOW if strict else 0)
@@ -242,6 +260,7 @@ def write_atomic(path, data, mode=None, *, no_links=None, strict_sync=False, fol
             raise UnsafePath(f"{_name(folder)} is a symbolic link") from e
         raise
     tmp_fd = -1
+    tmp_created = False
     try:
         try:
             existing = os.stat(leaf, dir_fd=dir_fd, follow_symlinks=False)
@@ -263,7 +282,8 @@ def write_atomic(path, data, mode=None, *, no_links=None, strict_sync=False, fol
                 pass  # someone else's file or already gone: never worth failing a write for
         uid, gid = owner or (lambda info: (info.st_uid, info.st_gid))(existing or os.fstat(dir_fd))
         tmp_fd = os.open(tmp, flags, 0o600, dir_fd=dir_fd)
-        os.fchmod(tmp_fd, stat.S_IMODE(existing.st_mode) if existing and mode is None else mode or 0o644)
+        tmp_created = True
+        os.fchmod(tmp_fd, stat.S_IMODE(existing.st_mode) if existing and mode is None else (0o644 if mode is None else mode))
         if (uid, gid) != (os.geteuid(), os.getegid()):
             try:
                 os.fchown(tmp_fd, uid, gid)
@@ -274,6 +294,7 @@ def write_atomic(path, data, mode=None, *, no_links=None, strict_sync=False, fol
             _copy(data, f)
         with commit():
             os.replace(tmp, leaf, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_created = False
         try:
             os.fsync(dir_fd)
         except OSError:
@@ -284,13 +305,16 @@ def write_atomic(path, data, mode=None, *, no_links=None, strict_sync=False, fol
             return False
         return True
     finally:
-        if tmp_fd >= 0:
-            os.close(tmp_fd)
         try:
-            os.unlink(tmp, dir_fd=dir_fd)
-        except FileNotFoundError:
-            pass
-        os.close(dir_fd)
+            if tmp_fd >= 0:
+                os.close(tmp_fd)
+            if tmp_created:
+                try:
+                    os.unlink(tmp, dir_fd=dir_fd)
+                except OSError:
+                    pass
+        finally:
+            os.close(dir_fd)
 
 
 def read_bytes(path, limit=MAX_JSON_BYTES, *, no_links=None):
@@ -300,20 +324,23 @@ def read_bytes(path, limit=MAX_JSON_BYTES, *, no_links=None):
     full = os.path.join(folder, leaf)
     flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
     dir_fd = None
-    if strict:
+    if not POSIX:  # Windows: check symlink & non-regular (directory) before os.open (which raises PermissionError on dirs)
+        if strict and os.path.islink(folder):
+            raise UnsafePath(f"{_name(folder)} is a symbolic link")
+        st_l = os.lstat(full)
+        if strict and stat.S_ISLNK(st_l.st_mode):
+            raise UnsafePath(f"{leaf} is a symbolic link")
+        st_f = st_l if strict else os.stat(full)
+        if not stat.S_ISREG(st_f.st_mode):
+            raise UnsafePath(f"{leaf} is not a regular file")
+    elif strict:
         flags |= getattr(os, "O_NOFOLLOW", 0)
-        if not POSIX:  # no O_NOFOLLOW on Windows
-            if os.path.islink(folder):
-                raise UnsafePath(f"{_name(folder)} is a symbolic link")
-            if stat.S_ISLNK(os.lstat(full).st_mode):
-                raise UnsafePath(f"{leaf} is a symbolic link")
-        else:
-            try:
-                dir_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
-            except OSError as e:
-                if not isinstance(e, FileNotFoundError) and os.path.islink(folder):
-                    raise UnsafePath(f"{_name(folder)} is a symbolic link") from e
-                raise
+        try:
+            dir_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except OSError as e:
+            if not isinstance(e, FileNotFoundError) and os.path.islink(folder):
+                raise UnsafePath(f"{_name(folder)} is a symbolic link") from e
+            raise
     try:
         fd = os.open(leaf, flags, dir_fd=dir_fd) if dir_fd is not None else os.open(full, flags)
     except OSError as e:
@@ -447,13 +474,14 @@ def load_json(path, default=None, limit=MAX_JSON_BYTES, *, validate=None, no_lin
     mode: of the files this read makes, and of an existing file (see the module's guarantees).
     empty_is_missing=False: an empty file is damaged (restored from the copy, else lost), not a first install."""
     copy = path + LAST_GOOD
+    oversized = False
     try:
         raw = read_bytes(path, limit, no_links=no_links)
         problem = None
     except FileNotFoundError:
         raw, problem = None, "missing"
     except Damaged as e:
-        raw, problem = None, f"{os.path.basename(path)}: {e}"
+        raw, problem, oversized = None, f"{os.path.basename(path)}: {e}", True
     if raw is not None and raw.strip():
         try:
             value = parse_json(raw, validate)
@@ -488,14 +516,40 @@ def load_json(path, default=None, limit=MAX_JSON_BYTES, *, validate=None, no_lin
     if good is None and problem == "missing":
         return Loaded(default, "lost", f"the file was missing; {copy_problem}")  # the damaged copy stays as it is
     # The damaged bytes are saved before anything else: the caller's next write replaces the file.
-    kept = _keep_damaged(path, raw, no_links) if raw is not None and raw.strip() else ""
+    if raw is not None and raw.strip():
+        kept = _keep_damaged(path, raw, no_links)
+    elif oversized and good is not None:
+        kept = _keep_damaged_oversized(path, no_links)
+    else:
+        kept = ""
     note = f" (kept as {kept})" if kept else ""
     if good is None:
         return Loaded(default, "lost", f"{problem}; {copy_problem}{note}", kept)
     detail = ("the file was missing" if problem == "missing" else problem) + note
-    restored = mode if mode is not None else None if os.path.lexists(path) else _mode_of(copy)
+    existing_regular = os.path.isfile(path) and not os.path.islink(path)
+    restored = mode if mode is not None else (None if existing_regular else _mode_of(copy))
     write_atomic(path, good[0], restored, no_links=no_links)  # one atomic step: never a moment without the file
     return Loaded(good[1], "recovered", detail, kept)
+
+
+def _keep_damaged_oversized(path, no_links):
+    """Quarantine an oversized file as <file>.corrupt-<time> before recovery overwrites it (prefers O(1) hardlink)."""
+    aside = f"{path}.corrupt-{_stamp()}"
+    try:
+        os.link(path, aside)
+        try:
+            _harden(aside, 0o600, no_links)
+        except OSError:
+            pass
+        return os.path.basename(aside)
+    except OSError:
+        pass
+    try:
+        with open(path, "rb") as src:
+            write_atomic(aside, src, 0o600, no_links=no_links)
+        return os.path.basename(aside)
+    except OSError:
+        return ""
 
 
 def _keep_damaged(path, raw, no_links):

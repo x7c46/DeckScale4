@@ -23,6 +23,7 @@ import stat
 import threading
 import time
 import zipfile
+import zlib
 
 import dk_fs
 import dk_net
@@ -53,6 +54,27 @@ def version_tuple(value):
     if not isinstance(value, str) or not _VERSION.fullmatch(value):
         raise UpdateError(_t("版本号必须是标准的 X.Y.Z 格式。", "The version must be a stable X.Y.Z number."))
     return tuple(int(part) for part in value.split("."))
+
+
+_ZIP_VER_PART = re.compile(r"^(0|[1-9][0-9]{0,5})$")
+
+
+def _parse_zip_version(value):
+    """Parse a strict numeric dot-separated version from a release ZIP filename into an integer tuple, or None."""
+    if not isinstance(value, str) or not value:
+        return None
+    parts = value.split(".")
+    if not 2 <= len(parts) <= 4:
+        return None
+    if not all(_ZIP_VER_PART.fullmatch(p) for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def _version_lt(left, right):
+    """Compare two integer version tuples semantically (padding shorter tuples with zeros)."""
+    width = max(len(left), len(right))
+    return left + (0,) * (width - len(left)) < right + (0,) * (width - len(right))
 
 
 def _download_parts(text, home):
@@ -88,10 +110,12 @@ class Updates:
                  max_members=1024, logger=None, flags=None):
         """repo: 'owner/name'; folder: top-level folder inside ZIP ('DeckScale4');
         asset_prefix: release ZIP prefix (e.g. 'DeckScale4'); variant: 'full' or 'lite'."""
+        if variant not in ("full", "lite"):
+            raise ValueError(f"variant must be 'full' or 'lite', got {variant!r}")
         self.repo = repo
         self.folder = folder
         self.asset_prefix = asset_prefix
-        self.variant = "full" if variant == "full" else "lite"
+        self.variant = variant
         self.plugin_name = plugin_name
         self.package_name = package_name
         self.current = current
@@ -272,7 +296,7 @@ class Updates:
         try:
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 self._validate(archive, version)
-        except zipfile.BadZipFile as e:
+        except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError) as e:
             raise UpdateError(_t("下载的安装包不是有效的 ZIP 文件。", "The downloaded release is not a valid ZIP.")) from e
 
     def _validate(self, archive, version):
@@ -282,6 +306,7 @@ class Updates:
         prefix = self.folder + "/"
         seen_files = set()
         seen_dirs = set()
+        explicit_dirs = set()
         total_expanded = 0
         found_required = {}
 
@@ -305,9 +330,14 @@ class Updates:
                     if any(p in ("", ".", "..") for p in parts):
                         raise UpdateError(_t("安装包包含非法目录路径。", "The release ZIP contains an unsafe directory path."))
                     low = drel.lower()
-                    if low in seen_files:
-                        raise UpdateError(_t("安装包存在文件与目录重名冲突。", "The release ZIP has a file/folder clash."))
-                    seen_dirs.add(low)
+                    if low in explicit_dirs:
+                        raise UpdateError(_t("安装包存在重复目录条目。", "The release ZIP has duplicate directory entries."))
+                    explicit_dirs.add(low)
+                    for idx in range(1, len(parts) + 1):
+                        parent = "/".join(parts[:idx]).lower()
+                        if parent in seen_files:
+                            raise UpdateError(_t("安装包存在文件与目录重名冲突。", "The release ZIP has a file/folder clash."))
+                        seen_dirs.add(parent)
                 continue
             parts = rel.split("/")
             if any(p in ("", ".", "..") for p in parts):
@@ -366,9 +396,9 @@ class Updates:
         if self.flags is not None and pmeta.get("flags") != self.flags:
             raise UpdateError(_t("安装包权限标志发生变化，已拒绝自动保存。", "The release ZIP requests different plugin flags."))
         zip_variant = pmeta.get("variant")
-        if zip_variant and zip_variant != self.variant:
-            raise UpdateError(_t("安装包版本类型（Full / Lite）与当前插件不一致。",
-                                 "The release ZIP edition (Full / Lite) does not match this install."))
+        if zip_variant != self.variant:
+            raise UpdateError(_t("安装包版本类型（Full / Lite）缺失或与当前插件不一致。",
+                                 "The release ZIP edition (Full / Lite) is missing or does not match this install."))
 
     @contextlib.contextmanager
     def _commit(self):
@@ -386,11 +416,18 @@ class Updates:
         self.validate(data, release["version"])
         return True
 
-    def _cleanup_old_zips(self, keep_name):
-        """Remove older downloaded ZIP packages of this plugin (including pre-rebrand FSR4Lite-On-SteamOS ZIPs)
-        from ~/Downloads while leaving keep_name and all other files untouched."""
+    def _cleanup_old_zips(self, keep_name, current_version=None):
+        """Remove older downloaded ZIP packages of this plugin matching ONLY the current edition (full or lite)
+        and STRICTLY lower semantic version than current_version (never deleting equal, higher, opposite-edition,
+        unparseable, symlink, or unrelated files)."""
         prefixes = "|".join(re.escape(p) for p in dict.fromkeys((self.asset_prefix, "FSR4Lite-On-SteamOS")))
-        pat = re.compile(rf"^(?:{prefixes})-[0-9]+(?:\.[0-9]+)+-(?:full|lite)\.zip$", re.I)
+        pat = re.compile(rf"^(?:{prefixes})-([0-9]+(?:\.[0-9]+)+)-{re.escape(self.variant)}\.zip$", re.I)
+        if current_version is None:
+            km = pat.fullmatch(keep_name or "")
+            current_version = km.group(1) if km else ""
+        target_ver = _parse_zip_version(current_version)
+        if target_ver is None:
+            return []
         folder = downloads_dir(self.home)
         removed = []
         try:
@@ -398,7 +435,13 @@ class Updates:
         except OSError:
             return removed
         for name in names:
-            if name == keep_name or not pat.match(name):
+            if name == keep_name:
+                continue
+            m = pat.fullmatch(name)
+            if not m:
+                continue
+            cand_ver = _parse_zip_version(m.group(1))
+            if cand_ver is None or not _version_lt(cand_ver, target_ver):
                 continue
             p = os.path.join(folder, name)
             try:
@@ -411,7 +454,14 @@ class Updates:
 
     def _save(self, release, fetch):
         name = release["name"]
-        path = os.path.join(downloads_dir(self.home), name)
+        folder = downloads_dir(self.home)
+        path = os.path.join(folder, name)
+        if (os.path.islink(folder) or (os.path.exists(folder) and not os.path.isdir(folder))
+                or os.path.islink(path) or os.path.isdir(path)):
+            raise UpdateError(_t(
+                "Downloads 目标路径不安全（符号链接或同名目录），已拒绝保存安装包。",
+                "Refused to save the release ZIP because the destination in Downloads is a symlink or directory.",
+            ))
 
         def existing():
             try:
@@ -468,7 +518,7 @@ class Updates:
                     f"无法保存到 Downloads 目录（{e.strerror or type(e).__name__}）。",
                     f"Could not save the release ZIP to Downloads ({e.strerror or type(e).__name__}).",
                 )) from e
-            cleaned_old = self._cleanup_old_zips(release["name"])
+            cleaned_old = self._cleanup_old_zips(release["name"], release["version"])
             if cleaned_old:
                 self._log(f"cleaned old release ZIP(s) in Downloads: {', '.join(cleaned_old)}")
             self._log(f"{release['version']} ({self.variant}) saved to Downloads ({release['size']} bytes)")

@@ -7,11 +7,11 @@
 import os
 import re
 
-_KV = re.compile(r'"([^"]+)"\s+"([^"]*)"')
+_KV = re.compile(r'"((?:\\.|[^"\\])*)"\s+"((?:\\.|[^"\\])*)"')
 
 
 def _values(text, key):
-    return [v for k, v in _KV.findall(text) if k.lower() == key]
+    return [v.replace('\\"', '"') for k, v in _KV.findall(text) if k.lower() == key]
 
 
 def libraries(steam_root):
@@ -40,7 +40,7 @@ def library_apps(steam_root):
         return {}
     out = {}
     # each library block: "path" "<root>" ... "apps" { "<appid>" "<size>" ... }
-    for block in re.split(r'(?=^\s*"path"\s)', text, flags=re.M)[1:]:
+    for block in re.split(r'(?=^\s*"path"\s)', text, flags=re.M | re.I)[1:]:
         path = _values(block, "path")
         apps = re.search(r'"apps"\s*\{([^}]*)\}', block, re.I)
         if path and apps:
@@ -52,6 +52,7 @@ def library_apps(steam_root):
 def _binary_map(data, i):
     """One map of Steam's binary VDF (shortcuts.vdf) from offset i: (dict with lower-case keys, offset after it)."""
     out = {}
+    n = len(data)
     while data[i] != 0x08:
         kind, end = data[i], data.index(b"\0", i + 1)
         key, i = data[i + 1:end].decode("utf-8", "replace").lower(), end + 1
@@ -60,9 +61,24 @@ def _binary_map(data, i):
         elif kind == 0x01:
             end = data.index(b"\0", i)
             out[key], i = data[i:end].decode("utf-8", "replace"), end + 1
-        elif kind == 0x02:
-            # read unsigned: Steam's client and its app ids for shortcuts are the unsigned 32-bit value
+        elif kind in (0x02, 0x03, 0x05):
+            # 0x02 uint32 (appids are unsigned 32-bit), 0x03 float32, 0x05 ptr
+            if i + 4 > n:
+                raise ValueError("truncated binary VDF 32-bit field")
             out[key], i = int.from_bytes(data[i:i + 4], "little"), i + 4
+        elif kind == 0x06:
+            # UTF-16LE null-terminated wide string
+            pos = i
+            while pos + 1 < n and not (data[pos] == 0 and data[pos + 1] == 0):
+                pos += 2
+            if pos + 1 >= n:
+                raise ValueError("truncated binary VDF wstring")
+            out[key], i = data[i:pos].decode("utf-16-le", "replace"), pos + 2
+        elif kind in (0x07, 0x0A):
+            # 0x07 uint64, 0x0A int64
+            if i + 8 > n:
+                raise ValueError("truncated binary VDF 64-bit field")
+            out[key], i = int.from_bytes(data[i:i + 8], "little", signed=(kind == 0x0A)), i + 8
         else:
             raise ValueError(f"binary VDF type {kind}")
     return out, i + 1

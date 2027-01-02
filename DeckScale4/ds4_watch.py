@@ -21,6 +21,7 @@ import struct
 import subprocess
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import dk_process
@@ -33,25 +34,42 @@ class Cdp:
     """One page's DevTools connection (text frames only, which is all Chrome's protocol sends)."""
 
     def __init__(self, url, timeout):
-        host, path = url[len("ws://"):].split("/", 1)
-        name, port = host.split(":")
-        self.sock = socket.create_connection((name, int(port)), timeout=timeout)
-        self.sock.settimeout(timeout)
-        key = base64.b64encode(os.urandom(16)).decode()
-        self.sock.sendall((f"GET /{path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
-                           f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
-        head = b""
-        while b"\r\n\r\n" not in head:
-            chunk = self.sock.recv(4096)
-            if not chunk:
-                raise ConnectionError("the debugger closed the connection")
-            head += chunk
-        header, _, rest = head.partition(b"\r\n\r\n")
-        if b" 101 " not in header.split(b"\r\n", 1)[0]:
-            raise ConnectionError("the debugger refused the connection")
-        self._buf = bytearray(rest)
-        self.next_id = 0
-        self.events = []
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme != "ws" or not parsed.hostname or not parsed.port:
+            raise ValueError(f"invalid debugger URL: {url}")
+        host_hdr = f"[{parsed.hostname}]:{parsed.port}" if ":" in parsed.hostname else f"{parsed.hostname}:{parsed.port}"
+        path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+        deadline = time.monotonic() + timeout
+        self.sock = socket.create_connection((parsed.hostname, parsed.port), timeout=timeout)
+        try:
+            key = base64.b64encode(os.urandom(16)).decode()
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("handshake")
+            self.sock.settimeout(left)
+            self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                               f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+            head = b""
+            while b"\r\n\r\n" not in head:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("handshake")
+                self.sock.settimeout(left)
+                chunk = self.sock.recv(4096)
+                if not chunk:
+                    raise ConnectionError("the debugger closed the connection")
+                head += chunk
+                if len(head) > 65536:
+                    raise ConnectionError("debugger handshake header too large")
+            header, _, rest = head.partition(b"\r\n\r\n")
+            if b" 101 " not in header.split(b"\r\n", 1)[0]:
+                raise ConnectionError("the debugger refused the connection")
+            self._buf = bytearray(rest)
+            self.next_id = 0
+            self.events = []
+        except BaseException:
+            self.close()
+            raise
 
     def close(self):
         try:
@@ -67,7 +85,7 @@ class Cdp:
         mask = os.urandom(4)
         self.sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
 
-    def _exact(self, n):
+    def _exact(self, n, deadline=None):
         if n <= 0:
             return b""
         chunks = []
@@ -77,6 +95,11 @@ class Cdp:
             del self._buf[:take]
             n -= take
         while n > 0:
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("recv")
+                self.sock.settimeout(left)
             chunk = self.sock.recv(n)
             if not chunk:
                 raise ConnectionError("the debugger closed the connection")
@@ -84,28 +107,31 @@ class Cdp:
             n -= len(chunk)
         return b"".join(chunks)
 
-    def recv(self):
+    def recv(self, deadline=None):
         msg = b""
         while True:
-            b1, b2 = self._exact(2)
+            b1, b2 = self._exact(2, deadline)
             op = b1 & 0x0F
             n = b2 & 0x7F
             if n == 126:
-                n = struct.unpack(">H", self._exact(2))[0]
+                n = struct.unpack(">H", self._exact(2, deadline))[0]
             elif n == 127:
-                n = struct.unpack(">Q", self._exact(8))[0]
+                n = struct.unpack(">Q", self._exact(8, deadline))[0]
             if b2 & 0x80:  # a masked frame (servers don't send them, but read it right if one comes)
-                mask = self._exact(4)
-                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(self._exact(n)))
+                mask = self._exact(4, deadline)
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(self._exact(n, deadline)))
             else:
-                payload = self._exact(n)
+                payload = self._exact(n, deadline)
             if op == 0x8:
                 raise ConnectionError("the debugger closed the connection")
             if op in (0x9, 0xA):  # ping / pong control frames may arrive mid-fragment without clearing msg
                 continue
             msg += payload
             if b1 & 0x80:
-                return json.loads(msg)
+                parsed = json.loads(msg)
+                if not isinstance(parsed, dict):
+                    raise ValueError("CDP frame is not a JSON object")
+                return parsed
 
     def call(self, method, params=None, deadline=None):
         """A command's reply; events that arrive first are kept in self.events. TimeoutError past deadline."""
@@ -118,19 +144,51 @@ class Cdp:
                 if left <= 0:
                     raise TimeoutError(method)
                 self.sock.settimeout(left)
-            m = self.recv()
+            m = self.recv(deadline)
             if m.get("id") == mine:
                 return m
             self.events.append(m)
 
 
+def _int_or_zero(v):
+    return v if type(v) is int else 0
+
+
 def _page_url(timeout):
-    """The background page's debugger address; raises OSError when the debugger can't be reached."""
+    """The background page's debugger address; enforces a strict total deadline against slow HTTP drips."""
+    deadline = time.monotonic() + timeout
     with urllib.request.urlopen(DEBUGGER, timeout=timeout) as r:
-        pages = json.load(r)
+        raw_sock = getattr(getattr(r, "fp", None), "raw", None)
+        sock = getattr(raw_sock, "_sock", None)
+        reader = getattr(r, "read1", None) or r.read
+        chunks = []
+        total = 0
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("debugger page list")
+            if sock is not None:
+                try:
+                    sock.settimeout(left)
+                except OSError:
+                    pass
+            chunk = reader(16384)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 4 * 1024 * 1024:
+                raise ValueError("debugger page list too large")
+            chunks.append(chunk)
+    if time.monotonic() > deadline:
+        raise TimeoutError("debugger page list")
+    pages = json.loads(b"".join(chunks).decode("utf-8", "replace"))
+    if not isinstance(pages, list):
+        raise ValueError("debugger page list is not a JSON array")
     for p in pages:
-        if str(p.get("title", "")).startswith(PAGE) and p.get("webSocketDebuggerUrl"):
-            return p["webSocketDebuggerUrl"]
+        if isinstance(p, dict) and str(p.get("title", "")).startswith(PAGE):
+            ws_url = p.get("webSocketDebuggerUrl")
+            if isinstance(ws_url, str) and ws_url:
+                return ws_url
     raise ConnectionError("no SharedJSContext page")
 
 
@@ -138,6 +196,7 @@ def ping(timeout=10):
     """ "ok" when Steam's background page answers within timeout seconds, "hung" when it doesn't, "debugger hung"
     when even the debugger's page list doesn't come, "off" when nothing listens (Steam starting, or no debugger)."""
     start = time.monotonic()
+    deadline = start + timeout
     try:
         url = _page_url(timeout)
     except (socket.timeout, TimeoutError):
@@ -148,9 +207,14 @@ def ping(timeout=10):
         return "off"
     cdp = None
     try:
-        cdp = Cdp(url, timeout)
-        r = cdp.call("Runtime.evaluate", {"expression": "1+1", "returnByValue": True}, start + timeout)
-        return "ok" if r.get("result", {}).get("result", {}).get("value") == 2 else "hung"
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return "hung"
+        cdp = Cdp(url, left)
+        r = cdp.call("Runtime.evaluate", {"expression": "1+1", "returnByValue": True}, deadline)
+        res = r.get("result")
+        inner = res.get("result") if isinstance(res, dict) else None
+        return "ok" if isinstance(inner, dict) and inner.get("value") == 2 else "hung"
     except (socket.timeout, TimeoutError):
         return "hung"
     except (OSError, ValueError):
@@ -166,7 +230,11 @@ def stack(timeout=10):
     deadline = time.monotonic() + timeout
     cdp = None
     try:
-        cdp = Cdp(_page_url(timeout), timeout)
+        url = _page_url(timeout)
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return ["(the debugger didn't answer in time)"]
+        cdp = Cdp(url, left)
         cdp._send({"id": 900001, "method": "Debugger.enable", "params": {}})
         cdp._send({"id": 900002, "method": "Debugger.pause", "params": {}})
         scripts, frames = {}, None
@@ -175,17 +243,31 @@ def stack(timeout=10):
             if left <= 0:
                 return ["(the page didn't pause in time: Steam's process itself may be stuck, not a script)"]
             cdp.sock.settimeout(left)
-            m = cdp.recv()
+            m = cdp.recv(deadline)
+            params = m.get("params") if isinstance(m.get("params"), dict) else {}
             if m.get("method") == "Debugger.scriptParsed":
-                scripts[m["params"].get("scriptId")] = m["params"].get("url", "")
+                sid = params.get("scriptId")
+                if isinstance(sid, (str, int)):
+                    surl = params.get("url")
+                    scripts[sid] = surl if isinstance(surl, str) else ""
             elif m.get("method") == "Debugger.paused":
-                frames = m["params"].get("callFrames", [])
+                raw_frames = params.get("callFrames", [])
+                frames = raw_frames if isinstance(raw_frames, list) else []
         lines = []
         for f in frames[:30]:
-            loc = f.get("location", {})
-            url = scripts.get(loc.get("scriptId")) or f.get("url", "") or "(no script name)"
-            lines.append(f'{f.get("functionName") or "(anonymous)"}  {url}:{loc.get("lineNumber", 0) + 1}:'
-                         f'{loc.get("columnNumber", 0) + 1}')
+            if not isinstance(f, dict):
+                continue
+            loc = f.get("location")
+            if not isinstance(loc, dict):
+                loc = {}
+            script_id = loc.get("scriptId")
+            script_url = scripts.get(script_id) if isinstance(script_id, (str, int)) else ""
+            raw_url = f.get("url")
+            url = script_url or (raw_url if isinstance(raw_url, str) else "") or "(no script name)"
+            raw_fn = f.get("functionName")
+            fn = raw_fn if isinstance(raw_fn, str) and raw_fn else "(anonymous)"
+            lines.append(f"{fn}  {url}:{_int_or_zero(loc.get('lineNumber')) + 1}:"
+                         f"{_int_or_zero(loc.get('columnNumber')) + 1}")
         cdp._send({"id": 900003, "method": "Debugger.resume", "params": {}})
         cdp._send({"id": 900004, "method": "Debugger.disable", "params": {}})
         return lines or ["(paused, but no call frames: the page was idle when it paused)"]
