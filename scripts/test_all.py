@@ -3959,10 +3959,10 @@ class TestFSR4LiteFixed(unittest.TestCase):
             write_bytes(bk, b"REAL_ORIGINAL_AMDXC64")
             real_replace = os.replace
 
-            def fail_restore_shim(src, dst):
+            def fail_restore_shim(src, dst, *args, **kwargs):
                 if os.path.normpath(dst) == os.path.normpath(shim):
                     raise OSError(13, "Permission denied")
-                return real_replace(src, dst)
+                return real_replace(src, dst, *args, **kwargs)
 
             with mock.patch("os.replace", side_effect=fail_restore_shim):
                 with self.assertRaises(ds4_legacy.InstallError):
@@ -4465,10 +4465,10 @@ class TestFSR4LiteFixed(unittest.TestCase):
             write_bytes(bk, b"ORIG_USER_DLL_D")
             real_replace = os.replace
 
-            def deny_shim_replace(src, dst):
+            def deny_shim_replace(src, dst, *args, **kwargs):
                 if os.path.normpath(dst) == os.path.normpath(shim):
                     raise PermissionError(13, "Permission denied", dst)
-                return real_replace(src, dst)
+                return real_replace(src, dst, *args, **kwargs)
 
             with mock.patch("os.replace", side_effect=deny_shim_replace):
                 with self.assertRaises(ds4_legacy.InstallError):
