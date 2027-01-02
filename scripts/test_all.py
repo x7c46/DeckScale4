@@ -4709,9 +4709,17 @@ class TestFSR4LiteFixed(unittest.TestCase):
             self.assertEqual(read_bytes(main_vk), upgraded)
             self.assertEqual(read_bytes(extra_vk), upgraded)
 
-            # Conversely, when extra_vk matches explicit trusted digest (e.g. official ds4_assets.FSR4_FILES), it cleans cleanly
-            ds4_opti.uninstall(g3, install_dir=gr, trusted_hashes={"amdvkffx64.dll": [ds4_opti._sha256_regular_file(extra_vk)]})
+            # Conversely, when both main and extra AMD DLLs match explicit trusted digests (e.g. official ds4_assets.FSR4_FILES), it cleans cleanly
+            main_dx = os.path.join(g3, ds4_opti.SUBFOLDER, "amdxcffx64.dll")
+            ds4_opti.uninstall(
+                g3, install_dir=gr,
+                trusted_hashes={
+                    "amdxcffx64.dll": [ds4_opti._sha256_regular_file(main_dx)],
+                    "amdvkffx64.dll": [ds4_opti._sha256_regular_file(extra_vk)],
+                },
+            )
             self.assertFalse(os.path.exists(extra_vk))
+            self.assertFalse(os.path.exists(main_dx))
             self.assertFalse(os.path.exists(os.path.join(g3, ds4_opti.META)))
 
     def test_33_online_advisory_souls_and_vac_rules(self):
@@ -5108,6 +5116,123 @@ class TestFSR4LiteFixed(unittest.TestCase):
         bundle = read_text(os.path.join(BUILD_DIR, "dist", "index.js"))
         for marker in ("Pending cleanup", "待清理", "hasWineDllOverride", "hasNativeEnvVar"):
             self.assertIn(marker, bundle, f"Missing Pr6 frontend marker: {marker}")
+
+    def test_36_v311_pr7_main_dir_fsr4_dll_protection(self):
+        """Regression suite verifying unified main-dir & extra-dir AMD FSR 4 DLL ownership protection on uninstall:
+        1) Manually replacing main-dir amdxcffx64.dll or amdvkffx64.dll (individually or both) preserves user DLLs,
+           keeps setup metadata/files intact, and raises an explicit InstallError naming the preserved file(s).
+        2) After user moves/removes the custom DLL (or restores original), retrying uninstall succeeds cleanly.
+        3) Pre-existing user AMD DLL backed up at install time and later upgraded to a 3rd version is NOT overwritten
+           by the stale backup on uninstall; unmodified installs & rollback retries restore the backup cleanly.
+        4) Legacy manifests without fsr4_hashes verify main-dir AMD DLLs via authoritative trusted digests only.
+        5) repair() refreshes manifest['fsr4_hashes'] when restoring a missing AMD DLL."""
+        import ds4_opti
+
+        settings = {"watermark": False, "overlay": False, "overlay_size": "large", "overlay_pos": "topleft"}
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg = os.path.join(tmp, "pkg")
+            fsr4 = os.path.join(tmp, "fsr4")
+            write_bytes(os.path.join(pkg, "OptiScaler.dll"), b"MZ_OPTI_PR7")
+            write_bytes(os.path.join(pkg, "OptiScaler.ini"),
+                        b"[Upscalers]\r\nDx12Upscaler=auto\r\n[FSR]\r\nFsr4GpuSupport=auto\r\nFsr4Model=auto\r\n")
+            f_dx = os.path.join(fsr4, "amdxcffx64.dll")
+            f_vk = os.path.join(fsr4, "amdvkffx64.dll")
+            write_bytes(f_dx, b"AMD_DX12_INSTALLED_412")
+            write_bytes(f_vk, b"AMD_VK_INSTALLED_412")
+
+            # 1a. Manually replacing main-dir amdxcffx64.dll preserves file & aborts uninstall cleanly
+            g1 = os.path.join(tmp, "g_dx")
+            write_bytes(os.path.join(g1, "Game.exe"), b"MZ")
+            ds4_opti.install(g1, "Game.exe", pkg, [f_dx, f_vk], settings)
+            p_dx = os.path.join(g1, ds4_opti.SUBFOLDER, "amdxcffx64.dll")
+            p_vk = os.path.join(g1, ds4_opti.SUBFOLDER, "amdvkffx64.dll")
+            user_dx = b"USER_UPGRADED_AMDXCFFX64_CUSTOM"
+            write_bytes(p_dx, user_dx)
+            with self.assertRaises(ds4_opti.InstallError) as ctx1:
+                ds4_opti.uninstall(g1)
+            self.assertIn("amdxcffx64.dll", str(ctx1.exception))
+            self.assertEqual(read_bytes(p_dx), user_dx)
+            self.assertEqual(read_bytes(p_vk), b"AMD_VK_INSTALLED_412")
+            self.assertTrue(os.path.isfile(os.path.join(g1, "dxgi.dll")))
+            self.assertTrue(os.path.isfile(os.path.join(g1, ds4_opti.META, "manifest.json")))
+            # User moves custom DLL aside and retries -> uninstall completes cleanly
+            os.remove(p_dx)
+            ds4_opti.uninstall(g1)
+            self.assertFalse(os.path.exists(p_vk))
+            self.assertFalse(os.path.exists(os.path.join(g1, "dxgi.dll")))
+            self.assertFalse(os.path.exists(os.path.join(g1, ds4_opti.META)))
+
+            # 1b. Manually replacing main-dir amdvkffx64.dll preserves file & aborts uninstall cleanly
+            g2 = os.path.join(tmp, "g_vk")
+            write_bytes(os.path.join(g2, "Game.exe"), b"MZ")
+            ds4_opti.install(g2, "Game.exe", pkg, [f_dx, f_vk], settings)
+            p_dx2 = os.path.join(g2, ds4_opti.SUBFOLDER, "amdxcffx64.dll")
+            p_vk2 = os.path.join(g2, ds4_opti.SUBFOLDER, "amdvkffx64.dll")
+            user_vk = b"USER_UPGRADED_AMDVKFFX64_CUSTOM"
+            write_bytes(p_vk2, user_vk)
+            with self.assertRaises(ds4_opti.InstallError) as ctx2:
+                ds4_opti.uninstall(g2)
+            self.assertIn("amdvkffx64.dll", str(ctx2.exception))
+            self.assertEqual(read_bytes(p_vk2), user_vk)
+            self.assertEqual(read_bytes(p_dx2), b"AMD_DX12_INSTALLED_412")
+            # Replacing BOTH reports both filenames and preserves both
+            write_bytes(p_dx2, user_dx)
+            with self.assertRaises(ds4_opti.InstallError) as ctx_both:
+                ds4_opti.uninstall(g2)
+            self.assertIn("amdxcffx64.dll", str(ctx_both.exception))
+            self.assertIn("amdvkffx64.dll", str(ctx_both.exception))
+            self.assertEqual(read_bytes(p_dx2), user_dx)
+            self.assertEqual(read_bytes(p_vk2), user_vk)
+
+            # 2. Pre-existing user AMD DLL backed up at install, then upgraded to v3 after install -> NOT overwritten!
+            g3 = os.path.join(tmp, "g_bk_upgrade")
+            write_bytes(os.path.join(g3, "Game.exe"), b"MZ")
+            p_dx3 = os.path.join(g3, ds4_opti.SUBFOLDER, "amdxcffx64.dll")
+            orig_v1 = b"USER_ORIG_PREINSTALL_DX12_V1"
+            write_bytes(p_dx3, orig_v1)
+            ds4_opti.install(g3, "Game.exe", pkg, [f_dx], settings)
+            # Upgrade live file to v3
+            user_v3 = b"USER_UPGRADED_POSTINSTALL_DX12_V3"
+            write_bytes(p_dx3, user_v3)
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.uninstall(g3)
+            self.assertEqual(read_bytes(p_dx3), user_v3)
+            # Remove v3 so retry restores original pre-install v1 backup cleanly
+            os.remove(p_dx3)
+            ds4_opti.uninstall(g3)
+            self.assertEqual(read_bytes(p_dx3), orig_v1)
+            self.assertFalse(os.path.exists(os.path.join(g3, ds4_opti.META)))
+
+            # 3. Legacy manifest without fsr4_hashes protects custom main-dir DLL unless trusted digest matches
+            g4 = os.path.join(tmp, "g_legacy_no_hashes")
+            write_bytes(os.path.join(g4, "Game.exe"), b"MZ")
+            ds4_opti.install(g4, "Game.exe", pkg, [f_dx], settings)
+            p_dx4 = os.path.join(g4, ds4_opti.SUBFOLDER, "amdxcffx64.dll")
+            mf4 = ds4_opti.load_manifest(g4)
+            mf4.pop("fsr4_hashes", None)
+            ds4_opti._save(os.path.join(g4, ds4_opti.META), mf4)
+            write_bytes(p_dx4, user_dx)
+            with self.assertRaises(ds4_opti.InstallError):
+                ds4_opti.uninstall(g4)
+            self.assertEqual(read_bytes(p_dx4), user_dx)
+            # Matching trusted hash allows uninstall
+            ds4_opti.uninstall(g4, trusted_hashes={"amdxcffx64.dll": [ds4_opti._sha256_regular_file(p_dx4)]})
+            self.assertFalse(os.path.exists(p_dx4))
+
+            # 4. repair() refreshes manifest['fsr4_hashes'] when restoring a missing AMD DLL
+            g5 = os.path.join(tmp, "g_repair_hash")
+            write_bytes(os.path.join(g5, "Game.exe"), b"MZ")
+            ds4_opti.install(g5, "Game.exe", pkg, [f_dx], settings)
+            p_dx5 = os.path.join(g5, ds4_opti.SUBFOLDER, "amdxcffx64.dll")
+            os.remove(p_dx5)
+            f_dx_new = os.path.join(fsr4, "new_cache", "amdxcffx64.dll")
+            write_bytes(f_dx_new, b"AMD_DX12_REPAIRED_NEW_BYTES")
+            put_back = ds4_opti.repair(g5, pkg, [f_dx_new], settings)
+            self.assertTrue(any("amdxcffx64.dll" in r.lower() for r in put_back))
+            # Unmodified repaired DLL uninstalls cleanly because repair updated fsr4_hashes!
+            ds4_opti.uninstall(g5)
+            self.assertFalse(os.path.exists(p_dx5))
+            self.assertFalse(os.path.exists(os.path.join(g5, ds4_opti.META)))
 
 
 if __name__ == "__main__":

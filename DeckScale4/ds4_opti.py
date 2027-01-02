@@ -2135,6 +2135,9 @@ def repair(exe_dir, package_dir, fsr4_files, settings, reframework=None, optipat
             continue
         replaced = rel == manifest["proxy"] and os.path.isfile(dst) and not os.path.islink(dst) and os.path.getsize(dst) != os.path.getsize(src)
         if not os.path.lexists(dst) or replaced:
+            if os.path.basename(rel).lower() in (DX12_FSR4, VK_FSR4):
+                manifest.setdefault("fsr4_hashes", {})[_norm_rel(rel).lower()] = _sha256_regular_file(src).lower()
+                _save(os.path.join(exe_dir, META), manifest)
             _copy_atomic(src, dst)
             put_back.append(rel)
     return put_back
@@ -3215,6 +3218,84 @@ def _extra_path_allowed(exe_dir, path, install_dir=None):
     return False
 
 
+def _manifest_fsr4_hash(manifest, rel):
+    """Return install-time SHA-256 recorded for rel in manifest['fsr4_hashes'] (case- & separator-insensitive), or ''."""
+    target = _norm_rel(rel).lower()
+    for k, v in ((manifest or {}).get("fsr4_hashes") or {}).items():
+        if isinstance(k, str) and isinstance(v, str) and v and _norm_rel(k).lower() == target:
+            return v.lower()
+    return ""
+
+
+def _check_fsr4_file_owned(path, label, expected_sha, exe_dir, manifest, trusted_hashes=None, trusted_cache=None):
+    """Unified ownership verification for AMD FSR 4 DLLs (main exe_dir and extra folders).
+    Returns (owned_or_absent: bool, error_message: str, trusted_cache). Never deletes symlinks, directories,
+    unreadable files, or user-replaced/upgraded DLLs whose SHA-256 no longer matches the recorded/trusted digest."""
+    if not os.path.lexists(path):
+        return True, "", trusted_cache
+    if os.path.isdir(path) or os.path.islink(path):
+        return False, ds4_i18n.tr(
+            f"{label}（目标不是常规文件，已保留）",
+            f"{label} (target is not a regular file, preserved)",
+        ), trusted_cache
+    try:
+        cur_sha = _sha256_regular_file(path).lower()
+    except OSError as e:
+        return False, f"{label} ({e.strerror or e})", trusted_cache
+    if expected_sha:
+        owned = cur_sha == expected_sha.lower()
+    else:
+        if trusted_cache is None:
+            trusted_cache = _trusted_extra_hashes(exe_dir, manifest, trusted_hashes)
+        owned = cur_sha in trusted_cache.get(os.path.basename(path).lower(), set())
+    if not owned:
+        return False, ds4_i18n.tr(
+            f"{label}（文件内容已变化或无法确认归属，已保留避免误删）",
+            f"{label} (file modified or ownership unverified, preserved to avoid data loss)",
+        ), trusted_cache
+    return True, "", trusted_cache
+
+
+def _check_main_fsr4_files(exe_dir, bk_root, manifest, trusted_hashes=None):
+    """Pre-flight ownership check for main-directory AMD FSR 4 DLLs (amdxcffx64.dll / amdvkffx64.dll) tracked in
+    manifest['created']. Unifies protection with _cleanup_extra_files so manually upgraded/replaced AMD DLLs are
+    preserved intact with setup metadata and an explicit user-facing error instead of being deleted or overwritten."""
+    backups = manifest.get("backups", [])
+    backups_by_key = {_norm_rel(b).lower(): b for b in backups}
+    trusted = None
+    errors = []
+    for rel in manifest.get("created", []):
+        if os.path.basename(rel).lower() not in (DX12_FSR4, VK_FSR4):
+            continue
+        path = os.path.join(exe_dir, rel)
+        if not _inside_dir(exe_dir, path):
+            raise InstallError(ds4_i18n.tr(
+                f"安装记录路径无效或越界：{rel}，已中止卸载。",
+                f"Created file path is invalid or escapes game folder: {rel}; aborted uninstall.",
+            ))
+        if not os.path.lexists(path):
+            continue
+        rel_key = _norm_rel(rel).lower()
+        bk_rel = backups_by_key.get(rel_key)
+        if bk_rel and _same_regular_file(os.path.join(bk_root, bk_rel), path):
+            # Already restored to the exact pre-install backup during an earlier rollback/retry
+            continue
+        expected_sha = _manifest_fsr4_hash(manifest, rel)
+        label = _norm_rel(rel)
+        ok, err, trusted = _check_fsr4_file_owned(
+            path, label, expected_sha, exe_dir, manifest,
+            trusted_hashes=trusted_hashes, trusted_cache=trusted,
+        )
+        if not ok:
+            errors.append(err)
+    if errors:
+        detail = "; ".join(errors)
+        raise InstallError(ds4_i18n.tr(
+            f"主目录中的 AMD 文件未能清理（{detail}）。安装记录和元数据已保留，请手动备份或移走后再重试卸载。",
+            f"Could not clean AMD file(s) in game folder ({detail}). Kept setup record and metadata; back up or move the file(s) and retry uninstall.",
+        ))
+
+
 def _cleanup_extra_files(exe_dir, meta, manifest, install_dir=None, trusted_hashes=None):
     """Safely clean manifest['extra'] AMD DLL copies one by one with ownership verification, path containment,
     write-ahead progress persistence, and non-empty directory preservation. Raises InstallError on any failure
@@ -3258,34 +3339,13 @@ def _cleanup_extra_files(exe_dir, meta, manifest, install_dir=None, trusted_hash
                 pass
             continue
 
-        if os.path.isdir(path) or os.path.islink(path):
+        ok, err, trusted = _check_fsr4_file_owned(
+            path, label, expected_sha, exe_dir, manifest,
+            trusted_hashes=trusted_hashes, trusted_cache=trusted,
+        )
+        if not ok:
             remaining.append(item)
-            errors.append(ds4_i18n.tr(
-                f"{label}（目标不是常规文件，已保留）",
-                f"{label} (target is not a regular file, preserved)",
-            ))
-            continue
-
-        try:
-            cur_sha = _sha256_regular_file(path).lower()
-        except OSError as e:
-            remaining.append(item)
-            errors.append(f"{label} ({e.strerror or e})")
-            continue
-
-        if expected_sha:
-            owned = cur_sha == expected_sha
-        else:
-            if trusted is None:
-                trusted = _trusted_extra_hashes(exe_dir, manifest, trusted_hashes)
-            owned = cur_sha in trusted.get(os.path.basename(path).lower(), set())
-
-        if not owned:
-            remaining.append(item)
-            errors.append(ds4_i18n.tr(
-                f"{label}（文件内容已变化或无法确认归属，已保留避免误删）",
-                f"{label} (file modified or ownership unverified, preserved to avoid data loss)",
-            ))
+            errors.append(err)
             continue
 
         try:
@@ -3374,6 +3434,8 @@ def uninstall(exe_dir, manifest=None, install_dir=None, trusted_hashes=None):
     manifest = checked
     meta = os.path.join(exe_dir, META)
     bk_root = os.path.join(meta, "backup")
+    # Pre-flight ownership verification for main-directory AMD FSR 4 DLLs BEFORE touching extra/backups/other files
+    _check_main_fsr4_files(exe_dir, bk_root, manifest, trusted_hashes=trusted_hashes)
     # Clean up extra AMD DLL copies (add_fsr4_copy) with ownership verification & per-file persistence FIRST
     _cleanup_extra_files(exe_dir, meta, manifest, install_dir=install_dir, trusted_hashes=trusted_hashes)
     # Remember directories to prune BEFORE popping restored/removed items from manifest['created']
@@ -3418,6 +3480,7 @@ def uninstall(exe_dir, manifest=None, install_dir=None, trusted_hashes=None):
             raise _cleanup_error(e) from e
 
     # Step 2: Remove remaining plugin-created files (never touching already-restored user originals) & persist progress
+    trusted_main = None
     for rel in list(manifest.get("created", [])):
         path = os.path.join(exe_dir, rel)
         if not _inside_dir(exe_dir, path):
@@ -3425,6 +3488,17 @@ def uninstall(exe_dir, manifest=None, install_dir=None, trusted_hashes=None):
                 f"安装记录路径无效或越界：{rel}，已中止卸载。",
                 f"Created file path is invalid or escapes game folder: {rel}; aborted uninstall.",
             ))
+        if os.path.basename(rel).lower() in (DX12_FSR4, VK_FSR4) and os.path.lexists(path):
+            expected_sha = _manifest_fsr4_hash(manifest, rel)
+            ok, err, trusted_main = _check_fsr4_file_owned(
+                path, _norm_rel(rel), expected_sha, exe_dir, manifest,
+                trusted_hashes=trusted_hashes, trusted_cache=trusted_main,
+            )
+            if not ok:
+                raise InstallError(ds4_i18n.tr(
+                    f"主目录中的 AMD 文件未能清理（{err}）。安装记录和元数据已保留，请手动备份或移走后再重试卸载。",
+                    f"Could not clean AMD file(s) in game folder ({err}). Kept setup record and metadata; back up or move the file(s) and retry uninstall.",
+                ))
         try:
             if os.path.isfile(path) or os.path.islink(path):
                 os.remove(path)
